@@ -101,7 +101,6 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   __shared__ double s_wsum[8];
   __shared__ float s_mx;
   __shared__ uint32_t s_nfin;
-  __shared__ double s_sum;
   __shared__ uint32_t s_cnt;
   __shared__ uint32_t s_bad;
   __shared__ uint32_t s_kmin;
@@ -119,7 +118,6 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     s_ncand = 0u;
     s_mx = neg_inf();
     s_nfin = 0u;
-    s_sum = 0.0;
   }
   __syncthreads();
 
@@ -264,7 +262,6 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   if (need_stats && tid == 0) {
     double su = 0.0;
     for (int w_i = 0; w_i < 8; ++w_i) su += s_wsum[w_i];
-    s_sum = su;
     out_p[kSlicedTopKMaxK] = (static_cast<uint64_t>(fbits(slice_mx)) << 32) | static_cast<uint64_t>(slice_nfin);
     out_p[kSlicedTopKMaxK + 1] = static_cast<uint64_t>(__double_as_longlong(su));
   }

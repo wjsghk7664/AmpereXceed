@@ -580,6 +580,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
+  sc.allow_dflash2 = !has(o, "no-drafter") && get(o, "policies", "") != "none" && !exact_or_repro && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
@@ -1741,6 +1742,7 @@ int cmd_diag(const std::vector<std::string>& pos, const Opt& o) {
   Setup s = setup(o, pr.size(), 8, 1);
   s.sc.drafter.clear();  // main path only
   s.sc.draft_vocab.clear();
+  s.sc.allow_dflash2 = false;
   s.sc.diag_s1 = parse_strict_int(get(o, "s1-mask", "0"), "--s1-mask");
   if (s.sc.diag_s1 < 0) fail("diag: --s1-mask must be >= 0 (got {})", s.sc.diag_s1);
   std::printf("diag: S1 kernels in place of S2's: mask %d (1 gdn conv, 2 gdn step, 4 qsa, 8 ple, 16 moe plan)\n", s.sc.diag_s1);
@@ -2037,6 +2039,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     };
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
+    if (has(o, "no-drafter") || get(o, "policies", "") == "none" ||
+        s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
+      s.sc.allow_dflash2 = false;
+    }
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {

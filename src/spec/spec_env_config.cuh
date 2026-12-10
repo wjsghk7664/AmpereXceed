@@ -495,13 +495,8 @@ struct SpecEngine::Impl {
   int dflash2_tap_dev = -1;
   dflash2::Session* dflash2_sess = nullptr;
   bool standalone_dflash2_active() const {
-    static const bool d2_hybrid_mtp = [] {
-      const char* s = std::getenv("VX_DFLASH2_HYBRID_MTP");
-      return s && *s && std::atoi(s) != 0;
-    }();
-    return dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
-           (!mtp || !d2_hybrid_mtp) &&
-           E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
+    return !mtp && sc.allow_dflash2 && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
+           E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
   }
   uint32_t* d_lang_ban_bits = nullptr;
   uint8_t* d_lang_slot_on = nullptr;

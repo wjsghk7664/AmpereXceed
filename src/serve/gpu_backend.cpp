@@ -892,7 +892,11 @@ class GpuBackend final : public Backend {
     }
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
-    const bool d2_model_on = [] { const char* s = std::getenv("VX_DFLASH2_MODEL"); return s && *s; }();
+    const bool allow_d2_env =
+        !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
+        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
+    sc.allow_dflash2 = allow_d2_env;
+    const bool d2_model_on = allow_d2_env && [] { const char* s = std::getenv("VX_DFLASH2_MODEL"); return s && *s; }();
     const bool d2_is_dmtp_dir = [&]() -> bool {
       if (!d2_model_on) return false;
       const char* md = std::getenv("VX_DFLASH2_MODEL");
@@ -941,28 +945,6 @@ class GpuBackend final : public Backend {
       return d2_is_dmtp_dir;
     }();
     const bool d2_standalone = d2_model_on && !d2_hybrid_mtp;
-    if (d2_model_on && !has_multi_stages && !o.count("expert-vram-gb")) {
-      std::string& s3_opt = c.track_opts["s3"];
-      const char* q4e = std::getenv("VX_DFLASH2_Q4");
-      const int d2_res_mb = (q4e && std::atoi(q4e) > 0) ? 1500 : 1800;
-      if (s3_opt.find("reserve_extra_mb=") == std::string::npos) {
-        if (!s3_opt.empty()) s3_opt.push_back(';');
-        s3_opt += std::format("reserve_extra_mb={}", d2_res_mb);
-      }
-      // On <=13.5 GB GPUs, S3 clamps reserve_extra_mb to 120 MB during prepare(), so DFlash2/DMTP
-      // allocations made after S3::prepare() would otherwise eat into the deferred S4 workspace
-      // and WDDM non-paging headroom. Add DFlash2's footprint directly to s3:reserve_gb.
-      if (card_tier_vram > 0 && card_tier_vram <= 13'500'000'000ULL &&
-          s3_opt.find("reserve_gb=") == std::string::npos) {
-        const double s4_base_gb =
-            c.prefill_allowed
-                ? (c.prefill_workspace_bytes >= 0 ? static_cast<double>(c.prefill_workspace_bytes) / 1e9 : 2.60)
-                : 0.0;
-        const double d2_res_gb = static_cast<double>(d2_res_mb) / 1000.0;
-        if (!s3_opt.empty()) s3_opt.push_back(';');
-        s3_opt += std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb);
-      }
-    }
     const int dflt_spec_rows =
         (!o.count("max-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? std::max(8, c.max_rows)
@@ -1203,6 +1185,29 @@ class GpuBackend final : public Backend {
             c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots));
           }
         }
+      }
+    }
+    if (d2_model_on && !has_multi_stages && !o.count("expert-vram-gb")) {
+      std::string& s3_opt = c.track_opts["s3"];
+      const char* q4e = std::getenv("VX_DFLASH2_Q4");
+      const int d2_res_mb = (q4e && std::atoi(q4e) > 0) ? 1500 : 1800;
+      if (s3_opt.find("reserve_extra_mb=") == std::string::npos) {
+        if (!s3_opt.empty()) s3_opt.push_back(';');
+        s3_opt += std::format("reserve_extra_mb={}", d2_res_mb);
+      }
+      // On <=13.5 GB GPUs, S3 clamps reserve_extra_mb to 120 MB during prepare(), so DFlash2/DMTP
+      // allocations made after S3::prepare() would otherwise eat into the deferred S4 workspace
+      // and WDDM non-paging headroom. Add DFlash2's footprint directly to s3:reserve_gb after
+      // resolve_kv_budget() so c.prefill_allowed is final.
+      if (card_tier_vram > 0 && card_tier_vram <= 13'500'000'000ULL &&
+          s3_opt.find("reserve_gb=") == std::string::npos) {
+        const double s4_base_gb =
+            c.prefill_allowed
+                ? (c.prefill_workspace_bytes >= 0 ? static_cast<double>(c.prefill_workspace_bytes) / 1e9 : 2.60)
+                : 0.0;
+        const double d2_res_gb = static_cast<double>(d2_res_mb) / 1000.0;
+        if (!s3_opt.empty()) s3_opt.push_back(';');
+        s3_opt += std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb);
       }
     }
     sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");

@@ -1417,9 +1417,10 @@ void gu_fitq_rows_avx2(const GuWeights& w, int nn, int ncols, const float* x_rot
 template <int TYPE, int T, bool F32D>
 void down_fitq_rows_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h_rot, const float* h_sum, double* out, int ldo) {
   const int nb = nn / 128;
+  const size_t chunk_bytes = static_cast<size_t>(nb) * quant::fitq::Traits<TYPE>::kBlockBytes;
   double dv[T];
   for (int i = 0; i < nrows; ++i) {
-    if (g_pf_down > 0 && i + g_pf_down < nrows) pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, rb);
+    if (g_pf_down > 0 && i + g_pf_down < nrows) pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, chunk_bytes);
     fitq_dot_row_avx2<TYPE, T, F32D>(down + static_cast<size_t>(i) * rb, nb, h_rot, nn, h_sum, dv);
     for (int r = 0; r < T; ++r) out[static_cast<size_t>(r) * ldo + i] = dv[r];
   }

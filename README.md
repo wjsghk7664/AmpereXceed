@@ -1,0 +1,142 @@
+# AmpereXceed
+
+**English** · [한국어](README.ko.md) · [Hardware Profiles](profiles/ampere/README.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md) · [Ampere Pack Guide](docs/ARCH_FORK_GUIDE.md)
+
+[![Target: NVIDIA Ampere sm_80 + sm_86](https://img.shields.io/badge/Target-NVIDIA%20Ampere%20sm__80%20%2B%20sm__86-76B900.svg)](#scope--hardware-targets)
+[![CUDA](https://img.shields.io/badge/CUDA-12.9%20%7C%2013.x-blue.svg)](#1-build)
+[![Verified: A100 SXM4 + RTX 3060](https://img.shields.io/badge/Verified-A100%20SXM4%20%2B%20RTX%203060%2012GB-0D9488.svg)](#verified-hardware-benchmarks)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**AmpereXceed** is a standalone C++20/CUDA inference engine forked from **CUDAXceed** and specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **NVIDIA A100 (40/80 GB PCIe & SXM4 NVLink)**, **Fully-Unlocked NVIDIA CMP 170HX (64/80 GB HBM2e)**, and **Consumer/Workstation RTX 30-Series / A40 / A6000** — running **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next 125.7B** and **Qwen4-35B-A3B**) with first-class **FITQ-128** (`FITQ_T2..T5`) quantization, **Native MTP / DFlash2 / DMTP** speculative decoding, **AVX2 rotated-activation CPU expert lane** for offload cards, prompt-aware `--lang-guard`, and an OpenAI/Ollama-compatible HTTP server.
+
+> **Verified Status**: End-to-end verified on physical **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)** and **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** — `gpu-kcheck 0 failure(s)`, `pf-kcheck 0 failure(s)`, host CTest `9/9 PASS`, `158/158` benchmark JSONs `invariance_mismatches = 0`.
+
+---
+
+## Verified Hardware Benchmarks
+
+All decode numbers below follow the standardized **`sparkDash (EN)` + `sparkDash-KO`** suite ([`benchmarks/prompts/qwen4_35b/`](benchmarks/prompts/README.md)), reported as **Best-of-3 excluding warmup (`--reps 4`)** with `invariance_mismatches = 0`. Pure prefill is measured separately from TTFT via `vx-prefill` (`f16 KV`).
+
+### 1. NVIDIA A100-SXM4-80GB (`1×` & `2× NVLink 3.0`, `sm_80`, All-HBM)
+
+#### Qwen4-35B-A3B (`VX-Qwen4-35B-A3B-KO-FITQ`, `4.2bpw` / `5.1bpw`, `f16 KV`, `B=16` DFlash2 & DMTP)
+| Workload (`sparkDash EN / KO`) | `2× NVLink` (`4.2bpw` / `5.1bpw`) | `1× A100 80GB` (`4.2bpw` / `5.1bpw`) | Notes |
+|---|---:|---:|---|
+| **EN Struct (`T=0.0`, `--no-relax`)** | **799.8** / 765.4 tok/s | **697.1** / 653.6 tok/s | Strict lossless (`E[τ]=9.85`) |
+| **KO Struct (`T=0.0`)** | 770.7 / **796.0 tok/s** | 667.1 / 650.3 tok/s | `5.1bpw` strict `795.1 tok/s` |
+| **EN / KO Code (`T=0.0`)** | **736.9–788.2** / **764.9–755.0 tok/s** | **710.2–641.2** / 641.1–609.7 tok/s | `E[τ]=9.1–10.7` |
+| **EN / KO Code (`T=0.7` Lossless)** | **673.9–698.3** / — tok/s | **590.9–558.5** / — tok/s | Distilled `DMTP B=16` (`+16–27%`) |
+| **EN / KO Prose (`T=0.0`)** | **375.3–364.2** / **333.7–337.2 tok/s** | 312.2–309.6 / 282.4–265.7 tok/s | `E[τ]=2.7–3.5` |
+| **EN / KO Prose (`T=0.7` Lossless)** | **370.8–304.3** / **260.8–254.5 tok/s** | 305.6–286.4 / 210.5–223.6 tok/s | `DMTP` `+35%` over DFlash2 (`E[τ]=4.02`) |
+| **EN / KO JSON Free (`T=0.0`)** | **520.0–434.0** / **576.0–553.7 tok/s** | 451.9–377.7 / 478.0–429.5 tok/s | Unconstrained JSON |
+| **EN / KO JSON Guided (`T=0.0`)** | **379.2–328.9** / **356.1–347.0 tok/s** | 347.7–294.8 / 335.3–320.1 tok/s | Strict JSON Schema GBNF |
+| **Multi-Request `C8` Struct (8 users)** | **1,314 / 1,275 tok/s** *(steady 1,194/1,156)* | **946.9 / 913.2 tok/s** | Batched `DFlash2`, `149 tok/s/user` |
+| **Pure Prefill `4K` (`pf_hi`)** | **18,237 / 17,667 tok/s** *(0.23 s)* | **13,247 / 12,776 tok/s** *(0.31 s)* | `vx-prefill`, `f16 KV`, `0 fail` |
+| **Pure Prefill `16K` (`pf_hi,pf_far` / std)** | **18,952** *(16,470)* / **18,512** *(15,833)* | **14,028** *(11,894)* / **13,897** *(11,534)* | `0.86 s` (2×) / `1.17 s` (1×) |
+| **Pure Prefill `32K` (`pf_hi,pf_far` / std)** | **18,809** *(15,893)* / **18,429** *(14,981)* | **14,176** *(11,424)* / **13,999** *(11,155)* | `1.74 s` (2×) / `2.31 s` (1×) |
+
+#### Qwen3.8-Flash-Next 125.7B (`VX-P6-Uncensored-FITQ`, `4.2bpw` KL `0.0074` & `5.1bpw` KL `0.0029`, `100%` Lossless)
+| Workload (`sparkDash EN / KO`) | `2× NVLink` (`4.2bpw` / `5.1bpw`) | `1× A100 80GB` (`4.2bpw` / `5.1bpw`) | Notes |
+|---|---:|---:|---|
+| **EN / KO Struct (`T=0.0`)** | 522.1–530.1 / **552.5–547.0 tok/s** | 429.1–352.7 / **453.7–378.2 tok/s** | `E[τ]=12.8–13.5` (`R=12`, `B=16`) |
+| **EN / KO Code (`T=0.0`)** | 504.2–**522.1** / 474.9–**521.5 tok/s** | 417.7–362.8 / 383.6–373.3 tok/s | `T=0.7` EN Code `475.6 / 458.8 tok/s` |
+| **EN / KO Prose (`T=0.0`)** | **297.5**–266.5 / **232.0**–223.5 tok/s | 233.4–207.7 / 186.0–140.5 tok/s | `T=0.7` `213.9 / 220.8 tok/s` (`DMTP` KO +18.5%) |
+| **EN Free JSON / KO Guided JSON** | **449.4–437.2** / **368.4–330.0 tok/s** | 357.0–295.8 / 272.9–245.3 tok/s | `DMTP` Free JSON `+33%` |
+| **Multi-Request `C8` Struct (8 users)** | **819.6 / 782.8 tok/s** *(steady 740.5/705.4)* | **531.0 tok/s** *(4.2bpw)* | Batched `DFlash2`, `92.6 tok/s/user` |
+| **Pure Prefill `4K` (`pf_hi`)** | **10,421 / 10,015 tok/s** *(0.39 s)* | **7,106** / 3,280* tok/s | *5.1bpw on 1× 80GB uses RAM offload |
+| **Pure Prefill `16K` / `32K` (`pf_hi,pf_far`)** | **11,888 / 11,811 tok/s** *(4.2bpw)* | **8,261 / 8,361 tok/s** *(4.2bpw)* | `5.1bpw` 2×: `11,510 / 11,432 tok/s` |
+
+### 2. Consumer Ampere Offload — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
+
+Zero tuning flags required (100% out-of-the-box default). Features WDDM non-paging headroom guards and an **8-wide AVX2 rotated-activation `FITQ_T2..T5` CPU expert lane** (`210.9 us/row` on `FITQ_T4`, `11.9×` faster than scalar FWHT, `0` skipped chunks across `>1.1M` chunks).
+
+#### Qwen4-35B-A3B `FITQ-4.2bpw` (`32.03 GB` model on `12 GB` VRAM, `f16 KV`)
+| Workload (`sparkDash EN / KO`) | `DFlash2` OOB (`relax` / `--no-relax`) | `@embedded MTP` OOB (`relax` / `--no-relax`) | `T=0.7` Lossless (`D2` / `MTP`) |
+|---|---:|---:|---:|
+| **EN / KO Struct (`1→200`)** | **252.2 / 242.8** *(strict 245.6 / 241.0)* | 143.5 / 146.5 *(strict 148.0 / 144.9)* | **208.5 / 208.5** · 124.9 / 121.5 |
+| **EN / KO Code (`binary_search`)** | **171.5 / 165.6** *(strict 131.4 / 164.8)* | 113.5 / 126.5 *(strict 120.7 / 123.1)* | **114.6 / 137.9** · 100.6 / 102.6 |
+| **EN / KO Prose (`hash map`)** | 90.9 / 89.5 *(strict 83.9 / 76.8)* | **102.4 / 100.5** *(strict 95.3 / 92.0)* | 67.2 / 69.0 · **69.9 / 82.3** |
+| **EN / KO JSON Free / Guided** | **126.4–149.4** / **131.1–115.7** | 121.7–125.3 / 100.0–98.7 | `invariance_mismatches = 0` |
+| **Multi-Request `C2` (`N=2`, MTP OOB)** | — | **219.1** (Struct) / **164.3 tok/s** (Code) | `109.5` / `82.2 tok/s/user` |
+| **Pure Prefill `4K` / `16K` (`f16 KV`)** | **`4K` `1,520.1 tok/s`** (`2.71 s`) | **`16K` `1,469.8` → `1,639.5 tok/s`** (`pf_far`, `10.01 s`) | `H2D 13.11 GB/s`, `GPU waited 0.000 s` |
+
+- **Additional FITQ Tiers Verified on RTX 3060 12GB (`@embedded MTP` OOB, `EXIT=0`)**:
+  - `FITQ-2.2bpw` (`FITQ_T2`, `73.5%` VRAM-resident): **EN/KO Struct `188.1 / 187.1`**, **Code `159.1 / 167.3`**, **Prose `100.8 / 106.1 tok/s`** (`TTFT 170 ms`, CPU chunk `152.3 us/row`).
+  - `FITQ-5.1bpw` (`FITQ_T5`): **EN/KO Struct `138.4 / 137.1`**, **Code `98.0 / 102.3`**, **Prose `85.5 / 74.4 tok/s`** (CPU chunk `235.9 us/row`).
+
+---
+
+## Scope & Hardware Targets
+
+- **Primary GA100 (`sm_80`) Targets**:
+  - **NVIDIA A100 40 GB / 80 GB** (PCIe Gen4 x16 & SXM4 NVLink 3.0 `600 GB/s`, 108 SMs, 40 MB L2, 164 KB SMEM/SM, full-rate FP16/BF16 `m16n8k16` & INT8 `m16n8k32` Tensor Cores).
+  - **Fully-Unlocked NVIDIA CMP 170HX 64 GB / 80 GB** (`sm_80` GA100 silicon: 70 SMs SW-unlock or 108–128 SMs VFI full-unlock, `~1,493–1,900 GB/s` HBM2e, 250W TDP, Gen1/Gen3 x4 or cap-modded Gen4 x16, no NVLink).
+- **Consumer / Workstation Ampere (`sm_86`) First-Class Support**:
+  - RTX 3050–3090 Ti / RTX A2000–A6000 / A40 share the `sm_86` ISA (full-rate `m16n8k32` INT8 TC, 100 KB SMEM/SM 2-stage `cp.async`) and are compiled by default alongside `sm_80` (`CX_CUDA_ARCH="80-real;86-real"`).
+- **Platforms**:
+  - **Linux `x86_64`** (`AVX2` / `AVX-VNNI` / `AVX-512`), **CUDA 12.9 or CUDA 13.x**, GCC `>= 13` or Clang `>= 17`.
+  - **Windows `x86_64`** (MSVC 2022 + Ninja + CUDA 12.9 / 13.x, WDDM-safe VRAM headroom & clean pool lifecycle).
+- **Models**: `Qwen3.8-Flash-Next` (`48L / 512E`) and `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 shards (`general.architecture == "qwen4exp"`), across all 38 weight formats (`1.5–16 bpw`, centered on **FITQ-128** `FITQ_T2..T5` + **Native MTP / DFlash2 / DMTP**).
+
+---
+
+## Quickstart
+
+### 1. Build
+
+#### Linux (`x86_64`, CUDA 12.9 / 13.x)
+```bash
+# Default AmpereXceed release build (GA100 sm_80 + Consumer/Workstation sm_86)
+cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake --build build-ampere -j
+
+# Fast GA100-only cloud build (A100 / CMP 170HX only)
+cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
+cmake --build build-sm80 -j
+
+# Host-only build (CTest 9/9, vx sim, vx inspect, vx plan --cards; no GPU required)
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+```
+
+#### Windows (`x86_64`, Visual Studio 2022 Build Tools + Ninja + CUDA 12.9 / 13.x)
+```powershell
+# Run from "x64 Native Tools Command Prompt for VS 2022" (with nvcc on PATH)
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_CUDA_ARCH="80-real;86-real"
+cmake --build build-cuda --parallel 8
+
+# Host-only unit test suite (9/9 CTest)
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
+cmake --build build-host --parallel 8
+ctest --test-dir build-host --output-on-failure
+```
+
+### 2. Kernel & Correctness Verification
+```bash
+# Synthetic GPU kernel self-check (0 failures expected on sm_80 & sm_86)
+./build-ampere/vx gpu-kcheck --synthetic
+
+# Reproducible prompt checksum integrity (72/72 files)
+(cd benchmarks/prompts && sha256sum -c SHA256SUMS.txt)
+```
+
+### 3. Inspect, Plan, Chat, Bench, or Serve
+```bash
+./build-ampere/vx probe
+./build-ampere/vx plan /path/to/model-00001.gguf --notice
+./build-ampere/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
+./build-ampere/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+
+# Pure prefill benchmark (f16 KV, standard vs long-context opt-in full-accel)
+./build-ampere/vx-prefill prefill /path/to/model-00001.gguf --prompts benchmarks/prompts/qwen38_flash_next/en_16k.tok --kv f16 --context 16384 --opt-in pf_hi,pf_far --bench 4
+```
+
+---
+
+## Precision Modes & Opt-In Controls
+
+See [docs/PRECISION_MODES.md](docs/PRECISION_MODES.md) for full details on `--mode default|reproducible|exact`, strict lossless (`--no-relax`, `--disable relax`) vs default-on relaxed greedy acceptance, and opt-in features (`--opt-in kv_int8`, `--opt-in kv_k32`, `--opt-in gdn-fp16`, `--opt-in tail-vram`, `--opt-in pf_hi`, `--opt-in pf_far`, `--opt-in relax`).
+
+## License
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,111 @@
+# Build Instructions, CLI Reference & Environment Variables
+
+---
+
+## 1. Build Instructions (Linux `x86_64` · Ampere `sm_80` + `sm_86` · CUDA 12.9 / 13.x)
+
+### Prerequisites
+- **CMake**: `>= 3.24` (`Ninja` recommended: `-G Ninja`)
+- **CUDA Toolkit**: **CUDA 12.9** or **CUDA 13.x** (static `cudart`, zero compile-time cuBLAS/cuDNN/CUTLASS link dependencies; optional runtime `dlopen` of `libcublas` via `VX_CUBLAS_LIB`).
+- **C++20 Host Compiler**: `GCC >= 13` (`GCC 13–14` for CUDA 12.9; `GCC 13–15+` for CUDA 13.2+) or `Clang >= 17`.
+
+### Default AmpereXceed `sm_80 + sm_86` Release Build
+`cmake/fork_default.cmake` sets `CX_ARCH_PACK=ampere` and `CX_CUDA_ARCH="80-real;86-real"` (native SASS for A100 40/80 GB, Fully-Unlocked CMP 170HX 64/80 GB, and Consumer/Workstation RTX 30-Series / A40 / A6000):
+
+```bash
+cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake --build build-ampere -j
+# Optional install (<prefix>/bin and <prefix>/share/amperexceed)
+cmake --install build-ampere --prefix /opt/amperexceed
+```
+
+### GA100-Only Cloud Build (`sm_80` Only)
+```bash
+cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
+cmake --build build-sm80 -j
+```
+
+### Host-Only Build Without CUDA (`-DVX_CUDA=OFF`)
+```bash
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake --build build-host -j
+ctest --test-dir build-host --output-on-failure
+./build-host/vx sim
+```
+
+---
+
+## 2. CLI Command Reference
+
+| Command | Description & Example |
+|---|---|
+| **`vx probe`** | Probes GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
+| **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build/vx plan <model.gguf> --cards 64 --ram 64 --ctx 8192` |
+| **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build/vx sim` |
+| **`vx chat`** | Interactive terminal chat directly on GPU(s) or attached to a running `vx serve` daemon.<br>`./build/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build/vx chat --url http://127.0.0.1:8080/v1` |
+| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`, `/health`, `/v1/status`).<br>`./build/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
+| **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]` |
+| **`vx run`** | Low-level token-ID runner (ASCII comma-separated `.tok` files), reference KL evaluation (`--kl-ref`), and batch-invariance testing.<br>`./build/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--check-invariance]` |
+| **`vx gpu-kcheck`** | Verifies dequantization, all 4 KV modes, GDN, router sync, and GEMV/MoE accuracy across all 38 formats against CPU FP32/FP64 references.<br>`./build/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
+| **`vx stage-plan`** / **`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)` |
+| **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, and byte breakdown.<br>`./build/vx inspect <model.gguf> [--json inspect.json]` |
+| **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build/vx ctl status [--url http://127.0.0.1:8080]` |
+| **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`, SHA-256 verified) for `vx-spec convert`.<br>`./build/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
+
+### HTTP Loopback Security (`403` / `415`)
+When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `Host` headers (`403`), cross-origin browser `Origin` headers (`403`), and non-JSON `POST` `Content-Type` headers (`415`) to block DNS rebinding and CSRF. Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret>` (or `VX_API_KEY`); for browser apps, also set `--cors-allow-origin <origin>`.
+
+---
+
+## 3. Key CLI Flags
+
+- **`--stages auto`** (or `--stages 0,1,...`, `--split auto|B1,B2,...|CUTS@G0+G1+...`, `--parallel auto|pp|tp_ep|hybrid`, `--stage-link auto|p2p|host`, `--replicas auto|N`): plans single-GPU offloading, full-VRAM `TP+EP` (NVLink or Pure-PCIe Host-L3), `Dual TP+EP` / `Auto-Hybrid` chains, headroom-aware `PP` (with 2-lane concurrent serving), or DP replicas.
+- **`--kv f16|k32|f32|i8|auto`**: runtime KV cache precision (`f16` default; `f32` enforced in `--mode exact`; `i8` requires `--mode default --opt-in kv_int8`).
+- **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth and CORS origin allowlist.
+- **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
+- **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
+- **`--no-relax`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision/lossy entries (see [PRECISION_MODES.md](PRECISION_MODES.md)).
+- **`--lang-guard off|auto|force`** & **`--ban-mask <file>`**: prompt-aware script guard for Korean/English generation applied consistently across target and speculative drafter heads (`auto` passes CJK prompts and JSON/GBNF structured requests through untouched).
+- **`--track-opt s3:...`**: offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
+
+---
+
+## 4. Public Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
+| **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>`. |
+| **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
+| **`VX_AUTO_TP_EP`** | `1` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto --parallel auto` (`0` = stay on `PP`). |
+| **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
+| **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
+| **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
+| **`VX_CUBLAS_LIB`** | *(auto-detect)* | Explicit path to `libcublas.so.12` / `libcublas.so.13` (Linux) or `cublas64_12.dll` / `cublas64_13.dll` (Windows). |
+| **`VX_DRAFTER`** / **`VX_POPULARITY`** / **`VX_ASSETS_DIR`** | *(auto-detect)* | Override paths to `.vxd` / `@embedded` MTP drafter, expert popularity profile, or relocated `assets/` directory. |
+| **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Optional DFlash2/DMTP model directory, 64K vocab file, and GPU device index (supports auxiliary GPU or same-GPU co-location). |
+| **`VX_DFLASH2_S4_PREFILL`** | `1` | Captures 5-layer DFlash2/DMTP taps (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4-35B-A3B) directly inside S4 chunked prefill. |
+| **`VX_DMTP_BATCH_MIN_CAP`** | `4` | Per-request draft budget below which multi-slot DMTP automatically falls back to Native MTP with zero overhead (`N >= 4`). |
+| **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `0.55` (`0.45` Qwen4) / `0.40` | Native MTP `T1` confidence threshold below which DMTP defers to sequential MTP passes. |
+| **`VX_L2_PERSIST`** / **`VX_L2_PERSIST_MB`** | `0` / *(auto)* | Opt-in (`1`) L2 cache persistence window on `sm_80+` GPUs (`VX_L2_PERSIST_MB` optionally caps the persisted bytes, e.g. `16` on A100 40 MB L2). |
+| **`VX_FITQ_IMMA`** | `1` *(auto)* | FITQ-128 HC3 INT8 Tensor Core (`mma.m16n8k32.u8.s8`) dispatch on `sm_80+`: `0` = `dp4a`, `1` = auto (`rows >= 32`), `2` = force ON (`rows >= 1`). |
+| **`VX_FITQ_AMPERE_R1`** | `1` *(on `sm_80+`)* | Native Ampere `R=1..16` 2-stage `cp.async.cg.16B` fused `gate+up+SwiGLU` + fused in-CTA FWHT128 `down` pair for FITQ-128 (`0` = Volta 3-kernel `dp4a`). |
+| **`VX_ROUTER_BF16_TC`** | `1` *(on `sm_80+`)* | Native Ampere BF16 Tensor Core 2-limb (`hi+lo`) router+shg GEMM with dynamic SM-count Split-K (`0` = fallback to `gemv2`). |
+| **`VX_P15_FUSED_RP`** | `1` *(on `sm_80+`)* | 1-launch fused `route + plan + Groups prep + xq/FitqAct128` for both EP-4 (`<=128`) and single-GPU all-VRAM (`E<=512`, zero-fence `R=1` fast path). |
+| **`VX_P15_HC_Q8S`** / **`VX_P15_SS4`** | `1` *(on `sm_80+`)* | Native Ampere 16B-aligned Split-Q8_0 (`Q8S`) Fused Hyper-Connections (`R=1` coalesced zero-Split-K, `R=2..16` 1-pass `mma.m16n8k16` 2-limb FP16) + multi-GPU SS4 fusion. |
+| **`VX_TC2_16816_R16`** | `1` *(on `sm_80+`)* | Native Ampere 1-pass `R=9..16` (`NP=4`) `mma.m16n8k16` dense decode GEMV (`EpStore` + `EpInject`) across 11 quantized/FP16/BF16/FP4 formats (`0` = split into two `R=8` passes). |
+| **`VX_PF_AMPERE_T64`** | `1` *(on `sm_80+`)* | Zero-shuffle Ampere `mma.m16n8k16` T64/Dynamic-`NB` S4 Dense + MoE prefill for FITQ-128 & 19 GGML formats including `Q4_K`/`Q5_K`/`Q3_K`/`Q2_K` (`0` = fallback to generic `pf_gemm_kernel`). |
+| **`VX_ALLOW_CROSS_ARCH_EXACT`** | `0` | **Unverified**: allows `--mode exact` on architectures without dedicated KL certification. |
+| **`VX_CPU_ISA`** | `auto` (`avx2`) | Host CPU expert kernel ISA (`avx2`, `scalar`, or opt-in `avxvnni`, `avx512vnni`, `avx512`). |
+| **`VX_S3`** / **`VX_S3_CROSS_NUMA`** | *(empty)* / `0` | Offloading track options and NUMA worker locality (`0` = primary local NUMA node). |
+| **`VX_PF_SHORT_MAX`** | *(auto)* | Prompt length threshold switching from `CertainChain` decode-graph prefill to S4 chunked prefill in `default` mode. |
+| **`VX_PAGED_KV`** / **`VX_RADIX_CACHE`** | `1` | 64-token physical KV paging and Copy-on-Write radix prefix caching (`0` = disable). |
+| **`VX_PREFILL_INTERLEAVE`** | `1` | Interleaves long-prompt prefill chunks with active decode requests (`0` = disable). |
+| **`VX_AUTO_KV_BUDGET`** | `1` | Sizes default serving slots/context via attention HBM + offloading slope solver (`0` = static defaults). |
+| **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
+| **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |
+| **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
+| **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
+
+> **Note on Internal `VX_*` Knobs**: The variables listed above form the supported public configuration surface. Undocumented `VX_*` diagnostic, ablation, and micro-benchmark variables in the source tree are internal development knobs subject to change or removal without notice.

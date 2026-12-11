@@ -4,7 +4,21 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
-## [Unreleased]
+## [0.1.8] - 2026-12-12
+
+### 8 GB WDDM / Mixed-Quant `ws_lend` Fix, Windows Direct-Pin Load, S4 cuBLAS Margin & `Qwen4-35B-A3B` Popularity Asset (#2, Fixes #1)
+- **Zero-Static-Slot & Mixed-Quant `ws_carve()` / `ws_lend()` / `grow_after_capture()` (`src/offload/moe_stage_host.cuh`, `src/offload/moe_stage_numa.cuh`)**:
+  - Fixed P0 bug where `ws_carve()` skipped size classes with `n_slots == 0` or `arena_bytes == 0`, which previously starved 2 of 3 expert size classes on mixed-quant GGUFs (`UD-Q4_K_XL`) or all classes on tight 8 GB WDDM GPUs; now proportionally allocates across all non-resident RAM-backed size classes (`!have[i] && host_ptr[i]`) with Pass 2 greedy tail packing.
+  - Restored `prepare()`'s `uniform_prior` layer round-robin tie-breaker (`ea < eb`) in `grow_after_capture()` and `ws_lend()`, ensured `ws_lend()` tops up remaining empty lent slots in descending `p_use` order after every prefill cycle, and guarded `static_excl` (`!has_future_dynamic`) so deferred `ws_lend`/`grow` dynamic slots retain demand-landing and G2 promotions.
+- **8 GB Windows WDDM Cap, Direct-Pin Chunk Loading & S4 cuBLAS Headroom (`src/gpu/engine.h`, `src/offload/moe_stage_{host,numa}.cuh`, `src/offload/engine_track.cuh`)**:
+  - Raised `wddm_proc_cap_bytes()` default from `0.765` (`6.57 GB`) to `0.865` (`7.43 GB / 7,086 MiB` on 8 GiB, overridable via `VX_WDDM_CAP_FRAC` in `[0.50, 0.95]`) and lowered `wddm_post_mb` from `380 → 256 MB`.
+  - Added Windows direct `<= 256 MiB` `cudaHostAllocMapped` chunk pinning (`VX_WIN_DIRECT_PIN=1` default), eliminating 2× host RAM spikes and pagefile thrashing during model load.
+  - Raised single-stage `<= 18 GiB` default `grow_margin_mb` from `0.0 → 64.0 MB`, preventing multi-class arena padding from starving `tpep_pf_ops.cu`'s cuBLAS dense prefill scratch buffer (`1,324 → 1,568 tok/s` 4K, `1,308 → 1,559 tok/s` 16K on RTX 3070 8 GB).
+- **Empirical `Qwen4-35B-A3B` Popularity Profile (`assets/qwen4_popularity.txt`, `src/serve/gpu_backend.cpp`, `src/spec/vx_spec_gpu.cpp`)**:
+  - Added `assets/qwen4_popularity.txt` (`40L × 256E = 10,240` exact integer routing counts from 20 `sparkDash` EN + `sparkDash-KO` transcripts totaling `11,359` tokens; top-15% covers `57.6%`, top-25% covers `73.0%`), auto-resolved for `Qwen4-35B-A3B` and verified in CI install layout.
+- **Verified RTX 3070 8 GB & RTX 3060 12 GB WDDM Results**:
+  - RTX 3070 8 GB `UD-Q4_K_XL` (`--ctx 16384 --slots 1`, 10-prompt `sparkDash` EN+KO Best-of-3): Default `relax` ON **`39.46 → 69.62 tok/s`** (**+76.4%**), Lossless `--no-relax` `T=0.0` **`37.12 → 68.51 tok/s`** (**+84.6%**), `T=0.7` lossless **`63.63 tok/s`**, `5.5K` Post-Prefill Decode **`37.62 → 52.93 tok/s`** (**+40.7%**), true `arena_bytes == 0` (`--expert-vram-gb 0`) **`27.09 → 53.56 tok/s`** (`ws_lend` `0 → 1,317` slots / `2.75 GB`), Pure Prefill `4K/5.5K/16K/32K` **`1,568 / 1,529 / 1,559 / 1,536 tok/s`**.
+  - RTX 3070 8 GB `FITQ-4.2bpw`: OOB `relax` ON **`113.98 tok/s`**, lossless `T=0.0` **`112.69 tok/s`**, `T=0.7` **`98.69 tok/s`**, WDDM `6.57 → 7.43 GB` **`91.80 → 108.86 tok/s`** (**+18.6%**).
 
 ### AmpereXceed `sm_80` / `sm_86` Release Readiness — A100 SXM4 NVLink & RTX 3060 12GB Offload Optimization
 - **8-Wide AVX2 Rotated-Activation CPU Expert Lane for `FITQ_T2..T5` (`src/offload/cpu_kernels.cpp`, `tests/quant_30fmt_fixture.cpp`)**:

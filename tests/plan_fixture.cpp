@@ -805,10 +805,28 @@ int main(int argc, char** argv) {
           prev_cap = cap;
           prev_res = res;
         }
+        const size_t cap_below_8g = vx::gpu::wddm_proc_cap_bytes(8'589'000'000ULL, false);
+        const size_t cap_above_8g = vx::gpu::wddm_proc_cap_bytes(8'591'000'000ULL, false);
+        check(cap_above_8g > cap_below_8g && cap_above_8g - cap_below_8g < 5'000'000ULL,
+              "wddm_proc_cap_bytes must have no discontinuity at 8 GiB boundary");
         const size_t cap_below = vx::gpu::wddm_proc_cap_bytes(11'999'000'000ULL, false);
         const size_t cap_above = vx::gpu::wddm_proc_cap_bytes(12'001'000'000ULL, false);
         check(cap_above - cap_below < 5'000'000ULL,
               "wddm_proc_cap_bytes must have no discontinuity at 12 GB boundary");
+        const size_t cap_8g_def = vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false);
+        check(cap_8g_def > 7'400'000'000ULL && cap_8g_def < 7'500'000'000ULL,
+              "wddm_proc_cap_bytes(8 GiB) default must be ~86.5% (~7.43 GB)");
+        {
+          ScopedEnv env_frac("VX_WDDM_CAP_FRAC", "0.765");
+          const size_t cap_8g_lo = vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false);
+          check(cap_8g_lo > 6'550'000'000ULL && cap_8g_lo < 6'600'000'000ULL,
+                "VX_WDDM_CAP_FRAC=0.765 override must yield ~6.57 GB on 8 GiB");
+        }
+        {
+          ScopedEnv env_oob("VX_WDDM_CAP_FRAC", "0.99");
+          check(vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false) == cap_8g_def,
+                "VX_WDDM_CAP_FRAC outside [0.50, 0.95] must be ignored");
+        }
 
         // When host RAM fits non-resident experts + PLE, Unknown/HddOnly storage does not reject startup budget
         vx::multi::PlanIn in_ple = asym;
@@ -1342,14 +1360,26 @@ int main(int argc, char** argv) {
                   fit_6g.fixed_no_kv_bytes + fit_6g.kv_total_bytes <= 5'500'000'000ULL,
                   "PASS 18: 6 GB resolve_kv_budget must disable auto-MTP and S4 workspace so fixed + KV fits in 5.50 GB");
 
-            // 8 GB Windows WDDM card (wddm_proc_cap_bytes = 6.57 GB usable): must disable auto-MTP, keep S4 prefill ON, clamp to 1 slot, and fit!
+            // 8 GB Windows WDDM card (wddm_proc_cap_bytes = 7.43 GB usable at 0.865 default): must disable auto-MTP, keep S4 prefill ON, and fit cleanly!
             const uint64_t wddm_8g = vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false);
             const auto fit_8g_wddm = vx::plan::resolve_kv_budget(
                 wddm_8g, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
                 vx::plan::recommended_serve_slots(wddm_8g), vx::plan::recommended_serve_context(wddm_8g));
-            check(fit_8g_wddm.disable_auto_mtp && !fit_8g_wddm.disable_s4_prefill && fit_8g_wddm.slots == 1 &&
+            check(fit_8g_wddm.disable_auto_mtp && !fit_8g_wddm.disable_s4_prefill &&
+                  fit_8g_wddm.slots >= 1 && fit_8g_wddm.slots <= 2 &&
                   fit_8g_wddm.fixed_no_kv_bytes + fit_8g_wddm.kv_total_bytes <= wddm_8g,
                   "PASS 18: 8 GB Windows WDDM resolve_kv_budget must disable auto-MTP, keep S4 prefill, and fit within WDDM cap");
+            // Tight 8 GB WDDM override (0.765 -> 6.57 GB usable): must still clamp down to 1 slot and fit cleanly.
+            {
+              ScopedEnv env_tight("VX_WDDM_CAP_FRAC", "0.765");
+              const uint64_t wddm_8g_tight = vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false);
+              const auto fit_8g_tight = vx::plan::resolve_kv_budget(
+                  wddm_8g_tight, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
+                  vx::plan::recommended_serve_slots(wddm_8g_tight), vx::plan::recommended_serve_context(wddm_8g_tight));
+              check(fit_8g_tight.disable_auto_mtp && !fit_8g_tight.disable_s4_prefill && fit_8g_tight.slots == 1 &&
+                    fit_8g_tight.fixed_no_kv_bytes + fit_8g_tight.kv_total_bytes <= wddm_8g_tight,
+                    "PASS 18: tight 6.57 GB WDDM cap must clamp to 1 slot while keeping S4 prefill");
+            }
 
             // 8 GB Linux card (7.10 GB usable): must disable auto-MTP, keep S4 prefill ON, clamp from 2x4096 to 1x4096, and fit!
             const auto fit_8g_lin = vx::plan::resolve_kv_budget(

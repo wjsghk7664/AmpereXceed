@@ -54,6 +54,7 @@ jobs:
           test -x /tmp/vx-install/bin/vx-serve
           test -x /tmp/vx-install/bin/vx-spec
           test -f /tmp/vx-install/share/amperexceed/assets/qwen38fn_popularity.txt
+          test -f /tmp/vx-install/share/amperexceed/assets/qwen4_popularity.txt
           test -f /tmp/vx-install/share/amperexceed/assets/qwen38fn_vocab64k_ids.txt
           test -f /tmp/vx-install/share/amperexceed/assets/qwen4_ko_vocab64k_ids.txt
           test -x /tmp/vx-install/share/amperexceed/scripts/vx_mtp_fetch.py

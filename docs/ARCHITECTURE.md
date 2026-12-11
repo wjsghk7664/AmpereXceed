@@ -111,8 +111,9 @@ CUDAXceed/
 │   └── ARCH_FORK_GUIDE.md             # Zero-conflict per-architecture fork pack guide (`src/arch/<pack>/`)
 ├── profiles/
 │   └── README.md                      # Hardware profile directory guide for architecture forks
-├── assets/                            # Bundled Qwen3.8-Flash-Next runtime data files
-│   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile
+├── assets/                            # Bundled runtime data files (Qwen3.8-Flash-Next & Qwen4-35B-A3B)
+│   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile (Qwen3.8-Flash-Next)
+│   ├── qwen4_popularity.txt           # Empirical per-layer MoE expert routing popularity profile (Qwen4-35B-A3B)
 │   └── qwen38fn_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping
 ├── scripts/                           # Standalone helper scripts
 │   ├── cx_verify.sh                   # Build & verification gate helper
@@ -432,8 +433,9 @@ CUDAXceed/
 │   └── ARCH_FORK_GUIDE.md             # 무충돌 아키텍처 포크 팩 가이드 (`src/arch/<pack>/`)
 ├── profiles/
 │   └── README.md                      # 아키텍처 포크용 하드웨어 프로파일 디렉터리 안내
-├── assets/                            # 기본 동봉 Qwen3.8-Flash-Next 런타임 데이터 파일
-│   ├── qwen38fn_popularity.txt        # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일
+├── assets/                            # 기본 동봉 런타임 데이터 파일 (Qwen3.8-Flash-Next & Qwen4-35B-A3B)
+│   ├── qwen38fn_popularity.txt        # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일 (Qwen3.8-Flash-Next)
+│   ├── qwen4_popularity.txt           # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일 (Qwen4-35B-A3B)
 │   └── qwen38fn_vocab64k_ids.txt      # 축소 64K 드래프트 어휘 토큰 ID 매핑 테이블
 ├── scripts/                           # 독립 보조 스크립트
 │   ├── cx_verify.sh                   # 빌드 및 검증 관문 헬퍼 스크립트

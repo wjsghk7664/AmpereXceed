@@ -1021,13 +1021,16 @@ class GpuBackend final : public Backend {
         if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(utf8_path(ep));
         if (!model_dir.empty()) {
           if (is_flash_next) pop_cands.push_back(model_dir / "qwen38fn_popularity.txt");
+          else if (is_qwen4_35b) pop_cands.push_back(model_dir / "qwen4_popularity.txt");
           pop_cands.push_back(model_dir / "popularity.txt");
           if (is_flash_next) pop_cands.push_back(model_dir / "vx_assets" / "qwen38fn_popularity.txt");
+          else if (is_qwen4_35b) pop_cands.push_back(model_dir / "vx_assets" / "qwen4_popularity.txt");
           pop_cands.push_back(model_dir / "vx_assets" / "popularity.txt");
           pop_cands.push_back(model_dir / "pop_all.bin");
         }
         for (const auto& dir : public_asset_dirs) {
           if (is_flash_next) pop_cands.push_back(dir / "qwen38fn_popularity.txt");
+          else if (is_qwen4_35b) pop_cands.push_back(dir / "qwen4_popularity.txt");
           pop_cands.push_back(dir / "popularity.txt");
         }
         c.popularity = pick_existing(pop_cands);

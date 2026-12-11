@@ -1095,7 +1095,7 @@ struct MoeStage::Impl {
 #if defined(_WIN32)
     if (wddm_active) {
       const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
-      double wddm_post_mb = 380.0;
+      double wddm_post_mb = 256.0;
       if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
         const double pm = std::atof(s_pm);
         if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
@@ -1115,6 +1115,10 @@ struct MoeStage::Impl {
       if (!planned[i]) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {  // prepare()'s order
       if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
+      if (uniform_prior && !cfg.reproducible) {
+        const size_t ea = a % static_cast<size_t>(E), eb = b % static_cast<size_t>(E);
+        if (ea != eb) return ea < eb;
+      }
       return a < b;
     });
     std::vector<int> more(cls_bytes.size(), 0);

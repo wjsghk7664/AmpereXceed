@@ -2085,6 +2085,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       std::vector<std::string> pop_cands;
       if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(ep);
       if (is_flash_next) add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
+      else if (is_qwen4_35b) add_asset_cands(pop_cands, d_dir, {"qwen4_popularity.txt", "popularity.txt"});
       else add_asset_cands(pop_cands, d_dir, {"popularity.txt"});
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());

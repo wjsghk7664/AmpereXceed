@@ -48,4 +48,4 @@ All 7 tiers retain dense projections (`2.8B`) in `Q8_0` and routers in `BF16`, e
 - **`V` (All-VRAM)**: Aggregate VRAM fits all routed experts + dense layers + KV cache (`0` misses).
 - **`VR` (VRAM + Pinned Host RAM)**: GPU(s) paired with pinned NUMA host RAM.
 - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: Low-RAM setups streaming cold experts from SSD.
-- **Bundled Assets**: `assets/qwen38fn_popularity.txt`, `assets/qwen38fn_vocab64k_ids.txt`, and `assets/qwen4_ko_vocab64k_ids.txt` are installed under `share/cudaxceed/assets/` (or `share/<brand>/assets/` for forks).
+- **Bundled Assets**: `assets/qwen38fn_popularity.txt`, `assets/qwen4_popularity.txt`, `assets/qwen38fn_vocab64k_ids.txt`, `assets/qwen38fn_enko_vocab128k_ids.txt`, `assets/qwen4_ko_vocab64k_ids.txt`, and `assets/qwen4_enko_vocab128k_ids.txt` are installed under `share/cudaxceed/assets/` (or `share/<brand>/assets/` for forks).

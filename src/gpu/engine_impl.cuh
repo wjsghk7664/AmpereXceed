@@ -2554,6 +2554,7 @@ struct Engine::Impl {
         double bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+          bool wddm_low_vram = false;
 #if defined(_WIN32)
           if (!cfg.sim_vram_applied && total_b > 0) {
             int tcc = 0;
@@ -2562,6 +2563,7 @@ struct Engine::Impl {
               const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
               const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
               free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
+              wddm_low_vram = (total_b <= (10ULL << 30));
             }
           }
 #endif
@@ -2578,6 +2580,17 @@ struct Engine::Impl {
           double stage_exp_b = 0;
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
           const bool has_explicit_chunk = (std::getenv("VX_PF_CHUNK") && std::atoi(std::getenv("VX_PF_CHUNK")) > 0);
+          if (wddm_low_vram && !has_explicit_chunk && stage_layer_max > 0) {
+            // On <= 10 GiB Windows WDDM cards, keep S4's sub-chunk scratch compact (sub=1024) while preserving
+            // chunk >= 8192 (1-pass 5.5K/8K prefill) and double-buffered H2D overlap, so S4 does not absorb the
+            // raised WDDM headroom into sub=2048/4096 scratch and trigger WDDM paging or starve s3:grow.
+            const char* env_wsub = std::getenv("VX_WDDM_S4_SUB");
+            const int wsub = (env_wsub && *env_wsub) ? std::atoi(env_wsub) : 1024;
+            if (wsub > 0 && pc.sub > wsub) {
+              pc.sub = wsub;
+              bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            }
+          }
           if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + 0.35e9 < static_cast<double>(free_b)) {
             const bool is_s7_stage = cfg.track_opts.count("s7") != 0;
             const int min_avs_c = (is_s7_stage && cfg.max_context >= 16384) ? 1024 : 256;

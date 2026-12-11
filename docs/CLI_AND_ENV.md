@@ -114,5 +114,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
 | **`VX_WDDM_CAP_FRAC`** / **`VX_WIN_DIRECT_PIN`** | `0.865` / `1` | Windows WDDM process VRAM cap fraction (`[0.50, 0.95]`, default `0.865` ≈ `7.43 GB` on 8 GiB) and direct `<= 256 MB` `cudaHostAllocMapped` chunk pinning (`1` eliminates 2x RAM spike during load; `0` uses `cudaHostRegister`). |
+| **`VX_WDDM_S4_SUB`** / **`VX_WDDM_GROW_FLOOR_MB`** | `1024` / `820` | On `<= 10 GiB` Windows WDDM cards, caps deferred S4 sub-chunk scratch (`sub=1024`, keeping single-pass `chunk>=8192` + 2-buf H2D) and sets `s3:grow` post-capture WDDM headroom floor beside a deferred S4 reserve. |
+| **`VX_HDD_SEQ_LOAD`** | `1` | Enables layer-wise sequential `gate`/`up`/`down` tensor-pass copy during single-threaded (`--load-threads 1`) HDD loads to avoid interleaved seeks (`0` disables). |
 
 > **Note on Internal `VX_*` Knobs**: The variables listed above form the supported public configuration surface. Undocumented `VX_*` diagnostic, ablation, and micro-benchmark variables in the source tree are internal development knobs subject to change or removal without notice.

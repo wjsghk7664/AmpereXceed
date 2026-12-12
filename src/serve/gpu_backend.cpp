@@ -394,6 +394,7 @@ class GpuBackend final : public Backend {
     c.popularity = get(eff_opts, "popularity", "");
     c.pull_ctas = eff_opts.count("pull-ctas") ? parse_strict_int(eff_opts.at("pull-ctas"), "--pull-ctas") : 0;
     if (c.pull_ctas < 0) fail("--pull-ctas {}: expected >= 0", c.pull_ctas);
+    c.load_threads_explicit = eff_opts.count("load-threads") > 0;
     c.load_threads = parse_strict_int(get(eff_opts, "load-threads", "16"), "--load-threads");
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);

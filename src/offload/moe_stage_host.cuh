@@ -455,6 +455,7 @@ namespace vx::offload {
     VX_CK(cudaMemGetInfo(&free_b, &total_b));
 #if defined(_WIN32)
     double wddm_clamped_off = 0.0;
+    bool wddm_active = false;
     if (cfg.vram_total_cap_bytes == 0 && total_b > 0) {
       // On Windows WDDM, cudaMemGetInfo(free_b) includes evictable background desktop apps (returning free_b = 0 when
       // browsers/IDE hold WDDM cache, even though cudaMalloc succeeds by evicting them) or reports up to 86% of total_b
@@ -463,6 +464,7 @@ namespace vx::offload {
       int tcc = 0;
       (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device);
       if (!tcc) {
+        wddm_active = true;
         const size_t raw_free_b = free_b;
         const uint64_t stage_used = cfg.engine_dev_bytes + dev_bytes;
         const size_t wddm_proc_cap = ::vx::gpu::wddm_proc_cap_bytes(total_b, false);
@@ -508,7 +510,19 @@ namespace vx::offload {
     // variants and auxiliary buffers) do not crowd out the prefill workspace at long context.
     // When s3:grow is enabled, placement reserves a wider margin and grow_after_capture() reclaims unused HBM after capture.
     const double base_extra_mb = low_vram ? std::min(cfg.vram_reserve_extra_mb, 120.0) : cfg.vram_reserve_extra_mb;
-    const double extra_mb = cfg.grow_margin_mb >= 0 ? std::max(base_extra_mb, kGrowPlaceExtraMb) : base_extra_mb;
+    double extra_mb = cfg.grow_margin_mb >= 0 ? std::max(base_extra_mb, kGrowPlaceExtraMb) : base_extra_mb;
+#if defined(_WIN32)
+    if (wddm_active && total_b > 0 && total_b <= 9'000'000'000ULL && cfg.grow_margin_mb >= 0 && reserve > 0) {
+      const char* env_wsub = std::getenv("VX_WDDM_S4_SUB");
+      const char* env_wfl = std::getenv("VX_WDDM_GROW_FLOOR_MB");
+      const bool wddm_sub_optin = (env_wsub && std::atoi(env_wsub) > 0) || (env_wfl && *env_wfl);
+      if (wddm_sub_optin) {
+        // When opting into compact 8 GiB WDDM S4 sub-chunk / grow tuning, widen pre-capture reserve headroom so
+        // grow_after_capture() places all 3 mixed-quant classes cleanly post-capture.
+        extra_mb = std::max(extra_mb, 750.0);
+      }
+    }
+#endif
     const uint64_t extra = reserve ? clamp_u64(extra_mb * 1e6, total_b > 0 ? total_b : (1ull << 52)) : 0;
     std::vector<int> cnt(cls_bytes.size(), 0);
     uint64_t used = 0, total_experts = 0;
@@ -1043,64 +1057,147 @@ namespace vx::offload {
         if (c.numa_node >= 0 && std::find(w_nodes.begin(), w_nodes.end(), c.numa_node) == w_nodes.end())
           w_nodes.push_back(c.numa_node);
 #endif
-      std::atomic<size_t> next{0};
       const std::vector<platform::LogicalCpu> load_cpus = fast_load ? stage_load_cpus() : cfg.cpu.p_cpus;
       const auto& cpus = !load_cpus.empty() ? load_cpus : cfg.cpu.p_cpus;
-      const int nt = std::max<int>(1, std::min<int>(32, cpus.empty() ? 8 : static_cast<int>(cpus.size())));
-      std::vector<std::thread> th;
-      struct JoinGuard {
-        std::vector<std::thread>& v;
-        ~JoinGuard() {
-          for (auto& t : v)
-            if (t.joinable()) t.join();
-        }
-      } jg{th};
-      for (int t = 0; t < nt; ++t)
-        th.emplace_back([&, t] {
+      int nt = std::max<int>(1, std::min<int>(32, cpus.empty() ? 8 : static_cast<int>(cpus.size())));
+      if (!fast_load) {
+        int cap = cfg.load_threads > 0 ? cfg.load_threads : 0;
+        if (const char* env_lt = std::getenv("VX_LOAD_THREADS"); env_lt && std::atoi(env_lt) > 0)
+          cap = std::atoi(env_lt);
+        if (cap > 0) nt = std::min(nt, cap);
+      }
+      const char* env_hseq = std::getenv("VX_HDD_SEQ_LOAD");
+      const bool seq_tensor_pass = (nt == 1) && (!env_hseq || !*env_hseq || std::atoi(env_hseq) != 0);
+      if (seq_tensor_pass) {
+        // Single-threaded HDD load: copy each layer's gate/up/down slabs in ascending mapped-address order
+        // (3 sequential ~180 MB passes per layer instead of 3x256 interleaved seeks across separate GGUF tensors).
+        // Run on a dedicated loader thread so pinning/NUMA policy does not leak onto the caller thread.
+        std::thread loader([&] {
           int thr_node = -1;
           if (!cpus.empty()) {
-            const auto& lc = cpus[static_cast<size_t>(t) % cpus.size()];
-            platform::pin_current_thread(lc);
-            thr_node = lc.numa_node;
+            platform::pin_current_thread(cpus.front());
+            thr_node = cpus.front().numa_node;
           }
 #if defined(__linux__)
           int cur_bind = -1;
+          const bool multi_numa_touch = !pool_host_alloc && cfg.pool_node < 0 && w_nodes.size() > 1;
 #endif
-          for (;;) {
-            const size_t q = next.fetch_add(1);
-            if (q >= jobs.size()) break;
-            int item_node = pref_node >= 0 ? pref_node : thr_node;
+          size_t q0 = 0;
+          while (q0 < jobs.size()) {
+            const size_t layer_idx = jobs[q0].first / E;
+            size_t q1 = q0 + 1;
+            while (q1 < jobs.size() && (jobs[q1].first / E) == layer_idx) ++q1;
+            const LayerBind& w = L[layer_idx];
+            std::pair<uintptr_t, int> passes[3] = {
+                {reinterpret_cast<uintptr_t>(w.gate_host), 0},
+                {reinterpret_cast<uintptr_t>(w.up_host), 1},
+                {reinterpret_cast<uintptr_t>(w.down_host), 2},
+            };
+            std::sort(passes, passes + 3,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (int p = 0; p < 3; ++p) {
+              const int kind = passes[p].second;
+              for (size_t q = q0; q < q1; ++q) {
+                const size_t it = jobs[q].first;
+                int item_node = pref_node >= 0 ? pref_node : thr_node;
 #if defined(__linux__)
-            if (!pool_host_alloc && cfg.pool_node < 0 && w_nodes.size() > 1) {
-              const int want_node = q < job_pref_nodes.size() ? job_pref_nodes[q] : w_nodes[(q / 8) % w_nodes.size()];
-              if (want_node != cur_bind) {
-                st_thread_prefer_node(want_node);
-                cur_bind = want_node;
-              }
-              item_node = want_node;
-            }
+                if (multi_numa_touch) {
+                  const int want_node = q < job_pref_nodes.size() ? job_pref_nodes[q] : w_nodes[(q / 8) % w_nodes.size()];
+                  if (want_node != cur_bind) {
+                    st_thread_prefer_node(want_node);
+                    cur_bind = want_node;
+                  }
+                  item_node = want_node;
+                }
 #endif
-            const size_t it = jobs[q].first;
-            expert_numa_node[it] = static_cast<int8_t>(std::clamp(item_node, -1, 127));
-            const LayerBind& w = L[it / E];
-            const int e = static_cast<int>(it % E);
-            uint8_t* d = direct_pin_chunks ? const_cast<uint8_t*>(hex[it].blob)
-                                           : (static_cast<uint8_t*>(pool) + jobs[q].second);
-            if (w.lane_from_canon) {
-              const int bt = kern::lane::base(static_cast<int>(w.t_gu));
-              kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, d, FF, w.gu_row);
-              kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(e) * w.slab_gu, d + w.slab_gu, FF, w.gu_row);
-            } else {
-              std::memcpy(d, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
-              std::memcpy(d + w.slab_gu, w.up_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
+                if (p == 0) expert_numa_node[it] = static_cast<int8_t>(std::clamp(item_node, -1, 127));
+                const int e = static_cast<int>(it % E);
+                uint8_t* d = direct_pin_chunks ? const_cast<uint8_t*>(hex[it].blob)
+                                               : (static_cast<uint8_t*>(pool) + jobs[q].second);
+                if (kind == 0) {
+                  if (w.lane_from_canon) {
+                    const int bt = kern::lane::base(static_cast<int>(w.t_gu));
+                    kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, d, FF, w.gu_row);
+                  } else {
+                    std::memcpy(d, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
+                  }
+                } else if (kind == 1) {
+                  if (w.lane_from_canon) {
+                    const int bt = kern::lane::base(static_cast<int>(w.t_gu));
+                    kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(e) * w.slab_gu, d + w.slab_gu, FF, w.gu_row);
+                  } else {
+                    std::memcpy(d + w.slab_gu, w.up_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
+                  }
+                } else {
+                  std::memcpy(d + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down, w.slab_down);
+                }
+              }
             }
-            std::memcpy(d + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down, w.slab_down);
+            q0 = q1;
           }
 #if defined(__linux__)
           if (cur_bind >= 0) st_thread_default_policy();
 #endif
         });
-      for (auto& t : th) t.join();
+        loader.join();
+        place_note += "hdd-seq-load; ";
+      } else {
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> th;
+        struct JoinGuard {
+          std::vector<std::thread>& v;
+          ~JoinGuard() {
+            for (auto& t : v)
+              if (t.joinable()) t.join();
+          }
+        } jg{th};
+        for (int t = 0; t < nt; ++t)
+          th.emplace_back([&, t] {
+            int thr_node = -1;
+            if (!cpus.empty()) {
+              const auto& lc = cpus[static_cast<size_t>(t) % cpus.size()];
+              platform::pin_current_thread(lc);
+              thr_node = lc.numa_node;
+            }
+#if defined(__linux__)
+            int cur_bind = -1;
+#endif
+            for (;;) {
+              const size_t q = next.fetch_add(1);
+              if (q >= jobs.size()) break;
+              int item_node = pref_node >= 0 ? pref_node : thr_node;
+#if defined(__linux__)
+              if (!pool_host_alloc && cfg.pool_node < 0 && w_nodes.size() > 1) {
+                const int want_node = q < job_pref_nodes.size() ? job_pref_nodes[q] : w_nodes[(q / 8) % w_nodes.size()];
+                if (want_node != cur_bind) {
+                  st_thread_prefer_node(want_node);
+                  cur_bind = want_node;
+                }
+                item_node = want_node;
+              }
+#endif
+              const size_t it = jobs[q].first;
+              expert_numa_node[it] = static_cast<int8_t>(std::clamp(item_node, -1, 127));
+              const LayerBind& w = L[it / E];
+              const int e = static_cast<int>(it % E);
+              uint8_t* d = direct_pin_chunks ? const_cast<uint8_t*>(hex[it].blob)
+                                             : (static_cast<uint8_t*>(pool) + jobs[q].second);
+              if (w.lane_from_canon) {
+                const int bt = kern::lane::base(static_cast<int>(w.t_gu));
+                kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, d, FF, w.gu_row);
+                kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(e) * w.slab_gu, d + w.slab_gu, FF, w.gu_row);
+              } else {
+                std::memcpy(d, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
+                std::memcpy(d + w.slab_gu, w.up_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
+              }
+              std::memcpy(d + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down, w.slab_down);
+            }
+#if defined(__linux__)
+            if (cur_bind >= 0) st_thread_default_policy();
+#endif
+          });
+        for (auto& t : th) t.join();
+      }
       if (!pool_host_alloc && !direct_pin_chunks) record_pool_placement();
       if (direct_pin_chunks) {
         // Already pinned & mapped directly into pool_fallback_chunks.

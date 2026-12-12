@@ -110,6 +110,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PREFILL_INTERLEAVE`** | `1` | Interleaves long-prompt prefill chunks with active decode requests (`0` = disable). |
 | **`VX_AUTO_KV_BUDGET`** | `1` | Sizes default serving slots/context via attention HBM + offloading slope solver (`0` = static defaults). |
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
+| **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `0` / `128` | Opt-in (`1`) progressive async multi-wave H2D fill for post-prefill lent S4 workspace (cuts post-prefill TTFT by syncing only Wave 0 before Token 0, trading early-decode PCIe overlap; `VX_WS_LEND_WAVE_MB` sets per-wave MiB cap in `[64, 4096]`). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |

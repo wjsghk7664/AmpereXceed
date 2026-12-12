@@ -2827,7 +2827,7 @@ bool pf_tpep_device_shared(int dev) {
   return (dev >= 0 && dev < 64) && g_tpep_shared_dev_count[dev].load(std::memory_order_acquire) > 0;
 }
 
-static bool g_cublas_roomy[64] = {};
+static int g_cublas_tier[64] = {};  // 0: tight (<256 MiB), 1: mid (256..512 MiB), 2: roomy (>=512 MiB)
 
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
   if (dev < 0 || dev >= 64) return false;
@@ -2850,11 +2850,12 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
         if (free_b >= (18ull << 20)) {
           if (g_cublas_api.create_fn(&D.handle) == 0) {
             if (g_cublas_api.set_math_fn) g_cublas_api.set_math_fn(D.handle, TpCublasApi::MATH_TC);
-            const bool roomy = (free_b >= (512ull << 20));
-            g_cublas_roomy[dev] = roomy;
-            const size_t ws_b = roomy ? (32ull << 20)
-                                      : ((free_b >= (64ull << 20)) ? (4ull << 20)
-                                         : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20)));
+            const int tier = (free_b >= (512ull << 20)) ? 2 : ((free_b >= (256ull << 20)) ? 1 : 0);
+            g_cublas_tier[dev] = tier;
+            const size_t ws_b = (tier >= 2) ? (32ull << 20)
+                                : ((tier == 1) ? (16ull << 20)
+                                   : ((free_b >= (64ull << 20)) ? (4ull << 20)
+                                      : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20))));
             if (g_cublas_api.set_ws_fn) {
               if (cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
                 g_cublas_api.set_ws_fn(D.handle, D.ws, ws_b);
@@ -2870,11 +2871,12 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
     }
   }
   if (!D.usable) return false;
-  const bool roomy = g_cublas_roomy[dev];
-  if (!roomy && w_elems > (8ull << 20)) return false;  // tight-VRAM ranks preserve 16 MB cap
+  const int tier = g_cublas_tier[dev];
+  const size_t max_w_e = (tier >= 2) ? (64ull << 20) : ((tier == 1) ? (36ull << 20) : (8ull << 20));
+  if (w_elems > max_w_e) return false;
   constexpr size_t kGuardB = (32ull << 20);
   constexpr size_t kMinSliceE = 128ull * 2560ull;  // 640 KB min row-slice buffer (128+ rows @ K=2560)
-  const size_t kMaxXSliceE = roomy ? (128ull << 20) : (8ull << 20);  // up to 256 MB on roomy VRAM (full T=8192/16384 X-cache hit)
+  const size_t kMaxXSliceE = (tier >= 2) ? (128ull << 20) : ((tier == 1) ? (16ull << 20) : (8ull << 20));
   if (x_elems > kMaxXSliceE) x_elems = kMaxXSliceE;
   if (w_elems > D.w_cap) {
     size_t free_b = 0, tot_b = 0;

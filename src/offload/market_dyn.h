@@ -139,8 +139,9 @@ class MovingMarket final : public mem::Market {
   void abort_window(bool victims_untouched = false);
   // Only between windows, after the copy stream is quiescent. ok=false releases a failed/canceled copy's slot.
   // Duplicate/stale/wrong-owner completion is rejected. A demand duplicate keeps the first Moving placement.
-  bool finish_refill(const RefillTicket& ticket, bool ok);
+  bool finish_refill(const RefillTicket& ticket, bool ok, bool count_promotion = true);
   std::vector<TablePatch> take_pending_patches();
+  uint32_t last_epoch() const { return last_epoch_; }
 
   bool resident(int layer, int expert) const { return slot_of_[idx(layer, expert)] >= 0 && st_[idx(layer, expert)] == mem::State::Ready; }
   bool pinned(int layer, int expert) const { return pin_[idx(layer, expert)] != 0; }
@@ -176,7 +177,7 @@ class MovingMarket final : public mem::Market {
   // the blobs and publishes the table before the next window). Placed or pinned items are skipped; at most max_bytes.
   std::vector<Landing> place_lent(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes);
   std::vector<RefillTicket> place_lent_async(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes,
-                                             uint32_t epoch = 0);
+                                             uint32_t completed_epoch, size_t* cursor = nullptr, uint32_t epoch = 0);
   bool lent_open() const { return lent_open_; }
   uint64_t lent_bytes() const;
   int lent_slots() const;

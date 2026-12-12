@@ -497,7 +497,7 @@ void MovingMarket::abort_window(bool victims_untouched) {
   end_window(last_epoch_, {}, all_popped, nullptr);
 }
 
-bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
+bool MovingMarket::finish_refill(const RefillTicket& t, bool ok, bool count_promotion) {
   if (t.owner != this || window_open_ || t.layer < 0 || t.layer >= NL_ || t.expert < 0 || t.expert >= E_ ||
       t.cls < 0 || static_cast<size_t>(t.cls) >= slots_.size() || t.cls != cls_of_layer_[static_cast<size_t>(t.layer)] ||
       t.slot < 0 || static_cast<size_t>(t.slot) >= slots_[static_cast<size_t>(t.cls)].size()) return false;
@@ -507,7 +507,7 @@ bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
       slot_of_[i] != t.slot || gen_[i] != t.generation || st_[i] != State::Moving || leases_[i]) return false;
   r.refill = false;
   ready({mem::ItemKind::Expert, t.layer, t.expert}, ok);
-  if (ok) ++st_count_.promotions;
+  if (ok && count_promotion) ++st_count_.promotions;
   return true;
 }
 
@@ -657,23 +657,40 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
 }
 
 std::vector<RefillTicket> MovingMarket::place_lent_async(const std::vector<std::pair<int, int>>& items,
-                                                         uint64_t max_bytes, uint32_t epoch) {
+                                                         uint64_t max_bytes, uint32_t completed_epoch,
+                                                         size_t* cursor, uint32_t epoch) {
   std::vector<RefillTicket> out;
   if (!lent_open_ || window_open_ || !max_bytes) return out;
   std::vector<size_t> next(cls_.size());
   for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
   uint64_t bytes = 0;
-  for (const auto& [l, e] : items) {
+  const size_t start = cursor ? std::min(*cursor, items.size()) : 0;
+  size_t first_deferred = items.size();
+  for (size_t k = start; k < items.size(); ++k) {
+    const auto [l, e] = items[k];
     if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
     const size_t it = idx(l, e);
     if (slot_of_[it] >= 0 || pin_[it]) continue;
     const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
     auto& sl = slots_[c];
-    while (next[c] < sl.size() && (sl[next[c]].owner >= 0 || sl[next[c]].victim || sl[next[c]].refill || sl[next[c]].pf))
+    bool pending_free_after = false;
+    while (next[c] < sl.size()) {
+      const SlotRec& cand = sl[next[c]];
+      if (cand.owner < 0 && !cand.victim && !cand.refill && !cand.pf) {
+        if (exec::vx_reached(completed_epoch, cand.free_after)) break;
+        pending_free_after = true;
+      }
       ++next[c];
-    if (next[c] >= sl.size()) continue;
+    }
+    if (next[c] >= sl.size()) {
+      if (pending_free_after && first_deferred == items.size()) first_deferred = k;
+      continue;
+    }
     const uint64_t b = blob_[static_cast<size_t>(l)];
-    if (bytes + b > max_bytes) break;
+    if (bytes + b > max_bytes) {
+      if (first_deferred == items.size()) first_deferred = k;
+      continue;  // keep scanning so smaller mixed-quant classes still pack into this wave
+    }
     const size_t s = next[c]++;
     SlotRec& r = sl[s];
     r.owner = static_cast<int>(it);
@@ -688,6 +705,7 @@ std::vector<RefillTicket> MovingMarket::place_lent_async(const std::vector<std::
     bytes += b;
     out.push_back({this, l, e, static_cast<int>(c), static_cast<int>(s), r.gen, epoch});
   }
+  if (cursor) *cursor = first_deferred;
   st_count_.rent_per_byte = rent();
   return out;
 }

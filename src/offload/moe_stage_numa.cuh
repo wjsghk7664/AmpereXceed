@@ -386,7 +386,10 @@ struct MoeStage::Impl {
   cudaEvent_t ws_bg_ev = nullptr;
   std::vector<RefillTicket> ws_bg_tickets;
   std::vector<std::pair<int, int>> ws_bg_want;
+  size_t ws_bg_cursor = 0;
   uint64_t ws_bg_rem_cap = 0;
+  uint64_t ws_bg_wave_bytes = 128ull << 20;
+  uint64_t ws_bg_waves = 0, ws_bg_items = 0, ws_bg_bytes = 0;
   bool ws_bg_in_flight = false;
   StageReport acc;
   bool prefill_window = false;
@@ -687,6 +690,7 @@ struct MoeStage::Impl {
     // Synchronize all owned streams before freeing any pinned host or device memory.
     if (wb_st) (void)cudaStreamSynchronize(wb_st);
     if (refill) (void)cudaStreamSynchronize(refill);
+    if (ws_bg_stream) (void)cudaStreamSynchronize(ws_bg_stream);
     if (side) (void)cudaStreamSynchronize(side);
     if (pull_st) (void)cudaStreamSynchronize(pull_st);
     if (pred_st) (void)cudaStreamSynchronize(pred_st);

@@ -1795,6 +1795,7 @@ namespace vx::offload {
       ~LentRollbackGuard() {
         if (committed) return;
         try {
+          if (self->ws_bg_stream) (void)cudaStreamSynchronize(self->ws_bg_stream);
           (void)self->mk->close_lent(nullptr);
           self->mk->take_pending_patches();
           self->upload_full_table();
@@ -1809,15 +1810,18 @@ namespace vx::offload {
                                     : 0ull);
     std::vector<std::pair<int, int>> want;
     want.reserve(hints.size());
-    for (const auto& [l, e] : hints)
-      if (l >= 0 && l < NL && e >= 0 && e < E && host_ptr[static_cast<size_t>(l) * E + e]) want.push_back({l, e});
+    for (const auto& [l, e] : hints) {
+      if (l < 0 || l >= NL || e < 0 || e >= E) continue;
+      const size_t i = static_cast<size_t>(l) * E + e;
+      if (host_ptr[i] && i < hex.size() && hex[i].blob) want.push_back({l, e});
+    }
     // After applying the current prefill's routing hints, fill any remaining empty lent slots in descending
     // popularity/EWMA utility order so decode always starts with a fully populated lent VRAM cache (even after
     // short/medium prefills whose hints cover only a fraction of the lent slots).
     if (p_use.size() == static_cast<size_t>(NL) * E) {
       std::vector<size_t> order;
       for (size_t i = 0; i < p_use.size(); ++i)
-        if (host_ptr[i]) order.push_back(i);
+        if (host_ptr[i] && i < hex.size() && hex[i].blob) order.push_back(i);
       std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
         if (uniform_prior && !cfg.reproducible) {
@@ -1828,21 +1832,18 @@ namespace vx::offload {
       });
       for (size_t i : order) want.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
     }
-    static const int async_lend_env = [] {
-      const char* e = std::getenv("VX_WS_LEND_ASYNC");
-      return (e && *e) ? std::atoi(e) : 1;
-    }();
-    static const uint64_t wave_mb = [] {
-      const char* e = std::getenv("VX_WS_LEND_WAVE_MB");
-      const int v = (e && *e) ? std::atoi(e) : 512;
-      return static_cast<uint64_t>(std::clamp(v, 64, 4096));
-    }();
-    const uint64_t wave_bytes = wave_mb << 20;
+    const char* env_async = std::getenv("VX_WS_LEND_ASYNC");
+    const bool async_lend_on = (env_async && *env_async && std::atoi(env_async) != 0);
+    const char* env_wmb = std::getenv("VX_WS_LEND_WAVE_MB");
+    const int raw_wmb = (env_wmb && *env_wmb) ? std::atoi(env_wmb) : 128;
+    ws_bg_wave_bytes = static_cast<uint64_t>(std::clamp(raw_wmb, 64, 4096)) << 20;
+    const uint64_t eff_cap = std::min(cap, mk->lent_bytes());
+    const bool post_prefill_lend = (ws_lends > 0) || !hints.empty();
     const bool use_async_waves =
-        (async_lend_env != 0) && !avs_switch && !cfg.reproducible &&
+        async_lend_on && post_prefill_lend && !avs_switch && !cfg.tier && !cfg.reproducible &&
         cfg.force != PathForce::Fallback && cfg.force != PathForce::Cpu &&
-        cap > wave_bytes && !want.empty();
-    const uint64_t wave0_cap = use_async_waves ? std::min(cap, wave_bytes) : cap;
+        eff_cap > ws_bg_wave_bytes && !want.empty();
+    const uint64_t wave0_cap = use_async_waves ? std::min(cap, ws_bg_wave_bytes) : cap;
     const std::vector<Landing> placed = wave0_cap ? mk->place_lent(want, wave0_cap) : std::vector<Landing>{};
     uint64_t wave0_bytes = 0;
     if (!placed.empty()) {
@@ -1865,80 +1866,101 @@ namespace vx::offload {
     ++ws_lends;
     ws_fill_items += placed.size();
     ws_fill_s += st_now_s() - t0;
+    ws_bg_want.clear();
+    ws_bg_cursor = 0;
+    ws_bg_rem_cap = 0;
     if (use_async_waves) {
       ws_bg_want = std::move(want);
       ws_bg_rem_cap = (cap == ~0ull) ? ~0ull : (cap > wave0_bytes ? (cap - wave0_bytes) : 0ull);
-      ws_bg_launch_wave();  // non-blocking Wave 1 DMA starts immediately while Token 0 runs
+      if (!trial_active) ws_bg_launch_wave(mk->last_epoch());  // non-blocking Wave 1 DMA (deferred during startup-trial)
     }
     if (avs_switch) avs_try_on();
     pre_redo_window();  // Re-prepare the cancelled pre-launched window with the lent slots open and populated
   }
 
-  void ws_bg_launch_wave() {
-    if (!ws_open || ws_bg_in_flight || ws_bg_want.empty() || !ws_bg_rem_cap) return;
-    static const uint64_t wave_mb = [] {
-      const char* e = std::getenv("VX_WS_LEND_WAVE_MB");
-      const int v = (e && *e) ? std::atoi(e) : 512;
-      return static_cast<uint64_t>(std::clamp(v, 64, 4096));
-    }();
-    const uint64_t budget = std::min(ws_bg_rem_cap, wave_mb << 20);
-    std::vector<RefillTicket> tickets = mk->place_lent_async(ws_bg_want, budget, 0u);
-    if (tickets.empty()) {
+  void ws_bg_launch_wave(uint32_t completed_epoch) noexcept {
+    if (!ws_open || ws_bg_in_flight || ws_bg_want.empty() || !ws_bg_rem_cap || trial_active) return;
+    const uint64_t budget = std::min(ws_bg_rem_cap, ws_bg_wave_bytes);
+    std::vector<RefillTicket> tickets;
+    try {
+      tickets = mk->place_lent_async(ws_bg_want, budget, completed_epoch, &ws_bg_cursor, completed_epoch);
+    } catch (...) {
       ws_bg_want.clear();
+      ws_bg_cursor = 0;
       ws_bg_rem_cap = 0;
       return;
     }
-    if (!ws_bg_stream) VX_CK(cudaStreamCreateWithFlags(&ws_bg_stream, cudaStreamNonBlocking));
-    if (!ws_bg_ev) VX_CK(cudaEventCreateWithFlags(&ws_bg_ev, cudaEventDisableTiming));
-    struct WsBgGuard {
-      Impl* self;
-      std::vector<RefillTicket>* tks;
-      bool committed = false;
-      ~WsBgGuard() {
-        if (committed) return;
-        if (self->ws_bg_stream) (void)cudaStreamSynchronize(self->ws_bg_stream);
-        if (self->mk) {
-          for (const RefillTicket& t : *tks) {
-            try { (void)self->mk->finish_refill(t, false); } catch (...) {}
-          }
+    if (tickets.empty()) {
+      ws_bg_want.clear();
+      ws_bg_cursor = 0;
+      ws_bg_rem_cap = 0;
+      return;
+    }
+    auto rollback = [&]() noexcept {
+      if (ws_bg_stream) (void)cudaStreamSynchronize(ws_bg_stream);
+      if (mk) {
+        for (const RefillTicket& t : tickets) {
+          try { (void)mk->finish_refill(t, false, false); } catch (...) {}
         }
-        tks->clear();
-        self->ws_bg_want.clear();
-        self->ws_bg_rem_cap = 0;
-        self->ws_bg_in_flight = false;
       }
-    } guard{this, &tickets, false};
+      tickets.clear();
+      ws_bg_want.clear();
+      ws_bg_cursor = 0;
+      ws_bg_rem_cap = 0;
+      ws_bg_in_flight = false;
+    };
+    if (!ws_bg_stream && cudaStreamCreateWithFlags(&ws_bg_stream, cudaStreamNonBlocking) != cudaSuccess) {
+      (void)cudaGetLastError();
+      rollback();
+      return;
+    }
+    if (!ws_bg_ev && cudaEventCreateWithFlags(&ws_bg_ev, cudaEventDisableTiming) != cudaSuccess) {
+      (void)cudaGetLastError();
+      rollback();
+      return;
+    }
     uint64_t used_b = 0;
     for (const RefillTicket& t : tickets) {
       const size_t i = static_cast<size_t>(t.layer) * E + t.expert;
-      const uint8_t* src = hex[i].blob;
+      const uint8_t* src = (i < hex.size()) ? hex[i].blob : nullptr;
+      const uint64_t dst = mk->ptr(t.layer, t.expert);
       const size_t b = static_cast<size_t>(L[t.layer].blob);
-      VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(t.layer, t.expert)), src, b,
-                            cudaMemcpyHostToDevice, ws_bg_stream));
+      if (!src || !dst ||
+          cudaMemcpyAsync(reinterpret_cast<void*>(dst), src, b, cudaMemcpyHostToDevice, ws_bg_stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        rollback();
+        return;
+      }
       used_b += b;
     }
-    VX_CK(cudaEventRecord(ws_bg_ev, ws_bg_stream));
+    if (cudaEventRecord(ws_bg_ev, ws_bg_stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      rollback();
+      return;
+    }
     ws_bg_tickets = std::move(tickets);
     ws_bg_in_flight = true;
+    ++ws_bg_waves;
+    ws_bg_items += ws_bg_tickets.size();
+    ws_bg_bytes += used_b;
     ws_fill_bytes += used_b;
     ws_fill_items += ws_bg_tickets.size();
     if (ws_bg_rem_cap != ~0ull) ws_bg_rem_cap = (ws_bg_rem_cap > used_b) ? (ws_bg_rem_cap - used_b) : 0ull;
-    guard.committed = true;
   }
 
-  void poll_ws_bg() {
+  void poll_ws_bg(uint32_t epoch) {
     if (held > 0) return;
     if (ws_bg_in_flight) {
       const cudaError_t r = cudaEventQuery(ws_bg_ev);
       if (r == cudaErrorNotReady) return;
       VX_CK(r);
       for (const RefillTicket& t : ws_bg_tickets)
-        if (!mk->finish_refill(t, true)) fail("s3: stale ws_bg refill completion epoch {} slot {}", t.epoch, t.slot);
+        if (!mk->finish_refill(t, true, false)) fail("s3: stale ws_bg refill completion epoch {} slot {}", t.epoch, t.slot);
       ws_bg_tickets.clear();
       ws_bg_in_flight = false;
     }
-    if (ws_open && !ws_bg_want.empty() && ws_bg_rem_cap > 0) {
-      ws_bg_launch_wave();
+    if (ws_open && !trial_active && !ws_bg_want.empty() && ws_bg_rem_cap > 0) {
+      ws_bg_launch_wave(epoch - 1);
     }
   }
 
@@ -1998,11 +2020,12 @@ namespace vx::offload {
     }
     if (ws_bg_in_flight) {
       for (const RefillTicket& t : ws_bg_tickets)
-        if (!mk->finish_refill(t, true)) fail("s3: ws_lend: stale ws_bg completion epoch {} slot {}", t.epoch, t.slot);
+        if (!mk->finish_refill(t, true, false)) fail("s3: ws_lend: stale ws_bg completion epoch {} slot {}", t.epoch, t.slot);
       ws_bg_tickets.clear();
       ws_bg_in_flight = false;
     }
     ws_bg_want.clear();
+    ws_bg_cursor = 0;
     ws_bg_rem_cap = 0;
     std::vector<int> dropped;
     if (!mk->close_lent(&dropped)) fail("s3: ws_lend: a lent slot is still in use at the prefill start (victim, refill or lease)");
@@ -2044,11 +2067,12 @@ namespace vx::offload {
         refill_in_flight = false;
       }
       if (ws_bg_in_flight) {
-        for (const RefillTicket& t : ws_bg_tickets) (void)mk->finish_refill(t, false);
+        for (const RefillTicket& t : ws_bg_tickets) (void)mk->finish_refill(t, false, false);
         ws_bg_tickets.clear();
         ws_bg_in_flight = false;
       }
       ws_bg_want.clear();
+      ws_bg_cursor = 0;
       ws_bg_rem_cap = 0;
       (void)mk->close_lent(nullptr);
       try { upload_full_table(); } catch (...) {}

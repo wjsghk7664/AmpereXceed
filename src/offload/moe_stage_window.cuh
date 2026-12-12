@@ -101,7 +101,7 @@
     }
     const double h0 = st_now_s();
     poll_refill();
-    poll_ws_bg();
+    poll_ws_bg(epoch);
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
     std::vector<int> free_c(ncls, 0);
@@ -124,7 +124,7 @@
     const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::clamp(sc->g2_budget(), 0, gpu::kMaxG2);
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
-    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight) {  // single mode: also the margin when the budget is 0
+    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight && !ws_bg_in_flight) {  // single mode: also the margin when the budget is 0
       std::vector<double> rent(ncls, 1e300);
       for (int c = 0; c < ncls; ++c)
         if (free_c[static_cast<size_t>(c)] > 0) rent[static_cast<size_t>(c)] = 0.0;
@@ -253,7 +253,7 @@
     //   6) Reproducible/Exact Mode Guard: !cfg.reproducible && !fixed
     //   7) NUMA / Sub-Socket Bandwidth Cap: util_cpu < cfg.shadow_util_cap && util_link < cfg.shadow_util_cap
     if (cfg.shadow_tail && !cfg.tier && !all_vram_static_fast() &&
-        !refill_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
+        !refill_in_flight && !ws_bg_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
       const Scheduler::DiagGlobal g = sc->diag_global();
       const Scheduler::DiagLayer d0 = sc->diag_layer(0);
       const double margin_us = d0.ov_us - d0.chunk_us;
@@ -321,6 +321,7 @@
     }
     if (lane && sh_host)
       std::atomic_ref<uint32_t>(reinterpret_cast<GlobalWords*>(sh_host)->window_open).store(0, std::memory_order_release);
+    const bool had_patches = ctl && ctl->n_patch > 0;
     if (ctl) {
       ctl->armed = 0;
       ctl->n_patch = 0;
@@ -328,8 +329,9 @@
       std::fill(std::begin(ctl->n_vic), std::end(ctl->n_vic), 0);
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
+    const bool need_dev = !victims_untouched || (had_patches && D.vram_ptr != nullptr);
     int prev_dev = -1;
-    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool have_prev = need_dev && (cudaGetDevice(&prev_dev) == cudaSuccess);
     struct RestoreDev {
       int prev;
       int cur;
@@ -337,11 +339,11 @@
       ~RestoreDev() {
         if (active && prev != cur) (void)cudaSetDevice(prev);
       }
-    } restore_dev{prev_dev, device, have_prev && !victims_untouched};
+    } restore_dev{prev_dev, device, have_prev};
+    if (need_dev && have_prev && prev_dev != device) (void)cudaSetDevice(device);
     if (!victims_untouched) {
-      if (have_prev && prev_dev != device) (void)cudaSetDevice(device);
       bool sync_ok = true;
-      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st}) {
+      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st, ws_bg_stream}) {
         if (s && cudaStreamSynchronize(s) != cudaSuccess) sync_ok = false;
       }
       if (!sync_ok) return;
@@ -350,7 +352,7 @@
     if (mk) {
       try {
         mk->abort_window(victims_untouched);
-        if (!victims_untouched && D.vram_ptr) {
+        if ((!victims_untouched || had_patches) && D.vram_ptr) {
           (void)mk->take_pending_patches();
           upload_full_table();
         }
@@ -1440,11 +1442,14 @@
     const MarketStats ms = mk->stats();
     s += std::format("\n  market: landings {} promoted {} victims used {} returned {} rent {:.3g} us/B", ms.landings, ms.promotions, ms.victims_used,
                      ms.victims_returned, ms.rent_per_byte);
-    if (cfg.ws_lend)
+    if (cfg.ws_lend) {
       s += std::format("\n  ws_lend: {} lent slots ({:.2f} GB, {}), lends {} reclaims {} (dropped {} copies, {:.1f} ms each), "
-                       "fill {} experts {:.2f} GB in {:.2f} s each", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
+                       "fill {} experts {:.2f} GB in {:.2f} s sync", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
                        ws_lends, ws_reclaims, ws_dropped, ws_reclaims ? 1e3 * ws_reclaim_s / static_cast<double>(ws_reclaims) : 0.0,
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
+      if (ws_bg_waves > 0)
+        s += std::format(" (async {} waves: {} experts {:.2f} GB)", ws_bg_waves, ws_bg_items, ws_bg_bytes / 1e9);
+    }
     if (cfg.ws_lend && cfg.pre_launch) {
       s += std::format("\n  ws_lend x pre_launch: pre-launched windows cancelled at a reclaim / lend {}, prepared again {}",
                        pre_cancels, pre_redos);
@@ -1847,7 +1852,7 @@ exec::DrainState MoeStage::poll_side() const {
   const cudaError_t result = cudaStreamQuery(impl_->side);
   if (result == cudaErrorNotReady) return exec::DrainState::Pending;
   VX_CK(result);
-  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
+  for (cudaStream_t st : {impl_->refill, impl_->ws_bg_stream, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
     if (!st) continue;
     const cudaError_t q = cudaStreamQuery(st);
     if (q == cudaErrorNotReady) return exec::DrainState::Pending;

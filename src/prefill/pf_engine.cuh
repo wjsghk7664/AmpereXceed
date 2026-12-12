@@ -4854,6 +4854,15 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       has_live_budget = true;
     }
   }
+  if (!e.tp_dense_active && e.cfg.ep_world <= 1 && has_live_budget) {
+    VX_CK(cudaSetDevice(e.cfg.device));
+    size_t cur_free = 0, cur_total = 0;
+    if (Prefiller::Impl::pf_mem_get_info(e, &cur_free, &cur_total) == cudaSuccess &&
+        cur_free > (160ULL << 20)) {
+      const double live_cap = static_cast<double>(cur_free - (144ULL << 20));
+      if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
+    }
+  }
   if (!explicit_chunk && allow_lossy_pf) {
     const char* env_auto_chunk = std::getenv("VX_AUTO_PF_CHUNK");
     const bool auto_chunk_on = !(env_auto_chunk && env_auto_chunk[0] == '0');
@@ -4886,12 +4895,17 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
       const double eff_link_gbs = std::max(1.0, e.link_gbs > 0.0 ? e.link_gbs : 8.0);
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
-      auto ws_fn = [&](int c, int s) {
+      if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
+        cfg.sel_rows = std::min(cfg.sel_rows, 64);
+      }
+      auto ws_fn_idx = [&](int c, int s, bool idx_tc_on) {
         PfConfig tc = cfg;
         tc.chunk = c;
         tc.sub = s;
+        tc.idx_tc = idx_tc_on;
         return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max);
       };
+      auto ws_fn = [&](int c, int s) { return ws_fn_idx(c, s, cfg.idx_tc); };
       int wddm_sub_cap = 0;
 #if defined(_WIN32)
       if (!e.cfg.sim_vram_applied) {
@@ -4906,9 +4920,28 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         }
       }
 #endif
-      const int min_s = std::min(wddm_sub_cap > 0 ? std::min(1024, wddm_sub_cap) : 1024, max_c);
+      const int min_s = std::min(wddm_sub_cap > 0 ? std::min(512, wddm_sub_cap) : 512, max_c);
+      bool picked_ok = false;
+      PfSize picked{};
       if (ws_fn(min_s, min_s) <= reserve_budget_b) {
-        const PfSize picked = pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn);
+        picked = pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn);
+        picked_ok = true;
+      }
+      if (!e.tp_dense_active && e.cfg.ep_world <= 1 && cfg.idx_tc && e.cfg.max_context >= 524288 &&
+          reserve_budget_b < 2.4e9 && (!picked_ok || picked.chunk < 2048)) {
+        auto ws_fn_noidx = [&](int c, int s) { return ws_fn_idx(c, s, false); };
+        if (ws_fn_noidx(min_s, min_s) <= reserve_budget_b) {
+          const PfSize picked_noidx =
+              pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn_noidx);
+          if (picked_noidx.chunk >= 2048 &&
+              (!picked_ok || picked_noidx.chunk > picked.chunk || picked_noidx.us_per_row < picked.us_per_row)) {
+            cfg.idx_tc = false;
+            picked = picked_noidx;
+            picked_ok = true;
+          }
+        }
+      }
+      if (picked_ok) {
         cfg.chunk = picked.chunk;
         cfg.sub = picked.sub;
         if (wddm_sub_cap > 0 && cfg.sub > wddm_sub_cap) {
@@ -5260,7 +5293,7 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
                       const std::function<double(int, int)>& ws_bytes) {
   PfSize best;
   std::string note;
-  const std::pair<int, double> subs[] = {{4096, 1.0}, {2048, 1.08}, {1024, 1.22}};
+  const std::pair<int, double> subs[] = {{4096, 1.0}, {2048, 1.08}, {1024, 1.22}, {512, 1.38}};
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (ws_bytes(s, s) > budget_bytes) continue;

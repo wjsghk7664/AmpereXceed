@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.1.8 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.1.9 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -555,6 +555,8 @@ add_library(vxhost STATIC
   src/ref/ref_model.cpp
   src/mem/market.cpp
   src/kern/registry.cpp
+  src/vision/image.cpp
+  src/vision/vision_model.cpp
 )
 target_include_directories(vxhost PUBLIC src)
 target_include_directories(vxhost SYSTEM PRIVATE third_party)
@@ -577,9 +579,9 @@ if(VX_CUDA)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
   endif()
-  add_library(vxcuda STATIC src/probe/probe_cuda.cu src/gpu/engine.cu src/gpu/engine_kcheck.cu src/gpu/engine_pf_gemm.cu src/prefill/tpep_pf_ops.cu ${_CX_DFLASH2_SRC})
+  add_library(vxcuda STATIC src/probe/probe_cuda.cu src/gpu/engine.cu src/gpu/engine_kcheck.cu src/gpu/engine_pf_gemm.cu src/prefill/tpep_pf_ops.cu src/vision/vision_cuda.cu ${_CX_DFLASH2_SRC})
   string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
-  target_compile_definitions(vxcuda PRIVATE "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
+  target_compile_definitions(vxcuda PRIVATE "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"" VX_HAVE_CUDA=1)
   if(CUDAToolkit_BIN_DIR)
     target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
   endif()
@@ -651,6 +653,21 @@ add_executable(vx-quant-30fmt-fixture tests/quant_30fmt_fixture.cpp)
 target_include_directories(vx-quant-30fmt-fixture PRIVATE src)
 target_link_libraries(vx-quant-30fmt-fixture PRIVATE vxhost)
 add_test(NAME vx-quant-30fmt-fixture COMMAND vx-quant-30fmt-fixture)
+
+add_executable(vx-vision-fixture tests/vision_fixture.cpp)
+target_include_directories(vx-vision-fixture PRIVATE src)
+target_link_libraries(vx-vision-fixture PRIVATE vxhost vxserve)
+if(VX_CUDA)
+  target_compile_definitions(vx-vision-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-vision-fixture PRIVATE vxcuda)
+endif()
+add_test(NAME vx-vision-fixture COMMAND vx-vision-fixture)
+
+add_executable(vx-serve-protocol-fixture tests/serve_protocol_fixture.cpp)
+target_include_directories(vx-serve-protocol-fixture PRIVATE src)
+target_link_libraries(vx-serve-protocol-fixture PRIVATE vxhost vxserve vxspec)
+add_test(NAME vx-serve-protocol-fixture COMMAND vx-serve-protocol-fixture)
+
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -668,6 +685,13 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mtp_fetch_offline.py ${_VX_MTP_FETCH_TEST_ARGS}
   )
   set_tests_properties(vx-mtp-fetch-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-pull-offline
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vx_pull_offline.py
+      --vx $<TARGET_FILE:vx>
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
+  )
+  set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
@@ -677,6 +701,8 @@ set_tests_properties(
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
+  vx-vision-fixture
+  vx-serve-protocol-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30
@@ -692,5 +718,5 @@ if(TARGET vx-prefill)
 endif()
 install(TARGETS ${_VX_INSTALL_BINS} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY assets/ DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/assets")
-install(PROGRAMS scripts/vx_mtp_fetch.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")
+install(PROGRAMS scripts/vx_mtp_fetch.py scripts/vx_pull.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")
 install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/${CX_BRAND_SLUG}")

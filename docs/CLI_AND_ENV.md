@@ -43,14 +43,16 @@ ctest --test-dir build-host --output-on-failure
 | **`vx probe`** | Probes GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
 | **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build/vx plan <model.gguf> --cards 64 --ram 64 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build/vx sim` |
-| **`vx chat`** | Interactive terminal chat directly on GPU(s) or attached to a running `vx serve` daemon.<br>`./build/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build/vx chat --url http://127.0.0.1:8080/v1` |
-| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`, `/health`, `/v1/status`).<br>`./build/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
+| **`vx chat`** | Interactive terminal chat directly on GPU(s) or attached to a running `vx serve` daemon (supports `--mmproj`, `--image`, and interactive `/image <path>`).<br>`./build/vx chat <model.gguf> [--mmproj mmproj-F16.gguf] [--image photo.png] [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build/vx chat --url http://127.0.0.1:8080/v1 [--image photo.png]` |
+| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions` incl. `image_url`, streaming `tool_calls`, `logprobs`/`top_logprobs`; `/v1/completions` incl. `echo` & `logprobs`; `/api/chat` & `/api/generate` incl. `images`; `/api/ps`, `/api/show`, `/metrics`, `/health`, `/v1/status`).<br>`./build/vx serve <model.gguf> [--mmproj mmproj-F16.gguf] [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
 | **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]` |
 | **`vx run`** | Low-level token-ID runner (ASCII comma-separated `.tok` files), reference KL evaluation (`--kl-ref`), and batch-invariance testing.<br>`./build/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--check-invariance]` |
 | **`vx gpu-kcheck`** | Verifies dequantization, all 4 KV modes, GDN, router sync, and GEMV/MoE accuracy across all 38 formats against CPU FP32/FP64 references.<br>`./build/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
 | **`vx stage-plan`** / **`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)` |
-| **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, and byte breakdown.<br>`./build/vx inspect <model.gguf> [--json inspect.json]` |
+| **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, byte breakdown, or standalone `mmproj-*.gguf` ViT architecture.<br>`./build/vx inspect <model.gguf\|mmproj.gguf> [--json inspect.json]` |
 | **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build/vx ctl status [--url http://127.0.0.1:8080]` |
+| **`vx pull`** | Pulls curated Hugging Face presets (`--list`, including `qwen4-4.2bpw`, `qwen4-5.1bpw`, `qwen4-dmtp-v4`) or arbitrary `owner/repo` repositories with resumable SHA-256 verification.<br>`./build/vx pull --list`<br>`./build/vx pull qwen4-4.2bpw --dir ./models/qwen4` |
+| **`vx env`** | Lists all supported public `VX_*` environment variables, defaults, categories, and active values (redacting `VX_API_KEY`).<br>`./build/vx env [--json -]` |
 | **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`, SHA-256 verified) for `vx-spec convert`.<br>`./build/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
 
 ### HTTP Loopback Security (`403` / `415`)
@@ -78,16 +80,20 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
 | **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>`. |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
-| **`VX_AUTO_TP_EP`** | `1` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto --parallel auto` (`0` = stay on `PP`). |
+| **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
+| **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery beside the model). |
+| **`VX_VISION_MAX_PIXELS`** | `1003520` | Maximum smart-resized pixel budget for Qwen4 vision encoding (clamped to `[65536, 16777216]`). |
+| **`VX_AUTO_TP_EP`** / **`VX_PARALLEL_MODE`** | `1` / `auto` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto` (`VX_PARALLEL_MODE`: `auto\|pp\|tp_ep\|hybrid`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
 | **`VX_CUBLAS_LIB`** | *(auto-detect)* | Explicit path to `libcublas.so.12` / `libcublas.so.13` (Linux) or `cublas64_12.dll` / `cublas64_13.dll` (Windows). |
 | **`VX_DRAFTER`** / **`VX_POPULARITY`** / **`VX_ASSETS_DIR`** | *(auto-detect)* | Override paths to `.vxd` / `@embedded` MTP drafter, expert popularity profile, or relocated `assets/` directory. |
-| **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Optional DFlash2/DMTP model directory, 64K vocab file, and GPU device index (supports auxiliary GPU or same-GPU co-location). |
-| **`VX_DFLASH2_S4_PREFILL`** | `1` | Captures 5-layer DFlash2/DMTP taps (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4-35B-A3B) directly inside S4 chunked prefill. |
-| **`VX_DMTP_BATCH_MIN_CAP`** | `4` | Per-request draft budget below which multi-slot DMTP automatically falls back to Native MTP with zero overhead (`N >= 4`). |
-| **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `0.55` (`0.45` Qwen4) / `0.40` | Native MTP `T1` confidence threshold below which DMTP defers to sequential MTP passes. |
+| **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Optional DFlash2/DMTP model directory, 64K-128K vocab file, and GPU device index (supports auxiliary GPU or same-GPU co-location). |
+| **`VX_DFLASH2_S4_PREFILL`** / **`VX_DFLASH2_TAP_MODE`** / **`VX_DFLASH2_TAP_LAYERS`** / **`VX_DFLASH2_ZFULL`** | `1` / `auto` / `auto` / `0` | DFlash2/DMTP S4 tap capture (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4), tap mode/layer overrides, and opt-in full partition logsumexp normalization. |
+| **`VX_DMTP_BATCH_MIN_CAP`** / **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `4` / `0.55` / `0.40` | Multi-slot DMTP budget floor and Native MTP `T1` confidence gates (`0.45` strict on Qwen4). |
+| **`VX_DMTP_TREE`** / **`VX_DMTP_EWMA`** / **`VX_DMTP_D2D`** | `1` / `1` / `1` | Free-slot sibling branching (`0=off, 1=all, 2=strict`), online verify-bucket EWMA latency tracker, and direct VRAM D2D tap staging. |
+| **`VX_PLE_VRAM`** | `auto` | Place per-layer token embedding (PLE) table in VRAM when headroom permits (`0\|1\|auto`). |
 | **`VX_L2_PERSIST`** / **`VX_L2_PERSIST_MB`** | `0` / *(auto)* | Opt-in (`1`) L2 cache persistence window on `sm_80+` GPUs (`VX_L2_PERSIST_MB` optionally caps the persisted bytes, e.g. `16` on A100 40 MB L2). |
 | **`VX_FITQ_IMMA`** | `1` *(auto)* | FITQ-128 HC3 INT8 Tensor Core (`mma.m16n8k32.u8.s8`) dispatch on `sm_80+`: `0` = `dp4a`, `1` = auto (`rows >= 32`), `2` = force ON (`rows >= 1`). |
 | **`VX_FITQ_AMPERE_R1`** | `1` *(on `sm_80+`)* | Native Ampere `R=1..16` 2-stage `cp.async.cg.16B` fused `gate+up+SwiGLU` + fused in-CTA FWHT128 `down` pair for FITQ-128 (`0` = Volta 3-kernel `dp4a`). |

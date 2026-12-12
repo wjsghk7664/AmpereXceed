@@ -206,6 +206,22 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   }
   hp.rms_eps = optional_pos_float(mf, a + "attention.layer_norm_rms_epsilon", 1e-6);
   hp.rope_base = optional_pos_float(mf, a + "rope.freq_base", 1e7);
+  {
+    const int half = rope_dims / 2;
+    hp.mrope_section = {half / 3 + (half % 3 > 0 ? 1 : 0),
+                        half / 3 + (half % 3 > 1 ? 1 : 0),
+                        half / 3};
+    const auto* ms = mf.kv(a + "rope.dimension_sections");
+    if (!ms) ms = mf.kv(a + "rope.mrope_section");
+    if (ms && ms->ints.size() >= 3) {
+      const int s0 = static_cast<int>(ms->ints[0]);
+      const int s1 = static_cast<int>(ms->ints[1]);
+      const int s2 = static_cast<int>(ms->ints[2]);
+      if (s0 > 0 && s1 > 0 && s2 > 0 && s0 + s1 + s2 == half) {
+        hp.mrope_section = {s0, s1, s2};
+      }
+    }
+  }
   if (const auto* tok = mf.kv("tokenizer.ggml.tokens")) {
     if (tok->type != gguf::ValueType::ARRAY || tok->count < 1 || tok->count > 4194304)
       fail("model metadata key 'tokenizer.ggml.tokens' count={} is out of valid range [1..4194304]", tok->count);

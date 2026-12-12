@@ -75,8 +75,11 @@ struct Scheduler::Req {
   int32_t last_tok = -1;          // degeneration guard: last emitted token id
   int repeat_cnt = 0;             // consecutive occurrences of last_tok
   bool in_think = false;          // reasoning budget guard: currently inside <think>...</think>
+  bool think_open_allowed = false;  // may enter <think> when model emits think_start_id near start of reply
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
+  std::string vision_key;         // SHA-256 summary of vision spans (empty for text-only)
+  size_t first_vision_pos = std::numeric_limits<size_t>::max();  // index of first vision token in prompt
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
   Usage u;
   Clock::time_point t_submit, t_admit;
@@ -91,6 +94,7 @@ struct Scheduler::Cached {
   uint64_t last = 0;
   // KV precision and chunk policy belong to this scheduler/backend lifetime; preserve its producer as well.
   PrefillPath prefill_path = PrefillPath::Existing;
+  std::string vision_key;         // empty for text-only entries; must match identically for multimodal reuse
 };
 
 struct Scheduler::RadixNode {
@@ -219,6 +223,11 @@ uint64_t Scheduler::submit_local(GenRequest g) {
   auto r = std::make_unique<Req>();
   r->g = std::move(g);
   r->in_think = r->g.start_in_think;
+  r->think_open_allowed = r->g.detect_think_start && !r->g.start_in_think && r->g.think_start_id >= 0;
+  r->vision_key = vision::build_vision_cache_key(r->g.vision_spans);
+  for (const auto& sp : r->g.vision_spans) {
+    if (sp.token_offset >= 0) r->first_vision_pos = std::min(r->first_vision_pos, static_cast<size_t>(sp.token_offset));
+  }
   if (!r->g.sampler.prose && c_.prose) r->g.sampler.prose = c_.prose;
   if (r->g.sampler.prose) r->prose = spec::ProseState(r->g.sampler.prose);
   r->prefill_path = c_.prefill_path;
@@ -698,7 +707,7 @@ int Scheduler::take_slot() {
     for (size_t i = 0; i < cache_.size(); ++i)
       if (cache_[i].slot >= 0 && (lru == cache_.size() || cache_[i].last < cache_[lru].last)) lru = i;
     if (lru == cache_.size()) return -1;
-    if (radix_on_ && cache_[lru].snap < 0 &&
+    if (radix_on_ && cache_[lru].snap < 0 && cache_[lru].vision_key.empty() &&
         static_cast<int>(cache_[lru].tokens.size()) >= c_.min_reuse_tokens) {
       const bool inserted = radix_insert(cache_[lru].tokens, cache_[lru].slot, cache_[lru].prefill_path,
                                          cache_[lru].logits, cache_[lru].shared);
@@ -1243,6 +1252,17 @@ void Scheduler::lookup_reuse(Req& r) {
     for (size_t i = 0; i < cache_.size(); ++i) {
       const Cached& e = cache_[i];
       if (e.prefill_path != r.prefill_path) continue;
+      // Multimodal prefix-cache isolation:
+      // - text-only requests never reuse a multimodal cached entry
+      // - multimodal requests reuse a text-only entry only strictly before the first image token (shared system prompt),
+      //   or a multimodal entry only when image digests/positions match identically (multi-turn conversation)
+      if (r.vision_key.empty()) {
+        if (!e.vision_key.empty()) continue;
+      } else if (e.vision_key.empty()) {
+        if (e.tokens.size() > r.first_vision_pos) continue;
+      } else {
+        if (e.vision_key != r.vision_key) continue;
+      }
       if (static_cast<int>(e.tokens.size()) < c_.min_reuse_tokens || !is_prefix(e.tokens, p)) continue;
       // a parked slot or a snapshot without logits must leave at least one prompt token to prefill (the logits)
       if (e.tokens.size() == p.size() && e.logits.empty()) continue;
@@ -1256,7 +1276,16 @@ void Scheduler::lookup_reuse(Req& r) {
     size_t best = find_best_cache();
     const size_t best_cache_len = best < cache_.size() ? cache_[best].tokens.size() : 0;
     size_t radix_len = 0;
-    RadixNode* rnode = radix_on_ ? radix_match(p, r.prefill_path, &radix_len) : nullptr;
+    RadixNode* rnode = nullptr;
+    if (radix_on_) {
+      if (r.vision_key.empty()) {
+        rnode = radix_match(p, r.prefill_path, &radix_len);
+      } else if (r.first_vision_pos >= static_cast<size_t>(c_.min_reuse_tokens)) {
+        const size_t lim = std::min(p.size(), r.first_vision_pos);
+        std::vector<int32_t> text_pre(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(lim));
+        rnode = radix_match(text_pre, r.prefill_path, &radix_len);
+      }
+    }
     const bool prefer_radix = rnode != nullptr &&
                               (best == cache_.size() || radix_len > best_cache_len ||
                                (radix_len == best_cache_len && cache_[best].slot < 0));
@@ -1380,7 +1409,8 @@ void Scheduler::lookup_reuse(Req& r) {
   if (r.g.reuse && r.g.shared_prefix <= 0 && (b_.info().snapshots || radix_on_)) {
     size_t best_lcp = 0;
     auto check_lcp = [&](const std::vector<int32_t>& other) {
-      const size_t n = std::min(p.size(), other.size());
+      size_t n = std::min(p.size(), other.size());
+      if (!r.vision_key.empty()) n = std::min(n, r.first_vision_pos);
       size_t k = 0;
       while (k < n && p[k] == other[k]) ++k;
       if (k > r.fed && k < p.size() && static_cast<int>(k) >= c_.min_reuse_tokens && k > best_lcp) best_lcp = k;
@@ -1517,7 +1547,11 @@ void Scheduler::admit() {
         continue;
       }
       const bool has_parked_prefix = r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
-        return e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
+        if (e.slot < 0) return false;
+        if (r.vision_key.empty() ? !e.vision_key.empty()
+                                 : (e.vision_key.empty() ? e.tokens.size() > r.first_vision_pos : e.vision_key != r.vision_key))
+          return false;
+        return static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
       });
       if (!has_parked_prefix) {
         const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
@@ -1569,7 +1603,8 @@ void Scheduler::admit() {
         sample_first(r, lg);
       } else {
         for (const auto& e : cache_)
-          if (e.snap >= 0 && e.prefill_path == r.prefill_path && e.tokens == r.g.prompt && !e.logits.empty()) {
+          if (e.snap >= 0 && e.prefill_path == r.prefill_path && e.vision_key == r.vision_key &&
+              e.tokens == r.g.prompt && !e.logits.empty()) {
             const auto lg = e.logits;
             sample_first(r, lg);
             break;
@@ -1584,11 +1619,21 @@ void Scheduler::admit() {
 void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   r.sst = spec::SamplerState{};
   int32_t t = -1;
+  std::vector<TokenLogprob> first_lp;
   try {
-    if (r.g.sampler.grammar) r.sst.grammar_state = r.g.sampler.grammar->start();
-    const spec::Dist p = spec::make_dist(logits.data(), static_cast<int32_t>(logits.size()), r.g.sampler, r.sst);
+    std::vector<float> eff_logits = logits;
+    const bool has_grammar = r.g.sampler.grammar != nullptr;
+    const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits);
+    spec::SamplerConfig scfg = r.g.sampler;
+    if (lg_force) scfg.strict_grammar_on_premasked = true;
+    if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
+    spec::apply_mask_and_penalties(eff_logits, scfg, r.sst);
+    const spec::Dist p = spec::truncate_softmax(eff_logits, scfg);
     spec::PhiloxDecider dec(r.g.seed);
     t = p.tok[static_cast<size_t>(dec.pick(p, static_cast<int32_t>(r.g.prompt.size()), 0, 0, spec::Draw::Plain))];
+    if (r.g.want_top_logprobs >= 0) {
+      first_lp.push_back(compute_token_logprob(eff_logits.data(), eff_logits.size(), t, r.g.want_top_logprobs));
+    }
   } catch (const RequestError& re) {
     finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
     return;
@@ -1598,19 +1643,19 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   }
   r.state = Req::State::Decode;
   r.u.ttft_ms = ms_between(r.t_submit, Clock::now());
-  deliver(r, {t});
+  deliver(r, {t}, first_lp.empty() ? nullptr : &first_lp);
 }
 
 void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   bool saved_radix = false;
-  if (r.g.reuse && radix_on_ && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens) {
+  if (r.vision_key.empty() && r.g.reuse && radix_on_ && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens) {
     saved_radix = radix_insert(r.g.prompt, r.slot, r.prefill_path, logits, false);
     if (backend_faulted_) return;
   }
   if (!saved_radix && r.g.reuse && c_.max_snapshots > 0 && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens &&
       b_.info().snapshots && can_save_snapshot(r.g.prompt.size(), logits.size()) &&
       std::none_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
-        return e.snap >= 0 && e.prefill_path == r.prefill_path && e.tokens == r.g.prompt;
+        return e.snap >= 0 && e.prefill_path == r.prefill_path && e.vision_key == r.vision_key && e.tokens == r.g.prompt;
       })) {
     SnapshotId s = -1;
     try {
@@ -1621,7 +1666,7 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
     }
     if (backend_faulted_) return;
     if (s >= 0) {
-      cache_.push_back(Cached{r.g.prompt, s, -1, false, logits, ++clock_, r.prefill_path});
+      cache_.push_back(Cached{r.g.prompt, s, -1, false, logits, ++clock_, r.prefill_path, r.vision_key});
       std::lock_guard lk(stat_mu_);
       st_.snapshots++;
     }
@@ -1631,13 +1676,15 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   sample_first(r, logits);
 }
 
-void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
+void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vector<TokenLogprob>* lps) {
   static const bool no_eos_stop = [] { const char* s = std::getenv("VX_NO_EOS_STOP"); return s && std::atoi(s) > 0; }();
   const auto& eos = b_.info().eos;
   const int rep_stop = r.g.repeat_stop >= 0 ? r.g.repeat_stop : c_.repeat_stop_tokens;
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
   std::vector<int32_t> keep;
+  std::vector<TokenLogprob> keep_lps;
   keep.reserve(toks.size());
+  if (lps && lps->size() == toks.size()) keep_lps.reserve(toks.size());
   Finish f = Finish::None;
   int32_t next_root = toks.empty() ? -1 : toks.back();
   for (size_t i = 0; i < toks.size(); ++i) {
@@ -1645,7 +1692,22 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     // Reasoning budget guard (adapted from BASALT src/server/service.py:324-328, MIT):
     // track tokens generated inside <think>...</think>; when the budget is reached on the uncommitted bonus token
     // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode window exit <think>.
-    if (r.in_think) {
+    if (!r.in_think && r.think_open_allowed) {
+      if (t == r.g.think_start_id) {
+        r.in_think = true;
+        r.think_open_allowed = false;
+        if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
+          r.suppress_overlap = true;
+        }
+      } else {
+        const bool is_ws = r.g.ws_tokens && t >= 0 &&
+                           static_cast<size_t>(t) < r.g.ws_tokens->size() &&
+                           (*r.g.ws_tokens)[static_cast<size_t>(t)] != 0;
+        if (!is_ws) {
+          r.think_open_allowed = false;
+        }
+      }
+    } else if (r.in_think) {
       if (t == r.g.think_end_id) {
         r.in_think = false;
         r.suppress_overlap = false;
@@ -1676,6 +1738,11 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     }
     r.prose.push(t);
     keep.push_back(t);
+    if (lps && lps->size() == toks.size()) {
+      TokenLogprob lp = (*lps)[i];
+      lp.token = t;
+      keep_lps.push_back(std::move(lp));
+    }
     // Degeneration guard (adapted from BASALT src/server/service.py:749-753, MIT):
     // auto-stop runaway single-token repetition loops (default 0 = off; configurable via --repeat-stop) with Finish::Length.
     if (t == r.last_tok) {
@@ -1694,9 +1761,11 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     }
   }
   r.u.completion = r.generated;
+  r.u.reasoning = r.think_tokens;
   if (!keep.empty() && r.g.sink) {
     bool want_more = true;
     try {
+      if (!keep_lps.empty()) r.g.sink->on_logprobs(keep_lps.data(), keep_lps.size());
       want_more = r.g.sink->on_tokens(keep.data(), keep.size());
     } catch (const RequestError& re) {
       finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
@@ -1753,7 +1822,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
   if (park) {
-    cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path});
+    cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path, r.vision_key});
     trim_cache();
   } else if (!backend_faulted_) {
     try {
@@ -1857,8 +1926,11 @@ bool Scheduler::tick() {
     size_t chunk = remaining;
     if (r.shared_needed && static_cast<size_t>(r.g.shared_prefix) > r.fed) chunk = std::min(chunk, static_cast<size_t>(r.g.shared_prefix) - r.fed);
     const size_t segment = chunk;
+    const bool keep_vision_whole = !r.g.vision_spans.empty() && (r.fed + chunk > r.first_vision_pos);
     const int cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
-    if (c_.reproducible) {
+    if (keep_vision_whole) {
+      chunk = remaining;
+    } else if (c_.reproducible) {
       if (cap > 0) chunk = std::min(chunk, static_cast<size_t>(cap));
     } else {
       const char* s_il = std::getenv("VX_PREFILL_INTERLEAVE");
@@ -1951,7 +2023,7 @@ bool Scheduler::tick() {
             const size_t step = cand > pt ? pt : 1u;
             cand = cand > step ? (cand - step) : 0u;
           }
-          if (cand >= 1) {
+          if (cand >= 1 && (!keep_vision_whole || cand == remaining)) {
             chunk = cand;
           } else {
             can_run_prefill = false;
@@ -1978,6 +2050,17 @@ bool Scheduler::tick() {
       std::vector<PrefillItem> items(1);
       items[0].slot = r.slot;
       items[0].tokens.assign(r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed + chunk));
+      if (!r.g.vision_spans.empty()) {
+        for (const auto& sp : r.g.vision_spans) {
+          const size_t sp_beg = static_cast<size_t>(sp.token_offset);
+          const size_t sp_end = sp_beg + static_cast<size_t>(sp.n_tokens);
+          if (sp_beg >= r.fed && sp_end <= r.fed + chunk) {
+            vision::VisionSpan rel = sp;
+            rel.token_offset = static_cast<int32_t>(sp_beg - r.fed);
+            items[0].vision_spans.push_back(std::move(rel));
+          }
+        }
+      }
       items[0].want_logits = last;
       items[0].path = r.prefill_path;
       items[0].has_grammar = (r.g.sampler.grammar != nullptr);
@@ -2031,7 +2114,7 @@ bool Scheduler::tick() {
             return true;
           }
         }
-      } else if (!last && radix_on_ && r.g.reuse) {
+      } else if (!last && radix_on_ && r.g.reuse && r.vision_key.empty()) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
         if ((r.fed % pt) == 0 && static_cast<int>(r.fed) >= c_.min_reuse_tokens) {
           std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed));
@@ -2166,6 +2249,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;
   it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, room) : room;
   it.stop_tokens = &r.g.stop_tokens;
+  it.want_top_logprobs = r.g.want_top_logprobs;
   return it;
 }
 
@@ -2315,7 +2399,7 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);
     const int gen_before = r.generated;
-    deliver(r, run.items[k].out);
+    deliver(r, run.items[k].out, run.items[k].logprobs.empty() ? nullptr : &run.items[k].logprobs);
     tokens_out_ += static_cast<uint64_t>(std::max(0, r.generated - gen_before));
   }
   run.items.clear();

@@ -124,6 +124,14 @@ struct Pools {
   int n_gdn = 36, n_qsa = 12;
   int window_blocks = 0;        // > 0: only score the last window_blocks indexer blocks (MTP prefill window)
   KvMode kv_mode = kDefaultKvMode;
+  // Multimodal 3D interleaved M-RoPE (Qwen4 / Qwen3-VL): zero-overhead when mrope_pos == nullptr and slot_rope_delta[req] == 0.
+  const int32_t* slot_rope_delta = nullptr;  // [max_slots] per-request decode RoPE offset
+  const int32_t* mrope_pos = nullptr;        // optional [3 * mrope_len] (T, H, W) during multimodal prefill
+  int32_t mrope_req = -1;                    // request slot owning mrope_pos (-1 = inactive)
+  int32_t mrope_base = 0;                    // first KV position covered by mrope_pos
+  int32_t mrope_len = 0;                     // number of KV positions covered by mrope_pos
+  int32_t mrope_prev_delta = 0;              // RoPE delta for positions < mrope_base (multi-turn boundary)
+  int32_t mrope_sec[3] = {11, 11, 10};       // Qwen4 interleaved M-RoPE sections [T, H, W]
 
   template <class T>
   __host__ __device__ __forceinline__ T* k_as() const { return static_cast<T*>(k); }
@@ -165,11 +173,22 @@ __device__ __forceinline__ int group_of(const exec::RowGroup* g, int n, int r) {
 // (avoids 32-sector uncoalesced warp stores); rows above kEmbedSmem keep the loop.
 inline constexpr int kEmbedSmem = 4096;
 [[maybe_unused]] static __global__ void embed_kernel(const WindowHeader* hdr, int type, const uint8_t* raw, int64_t raw_stride, Dims d, float* hyper,
-                                                     int32_t* d_pruned = nullptr) {
+                                                     int32_t* d_pruned = nullptr,
+                                                     const float* vis_emb = nullptr, const int32_t* vis_idx = nullptr) {
   __shared__ float ys[kEmbedSmem];
   const int r = blockIdx.x;
   if (d_pruned && threadIdx.x == 0) d_pruned[r] = 0;
   if (r >= hdr->n_rows) return;
+  if (vis_emb && vis_idx) {
+    const int vi = vis_idx[r];
+    if (vi >= 0) {
+      const float* src = vis_emb + static_cast<int64_t>(vi) * d.H;
+      float* out = hyper + static_cast<int64_t>(r) * d.HCH;
+      for (int s = 0; s < d.HC; ++s)
+        for (int i = threadIdx.x; i < d.H; i += blockDim.x) out[s * d.H + i] = src[i];
+      return;
+    }
+  }
   if (d.H <= kEmbedSmem) {
     for (int g = threadIdx.x; g < d.H / 32; g += blockDim.x) {
       float y[32];
@@ -1229,6 +1248,58 @@ __device__ __forceinline__ void rope_smem(float* x, int rot, int pos, const floa
   }
   __syncthreads();
 }
+// Qwen4 / Qwen3-VL 3D interleaved M-RoPE (section=[11,11,10]): falls through to standard 1D rope_smem
+// at `pos + slot_rope_delta[req]` when no multimodal prefill table is active (zero text-only overhead).
+__device__ __forceinline__ void rope_smem_mrope(float* x, int rot, int pos, int req,
+                                                const Pools& p, const float* inv_freq, int fast_fp32 = -1) {
+  if (p.mrope_pos != nullptr && req == p.mrope_req) {
+    int pt = 0, ph = 0, pw = 0;
+    const int rel = pos - p.mrope_base;
+    if (rel >= 0 && rel < p.mrope_len) {
+      pt = p.mrope_pos[rel * 3 + 0];
+      ph = p.mrope_pos[rel * 3 + 1];
+      pw = p.mrope_pos[rel * 3 + 2];
+    } else {
+      const int dp = pos + p.mrope_prev_delta;
+      pt = ph = pw = dp;
+    }
+    if (pt == ph && ph == pw) {
+      rope_smem(x, rot, pt, inv_freq, fast_fp32);
+      return;
+    }
+    const int half = rot / 2;
+    const int i = threadIdx.x;
+    float x1 = 0.f, x2 = 0.f, c = 0.f, s = 0.f;
+    if (i < half) {
+      int pi = pt;
+      if ((i % 3) == 1 && i < p.mrope_sec[1] * 3) pi = ph;
+      else if ((i % 3) == 2 && i < p.mrope_sec[2] * 3) pi = pw;
+#if VX_ARCH_SLOW_FP64
+      if (use_fast_fp32_math(fast_fp32)) {
+        const float af = __fmul_rn(static_cast<float>(pi), inv_freq[i]);
+        sincosf(af, &s, &c);
+      } else
+#endif
+      {
+        (void)fast_fp32;
+        const double a = static_cast<double>(pi) * static_cast<double>(inv_freq[i]);
+        double sd, cd;
+        sincos(a, &sd, &cd);
+        c = static_cast<float>(cd), s = static_cast<float>(sd);
+      }
+      x1 = x[i], x2 = x[i + half];
+    }
+    __syncthreads();
+    if (i < half) {
+      x[i] = __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s));
+      x[i + half] = __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
+    }
+    __syncthreads();
+    return;
+  }
+  const int rdelta = (p.slot_rope_delta != nullptr) ? p.slot_rope_delta[req] : 0;
+  rope_smem(x, rot, pos + rdelta, inv_freq, fast_fp32);
+}
 // RMSNorm of n (<= 256) values in smem with weights w (the GGUF weights include HF's 1 + w)
 __device__ __forceinline__ void rmsnorm_smem(float* x, int n, const float* w, float eps, float* sh) {
   const int i = threadIdx.x;
@@ -1262,14 +1333,14 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     x[i] = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + b * 2 * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     q_out[static_cast<int64_t>(r) * d.q_heads * d.hd + b * d.hd + i] = x[i];
   } else if (b < d.q_heads + d.kv_heads) {
     const int j = b - d.q_heads;
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
     const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, j);
     if constexpr (KvTypes<KM>::is_int8) {
@@ -1286,7 +1357,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     if (i < d.ix_dim) x[i] = iq_in[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i];
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, iq_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) iq_out[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i] = x[i];
   } else {
     float* ring = p.raw_keys + (static_cast<int64_t>(rs.state) * p.n_qsa + ql) * 4 * d.ix_dim;
@@ -1302,7 +1373,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
     const int start = pos - (d.ix_ratio - 1);
-    rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
     const int per_page = d.page / d.ix_ratio;

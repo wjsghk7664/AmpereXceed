@@ -772,6 +772,21 @@ struct SpecEngine::Impl {
   uint64_t m_head_alloc_bytes = 0, m_vocab_map_alloc_bytes = 0, m_vocab_logits_alloc_bytes = 0;
   Pools mp{};                       // MTP KV pools (one QSA layer)
   exec::RequestSlot* d_mslots = nullptr;
+  int32_t* d_mslot_rope_delta = nullptr;
+  std::vector<int32_t> mslot_rope_delta;
+  void set_mtp_rope_delta(int slot, int32_t delta) {
+    if (slot < 0 || static_cast<size_t>(slot) >= mslot_rope_delta.size()) return;
+    mslot_rope_delta[static_cast<size_t>(slot)] = delta;
+    if (!d_mslot_rope_delta) return;
+    int prev = 0;
+    VX_CK(cudaGetDevice(&prev));
+    const int dev = prepared_device >= 0 ? prepared_device : E->cfg.device;
+    if (prev != dev) VX_CK(cudaSetDevice(dev));
+    VX_CK(cudaMemcpyAsync(d_mslot_rope_delta + slot, &mslot_rope_delta[static_cast<size_t>(slot)],
+                          sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    VX_CK(cudaStreamSynchronize(st));
+    if (prev != dev) VX_CK(cudaSetDevice(prev));
+  }
   sd::Scratch mscr{};
   int mslots_per_req = 0;
   float *m_hidden = nullptr, *m_hn = nullptr, *m_hf = nullptr, *m_e = nullptr, *m_enorm = nullptr, *m_hyper = nullptr;
@@ -3123,6 +3138,13 @@ struct SpecEngine::Impl {
     mp.block_table = d_bt;
     d_mslots = dalloc<exec::RequestSlot>(ms.size());
     if (!sizing_only) VX_CK(cudaMemcpy(d_mslots, ms.data(), ms.size() * sizeof(exec::RequestSlot), cudaMemcpyHostToDevice));
+    d_mslot_rope_delta = dalloc<int32_t>(ms.size());
+    mslot_rope_delta.assign(ms.size(), 0);
+    if (!sizing_only) VX_CK(cudaMemset(d_mslot_rope_delta, 0, ms.size() * sizeof(int32_t)));
+    mp.slot_rope_delta = d_mslot_rope_delta;
+    if (this->E) {
+      for (int i = 0; i < 3; ++i) mp.mrope_sec[i] = this->E->P.mrope_sec[i];
+    }
     // scratch slots per drafted node (probe nodes included) and the multi-stream outputs
     mslots_per_req = 8 * Rm + 1;
     const int MS = mslots_per_req * max_req_slots;

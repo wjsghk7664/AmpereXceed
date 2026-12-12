@@ -329,6 +329,10 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
+        it.logprobs.clear();
+        if (it.want_top_logprobs >= 0) {
+          it.logprobs.push_back(compute_token_logprob(z.data(), z.size(), tok, it.want_top_logprobs));
+        }
         it.flags = 0;
         *it.st = after.committed();
       } catch (const ResourceExhaustedError& re) {

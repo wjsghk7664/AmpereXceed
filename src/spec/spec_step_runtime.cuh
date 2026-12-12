@@ -413,6 +413,7 @@
         if (stage->mtp) {
           VX_CK(cudaMemsetAsync(stage->mp.raw_keys + static_cast<size_t>(s) * 4 * stage->D.ix_dim, 0,
                                 sizeof(float) * 4 * stage->D.ix_dim, stage->st));
+          stage->set_mtp_rope_delta(s, 0);
         }
         stage->lsa_state.invalidate(stage->st);
       }
@@ -425,6 +426,7 @@
     if (mtp) {
       VX_CK(cudaMemsetAsync(mp.raw_keys + static_cast<size_t>(s) * 4 * D.ix_dim, 0,
                             sizeof(float) * 4 * D.ix_dim, st));
+      set_mtp_rope_delta(s, 0);
     }
     lsa_state.invalidate(st);
     side_reset_req(s);
@@ -512,7 +514,8 @@
   }
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
-                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true) {
+                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true,
+                                const std::vector<vision::VisionSpan>& vision_spans = {}) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
@@ -561,7 +564,7 @@
     }
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
-    input.req = base_req; input.tokens = tokens; input.all_logits = all != nullptr;
+    input.req = base_req; input.tokens = tokens; input.vision_spans = vision_spans; input.all_logits = all != nullptr;
     size_t consumed = 0;
     uint64_t owner = 0, run = 0, buffer = 0;
     bool s4_drained = true;
@@ -718,7 +721,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans, r.all_logits = (all != nullptr);
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
           if (mb && m_tp_active && k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
@@ -748,7 +751,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
           r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
@@ -786,7 +789,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
           lead[k].push_back(std::move(r));
           per.push_back(&lead[k]);
         }
@@ -830,6 +833,15 @@
         std::fprintf(stderr, "prefill logits: %zu tokens, %s, argmax %d, fnv1a %016llx\n", tokens.size(),
                      tpep ? "tp_ep S4" : (hybrid ? "hybrid S4" : (pp ? "pipelined S4" : "S4")),
                      static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin()), static_cast<unsigned long long>(h));
+      }
+      if (!vision_spans.empty()) {
+        const int32_t md = E->slot_rope_delta_of(base_req);
+        if (mtp) set_mtp_rope_delta(req, md);
+        if (pp) {
+          for (auto* stage : controller_stages) {
+            if (stage && stage != this && stage->mtp) stage->set_mtp_rope_delta(req, md);
+          }
+        }
       }
       if (pp) {
         for (size_t k = 0; k + 1 < pipeline->n_stages(); ++k) {
@@ -946,7 +958,8 @@
   }
 
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, std::vector<std::vector<float>>* all = nullptr,
-                             PrefillRoute route = PrefillRoute::Existing) {
+                             PrefillRoute route = PrefillRoute::Existing,
+                             const std::vector<vision::VisionSpan>& vision_spans = {}) {
     struct PrefillStageGuard {
       Impl& self;
       explicit PrefillStageGuard(Impl& s) : self(s) { self.dflash2_in_prefill = true; set(true); }
@@ -971,6 +984,11 @@
     const bool d2_s4_ok = (!dflash2_sess) ||
                           (d2_s4_env && !dflash2::tap_dump_enabled() &&
                            (!pipeline || pipeline->n_stages() == 1 || pipeline->is_tp_ep()));
+    if (!vision_spans.empty()) {
+      if (!s4_available || !E->cfg.prefill_allowed)
+        fail_resource(req, "spec: multimodal vision prefill requires S4 prefill to be enabled");
+      return prefill_hch(req, tokens, all, d2_s4_ok, vision_spans);
+    }
     switch (route) {
       case PrefillRoute::Existing:
         if (s4_available) {
@@ -4254,6 +4272,7 @@
     const SReq& q = reqs.at(static_cast<size_t>(slot));
     SpecEngine::SlotSnapshot s;
     s.position = q.pos;
+    s.mrope_delta = E->slot_rope_delta_of(q.base_req);
     s.history = q.hist;
     s.n_mtp = mtp ? q.n_mtp : 0;
     if (mtp)
@@ -4302,6 +4321,8 @@
     r.last_eos = last_eos;
     q.pos = s.position;  // publish both positions after device state and host histories
     r.pos = s.position;
+    E->set_slot_rope_delta(q.base_req, s.mrope_delta);
+    if (mtp) set_mtp_rope_delta(slot, s.mrope_delta);
     if (dflash2_sess) {
       if (s.position == 0) dflash2::reset_req(dflash2_sess, slot);
       else dflash2::invalidate_req(dflash2_sess, slot);
@@ -4347,7 +4368,7 @@
     for (auto* stage : controller_stages) {
       stage->rq(slot);
       SpecEngine::SlotSnapshot local;
-      local.position = snapshot.position; local.history = snapshot.history;
+      local.position = snapshot.position; local.mrope_delta = snapshot.mrope_delta; local.history = snapshot.history;
       if (stage == this || stage->m_tp_active) { local.n_mtp = snapshot.n_mtp; local.pend = snapshot.pend; }
       detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->pend_stride() - 1);
       const size_t bytes = stage->slot_expected_bytes(local.position, local.n_mtp, local.pend.size());
@@ -5089,10 +5110,11 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
 }
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
-std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route) {
+std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
+                                       const std::vector<vision::VisionSpan>& vision_spans) {
   impl_->require_open();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
-  return impl_->prefill(req, tokens, nullptr, route);
+  return impl_->prefill(req, tokens, nullptr, route, vision_spans);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
@@ -5403,6 +5425,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     fail("spec: invalid prefix checkpoint position {}", q.pos);
   PrefixCheckpoint cp;
   cp.position = q.pos;
+  cp.mrope_delta = I.E->slot_rope_delta_of(q.base_req);
   cp.history = q.hist;
   if (I.mtp) {
     cp.n_mtp = q.n_mtp;
@@ -5632,6 +5655,8 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     br.hist = cp.history;
     br.last_eos = last_eos;
     br.pos = cp.position;
+    stg->E->set_slot_rope_delta(base_req, cp.mrope_delta);
+    if (stg->mtp) stg->set_mtp_rope_delta(req, cp.mrope_delta);
     stg->lsa_state.invalidate(stg->st);
   }
   if (I.mtp) {

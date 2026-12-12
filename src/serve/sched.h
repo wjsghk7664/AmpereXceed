@@ -36,6 +36,7 @@ struct Usage {
   int prompt = 0;          // prompt tokens
   int reused = 0;          // prompt tokens taken from a snapshot / parked slot (not prefilled)
   int completion = 0;      // generated tokens (the end token included)
+  int reasoning = 0;       // generated tokens inside <think>...</think>
   int windows = 0;         // decode windows this request was in
   double queue_ms = 0;     // submit -> admitted
   double ttft_ms = 0;      // submit -> first token
@@ -49,6 +50,7 @@ struct Usage {
 class Sink {
  public:
   virtual ~Sink() = default;
+  virtual void on_logprobs(const TokenLogprob* lp, size_t n) { (void)lp; (void)n; }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
@@ -56,6 +58,7 @@ class Sink {
 
 struct GenRequest {
   std::vector<int32_t> prompt;
+  std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans
   int max_tokens = -1;                 // -1: up to the context end
   spec::SamplerConfig sampler;         // incl. grammar
   uint64_t seed = 0;
@@ -65,8 +68,12 @@ struct GenRequest {
   bool reuse = true;                   // look up and leave conversation state
   int repeat_stop = -1;                // consecutive identical tokens before Finish::Length (-1 = scheduler default, 0 = off)
   int max_think_tokens = -1;           // max tokens inside <think>...</think> before forcing </think> (-1 = default, 0 = off)
+  int32_t think_start_id = -1;         // token id of <think>
   int32_t think_end_id = -1;           // token id of </think>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
+  bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
+  std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
+  int want_top_logprobs = -1;          // < 0: disabled; 0..20: collect chosen + top-K logprobs
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
   std::shared_ptr<Sink> sink;
 };
@@ -159,7 +166,7 @@ class Scheduler {
   void admit();
   bool tick();
   void finish(Req& r, Finish f, const std::string& err = {}, int err_status = 0);
-  void deliver(Req& r, const std::vector<int32_t>& toks);
+  void deliver(Req& r, const std::vector<int32_t>& toks, const std::vector<TokenLogprob>* lps = nullptr);
   int take_slot();
   void lookup_reuse(Req& r);
   void after_prompt(Req& r, const std::vector<float>& logits);

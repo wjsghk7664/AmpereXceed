@@ -33,14 +33,17 @@
 #include <shellapi.h>
 #endif
 
+#include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
+#include "vision/vision_model.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
 #include "platform/platform.h"
@@ -300,6 +303,16 @@ int cmd_inspect(const Args& a) {
   const auto problems = mf.validate();
   std::printf("  layout check: %s\n", problems.empty() ? "OK (every tensor fits its slot, shard sizes add up)" : "PROBLEMS");
   for (const auto& p : problems) std::printf("    %s\n", p.c_str());
+
+  // Standalone multimodal vision projector (mmproj-*.gguf): print ViT architecture & tensor breakdown cleanly.
+  if (const auto* arch_kv = mf.kv("general.architecture");
+      arch_kv && arch_kv->as_string() == "clip" && vision::has_vision_tensors(mf)) {
+    const auto vcfg = vision::parse_vision_config(mf);
+    std::printf("%s\n", vision::format_vision_summary(vcfg).c_str());
+    std::printf("  tensors %d, vision bytes %.3f GB (%llu)\n",
+                vcfg.n_tensors, gb(vcfg.total_weight_bytes), static_cast<unsigned long long>(vcfg.total_weight_bytes));
+    return problems.empty() ? 0 : 2;
+  }
 
   const auto mb = model::bind_qwen4exp(mf);
   const auto& hp = mb.hp;
@@ -1994,7 +2007,60 @@ void usage() {
       "  vx export-tokenizer <model.gguf> <out-dir>\n"
       "  vx ref <model.gguf> --tokens ID,... | --tokens-file FILE [--gen N] [--logits-out FILE]\n"
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
+      "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--check] [--yes]\n"
+      "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx version | --version | -V\n");
+}
+
+int cmd_env(const Args& a) {
+  if (!a.pos.empty()) fail("vx env: unexpected positional argument '{}'", a.pos.front());
+  for (const auto& [k, _] : a.opt) {
+    if (k != "json") fail("vx env: unsupported option '--{}'", k);
+  }
+  if (a.has("json")) {
+    const std::string out_path = a.get("json");
+    if (out_path.empty()) fail("vx env --json: output path must not be empty");
+    JsonWriter j;
+    j.begin_object().key("version").value(std::string(VX_VERSION_STR)).key("env_vars").begin_array();
+    for (const auto& ev : vx::kPublicEnvVars) {
+      const std::string name_str(ev.name);
+      const auto cur = vx::platform::env_utf8(name_str.c_str());
+      const bool is_set = cur.has_value() && !cur->empty();
+      j.begin_object()
+          .key("name").value(name_str)
+          .key("default").value(std::string(ev.default_val))
+          .key("category").value(std::string(ev.category))
+          .key("summary").value(std::string(ev.summary))
+          .key("set").value(is_set);
+      if (is_set) {
+        j.key("value").value(ev.secret ? std::string("<redacted>") : *cur);
+      }
+      j.end_object();
+    }
+    j.end_array().end_object();
+    if (out_path == "-") {
+      std::printf("%s\n", j.str().c_str());
+    } else {
+      write_file(out_path, j.str());
+      std::printf("wrote %s\n", out_path.c_str());
+    }
+    return 0;
+  }
+  std::printf("%-26s %-10s %-18s %-14s %s\n", "VARIABLE", "CATEGORY", "DEFAULT", "CURRENT", "DESCRIPTION");
+  for (const auto& ev : vx::kPublicEnvVars) {
+    const std::string name_str(ev.name);
+    const auto cur = vx::platform::env_utf8(name_str.c_str());
+    const bool is_set = cur.has_value() && !cur->empty();
+    const std::string cur_s = !is_set ? "(unset)" : (ev.secret ? "<redacted>" : *cur);
+    const std::string def_s = ev.default_val.empty() ? "(unset)" : std::string(ev.default_val);
+    std::printf("%-26s %-10s %-18s %-14s %.*s\n",
+                name_str.c_str(),
+                std::string(ev.category).c_str(),
+                def_s.c_str(),
+                cur_s.c_str(),
+                static_cast<int>(ev.summary.size()), ev.summary.data());
+  }
+  return 0;
 }
 
 }  // namespace
@@ -2037,7 +2103,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   {
-    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool plan_notice_on = false;
     bool plan_notice_invalid = false;
     bool probe_has_json_file = false;
@@ -2072,7 +2138,7 @@ int main(int argc, char** argv) {
   }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "version"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2109,6 +2175,7 @@ int main(int argc, char** argv) {
     if (cmd == "dequant") return cmd_dequant(a);
     if (cmd == "ref") return cmd_ref(a);
     if (cmd == "sim") return cmd_sim(a);
+    if (cmd == "env") return cmd_env(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

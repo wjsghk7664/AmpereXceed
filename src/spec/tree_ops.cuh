@@ -589,14 +589,14 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     x[i] = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + b * 2 * d.hd + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     q_out[static_cast<int64_t>(r) * d.q_heads * d.hd + b * d.hd + i] = x[i];
   } else if (b < d.q_heads + d.kv_heads) {
     const int j = b - d.q_heads;
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     const float vv = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     if (cert) {
       const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     if (i < d.ix_dim) x[i] = iq_in[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.ix_dim, iq_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) iq_out[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i] = x[i];
   } else {
     if (th) {
@@ -659,7 +659,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
         __syncthreads();
         kern::rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
         const int start = rpos - (d.ix_ratio - 1);
-        kern::rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+        kern::rope_smem_mrope(x, d.rot, start, rrow.req, p, inv_freq, fast_fp32);
         if (i < d.ix_dim) {
           if (rcert) {
             const int blk = rpos / d.ix_ratio;
@@ -708,7 +708,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     __syncthreads();
     kern::rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
     const int start = pos - (d.ix_ratio - 1);
-    kern::rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) {
       if (cert) {
         const int blk = pos / d.ix_ratio;

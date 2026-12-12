@@ -25,6 +25,7 @@
 #include "spec/drafter_file.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
+#include "vision/vision_types.h"
 
 namespace vx::multi { class MultiEngine; }
 namespace vx::spec::internal { struct PipelineCaller; }
@@ -190,7 +191,8 @@ class SpecEngine {
   // run as well; the last position's step waits for its next token (the first root).
   // Route choice does not change lifetime workspace reservations or the caller
   // obligation to continue_slot() before forcing tokens into a parked decode slot.
-  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
+  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing,
+                             const std::vector<vision::VisionSpan>& vision_spans = {});
   // the same certain chains, keeping every position's logits (teacher-forced comparisons)
   std::vector<std::vector<float>> prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
 
@@ -244,6 +246,7 @@ class SpecEngine {
   // format for the same engine configuration.
   struct SlotSnapshot {
     int position = 0;
+    int32_t mrope_delta = 0;
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;  // pending true steps: position, next token (-1 = not known), hidden row
@@ -269,6 +272,7 @@ class SpecEngine {
   };
   struct PrefixCheckpoint {
     int position = 0;
+    int32_t mrope_delta = 0;
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;

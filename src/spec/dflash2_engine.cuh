@@ -36,6 +36,7 @@
 
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
+#include "gpu/cublas_loader.h"
 #include "quant/dequant.h"
 
 namespace vx::spec::dflash2 {
@@ -185,116 +186,9 @@ struct CublasApi {
 
   bool try_load() noexcept {
     if (loaded()) return true;
-#if defined(_WIN32)
-    auto try_open = [&](const char* path) -> bool {
-      if (!path || !*path) return false;
-      HMODULE h = LoadLibraryA(path);
-      if (!h) return false;
-      lib = reinterpret_cast<void*>(h);
-      return true;
-    };
-    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
-      static constexpr const char* kDllNames[] = {
-          "cublas64_13.dll",
-          "cublas64_12.dll",
-      };
-      for (const char* path : kDllNames) {
-        if (try_open(path)) break;
-      }
-#ifdef VX_CUDA_BIN_DIR
-      if (!lib) {
-        const std::string cdir(VX_CUDA_BIN_DIR);
-        for (const char* sub : {"/x64/cublas64_13.dll", "/cublas64_13.dll",
-                                "/x64/cublas64_12.dll", "/cublas64_12.dll"}) {
-          if (try_open((cdir + sub).c_str())) break;
-        }
-      }
-#endif
-      if (!lib) {
-        for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
-          const char* base = std::getenv(env_k);
-          if (!base || !*base) continue;
-          for (const char* sub : {"\\bin\\x64\\cublas64_13.dll", "\\bin\\cublas64_13.dll",
-                                  "\\bin\\x64\\cublas64_12.dll", "\\bin\\cublas64_12.dll"}) {
-            if (try_open((std::string(base) + sub).c_str())) break;
-          }
-          if (lib) break;
-        }
-      }
-      if (!lib) {
-        char mod_path[MAX_PATH] = {};
-        if (GetModuleFileNameA(nullptr, mod_path, MAX_PATH) > 0) {
-          std::string dir(mod_path);
-          const auto slash = dir.find_last_of("\\/");
-          if (slash != std::string::npos) {
-            dir.resize(slash);
-            for (const char* suf : {"\\cublas64_13.dll", "\\cublas64_12.dll"}) {
-              if (try_open((dir + suf).c_str())) break;
-            }
-          }
-        }
-      }
-    }
+    lib = vx::gpu::dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
     if (!lib) return false;
-    auto sym = [&](const char* name) -> void* {
-      return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
-    };
-#else
-    auto try_open = [&](const char* path) -> bool {
-      if (!path || !*path) return false;
-      lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-      return lib != nullptr;
-    };
-    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
-      static constexpr const char* kSonames[] = {
-          "libcublas.so.12",
-          "libcublas.so.13",
-          "libcublas.so",
-      };
-      for (const char* path : kSonames) {
-        if (try_open(path)) break;
-      }
-      if (!lib) {
-        for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
-          const char* base = std::getenv(env_k);
-          if (!base || !*base) continue;
-          for (const char* sub : {"/lib64/libcublas.so.12", "/lib/libcublas.so.12",
-                                  "/lib64/libcublas.so.13", "/lib/libcublas.so.13",
-                                  "/lib64/libcublas.so", "/lib/libcublas.so"}) {
-            if (try_open((std::string(base) + sub).c_str())) break;
-          }
-          if (lib) break;
-        }
-      }
-      if (!lib) {
-        static constexpr const char* kFallbackPaths[] = {
-            "/usr/local/cuda/lib64/libcublas.so.12",
-            "/usr/local/cuda/lib64/libcublas.so.13",
-            "/usr/local/cuda/lib64/libcublas.so",
-        };
-        for (const char* path : kFallbackPaths) {
-          if (try_open(path)) break;
-        }
-      }
-#if defined(__linux__)
-      if (!lib) {
-        Dl_info dli{};
-        if (dladdr(reinterpret_cast<const void*>(&cudaGetDevice), &dli) && dli.dli_fname) {
-          std::string dir(dli.dli_fname);
-          const auto slash = dir.rfind('/');
-          if (slash != std::string::npos) {
-            dir.resize(slash);
-            for (const char* suf : {"/libcublas.so.12", "/libcublas.so.13", "/libcublas.so"}) {
-              if (try_open((dir + suf).c_str())) break;
-            }
-          }
-        }
-      }
-#endif
-    }
-    if (!lib) return false;
-    auto sym = [&](const char* name) -> void* { return dlsym(lib, name); };
-#endif
+    auto sym = [&](const char* name) -> void* { return vx::gpu::dlsym_cublas(lib, name); };
     create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
     destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
     set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));

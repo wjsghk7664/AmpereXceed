@@ -78,6 +78,7 @@ code. Vendored copies live in `third_party/` with their `LICENSE` file and a `SO
 
 - **nlohmann/json 3.12.0** (`third_party/nlohmann/`), Copyright (c) 2013-2025 Niels Lohmann, MIT (`third_party/nlohmann/LICENSE`).
   From llama.cpp's `vendor/nlohmann` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
+- **stb_image.h v2.34** (`third_party/stb/stb_image.h`), Sean Barrett et al. (https://github.com/nothings/stb), dual-licensed Public Domain (Unlicense) / MIT. Unchanged. Used by `src/vision/image.cpp` for PNG/JPEG/BMP/GIF/TGA/PNM decoding.
 - **minja** (`third_party/minja/`), Copyright 2024 Google LLC, MIT (`third_party/minja/LICENSE`). From llama.cpp's `vendor/minja`
   (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`). Changes: added the `is undefined` test (used by the Qwen3.8 chat template) plus memory-safety, render work-budget, and hardening fixes listed in `third_party/minja/SOURCE.txt`.
 - **cpp-httplib 0.51.0** (`third_party/httplib/`), Copyright (c) 2017 yhirose, MIT (`third_party/httplib/LICENSE`).

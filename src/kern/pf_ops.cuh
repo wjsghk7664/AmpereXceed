@@ -1237,14 +1237,14 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     x[i] = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + b * 2 * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     q_out[static_cast<int64_t>(r) * d.q_heads * d.hd + b * d.hd + i] = x[i];
   } else if (b < d.q_heads + d.kv_heads) {
     const int j = b - d.q_heads;
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
     const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, j);
     if constexpr (KvTypes<KM>::is_int8) {
@@ -1261,7 +1261,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     if (i < d.ix_dim) x[i] = iq_in[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i];
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, iq_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) iq_out[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i] = x[i];
   } else {
     if (pos % d.ix_ratio != d.ix_ratio - 1) return;
@@ -1278,7 +1278,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
     const int start = pos - (d.ix_ratio - 1);
-    rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
     const int per_page = d.page / d.ix_ratio;
@@ -1335,7 +1335,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + b * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, slot, p, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
     const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, b);
     if constexpr (KvTypes<KM>::is_int8) {
@@ -1362,7 +1362,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
   __syncthreads();
   rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
   const int start = pos - (d.ix_ratio - 1);
-  rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+  rope_smem_mrope(x, d.rot, start, slot, p, inv_freq, fast_fp32);
   const int blk = pos / d.ix_ratio;
   const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
   const int per_page = d.page / d.ix_ratio;

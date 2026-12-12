@@ -6675,6 +6675,37 @@ void run_phase_29() {
       check(mm_mix.ptr(1, 0) == 0x500000ULL && mm_mix.ptr(1, 1) == 0x502000ULL);
       check(mm_mix.close_lent(nullptr));
       check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0 && mm_mix.ptr(1, 0) == 0);
+
+      // Case C: place_lent_async mixed-quant packing (no early break), cursor preservation, free_after guard,
+      // close_lent in-flight block, and non-inflating promotion counter.
+      mm_mix.open_lent();
+      const std::vector<std::pair<int, int>> want_async = {{1, 0}, {1, 1}, {0, 1}};
+      size_t cursor = 0;
+      // Budget 12288 fits (1,0)=8192 + (0,1)=4096 while deferring (1,1)=8192 to Wave 2 via cursor.
+      const auto w1 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 1u);
+      check(w1.size() == 2);
+      check(w1[0].layer == 1 && w1[0].expert == 0);
+      check(w1[1].layer == 0 && w1[1].expert == 1);
+      check(cursor == 1);  // deferred (1,1) stays at cursor for Wave 2
+      check(!mm_mix.close_lent(nullptr));  // in-flight refill tickets must block close_lent
+      for (const auto& t : w1) check(mm_mix.finish_refill(t, true, false));
+      check(mm_mix.stats().promotions == 0);  // ws_lend async fills do not inflate G2 promotions
+      const auto w2 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 2u);
+      check(w2.size() == 1 && w2[0].layer == 1 && w2[0].expert == 1);
+      check(cursor == want_async.size());
+      for (const auto& t : w2) check(mm_mix.finish_refill(t, true, false));
+      // Evicting a lent slot at epoch 5 sets free_after=5: completed_epoch=4 must not reuse it, completed_epoch=5 may.
+      std::vector<vx::offload::TablePatch> ptmp;
+      (void)mm_mix.begin_window(5u, 4u, {0, 0}, &ptmp);
+      mm_mix.end_window(5u, {}, {0, 0});
+      check(mm_mix.evict({vx::mem::ItemKind::Expert, 0, 1}, vx::mem::Tier::Ram));
+      size_t c_ev = 0;
+      const auto blocked = mm_mix.place_lent_async({{0, 2}}, 4096, 4u, &c_ev, 5u);
+      check(blocked.empty() && c_ev == 0);
+      const auto unblocked = mm_mix.place_lent_async({{0, 2}}, 4096, 5u, &c_ev, 6u);
+      check(unblocked.size() == 1 && unblocked[0].layer == 0 && unblocked[0].expert == 2);
+      check(mm_mix.finish_refill(unblocked[0], false, false));
+      check(mm_mix.close_lent(nullptr));
     }
   }
 }

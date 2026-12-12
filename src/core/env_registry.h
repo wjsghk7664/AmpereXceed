@@ -67,6 +67,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_AUTO_KV_BUDGET", "1", "memory", "Automatically size default serving slots and context from live VRAM budget."},
     {"VX_STARTUP_TRIAL", "auto", "offload", "Cached startup micro-trials for offload tuning (OFF in reproducible/exact)."},
     {"VX_ONLINE_REPLAN", "1", "offload", "Online 20% EWMA drift replanning during serving (OFF in reproducible/exact)."},
+    {"VX_WS_LEND_ASYNC", "0", "offload", "Opt-in progressive async multi-wave H2D fill for post-prefill lent S4 workspace (1 cuts post-prefill TTFT; 0 = full sync)."},
+    {"VX_WS_LEND_WAVE_MB", "128", "offload", "Per-wave H2D budget (MiB, [64, 4096]) when VX_WS_LEND_ASYNC=1."},
     {"VX_FAST_LOAD", "1", "runtime", "Parallel NUMA shard prefetching and weight upload on startup (0 disables)."},
     {"VX_MMAP_PREFETCH", "1", "runtime", "Asynchronous mmap page prefetching during model load (0 disables)."},
     {"VX_PROBE_CACHE_DIR", "~/.cache/voltaxceed", "runtime", "Directory storing hardware probe and autotune caches."},

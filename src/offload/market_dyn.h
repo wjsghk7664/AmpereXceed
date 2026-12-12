@@ -175,6 +175,8 @@ class MovingMarket final : public mem::Market {
   // The fill: items in the given order into the free open lent slots of their class, Ready at once (the caller copies
   // the blobs and publishes the table before the next window). Placed or pinned items are skipped; at most max_bytes.
   std::vector<Landing> place_lent(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes);
+  std::vector<RefillTicket> place_lent_async(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes,
+                                             uint32_t epoch = 0);
   bool lent_open() const { return lent_open_; }
   uint64_t lent_bytes() const;
   int lent_slots() const;

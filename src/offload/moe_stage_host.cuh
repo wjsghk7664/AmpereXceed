@@ -1731,38 +1731,118 @@ namespace vx::offload {
       });
       for (size_t i : order) want.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
     }
-    const std::vector<Landing> placed = cap ? mk->place_lent(want, cap) : std::vector<Landing>{};
+    static const int async_lend_env = [] {
+      const char* e = std::getenv("VX_WS_LEND_ASYNC");
+      return (e && *e) ? std::atoi(e) : 1;
+    }();
+    static const uint64_t wave_mb = [] {
+      const char* e = std::getenv("VX_WS_LEND_WAVE_MB");
+      const int v = (e && *e) ? std::atoi(e) : 512;
+      return static_cast<uint64_t>(std::clamp(v, 64, 4096));
+    }();
+    const uint64_t wave_bytes = wave_mb << 20;
+    const bool use_async_waves =
+        (async_lend_env != 0) && !avs_switch && !cfg.reproducible &&
+        cfg.force != PathForce::Fallback && cfg.force != PathForce::Cpu &&
+        cap > wave_bytes && !want.empty();
+    const uint64_t wave0_cap = use_async_waves ? std::min(cap, wave_bytes) : cap;
+    const std::vector<Landing> placed = wave0_cap ? mk->place_lent(want, wave0_cap) : std::vector<Landing>{};
+    uint64_t wave0_bytes = 0;
     if (!placed.empty()) {
-      struct StreamGuard {
-        cudaStream_t s = nullptr;
-        ~StreamGuard() {
-          if (s) {
-            (void)cudaStreamSynchronize(s);
-            (void)cudaStreamDestroy(s);
-          }
-        }
-      } sg;
-      VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
+      if (!ws_bg_stream) VX_CK(cudaStreamCreateWithFlags(&ws_bg_stream, cudaStreamNonBlocking));
+      if (!ws_bg_ev) VX_CK(cudaEventCreateWithFlags(&ws_bg_ev, cudaEventDisableTiming));
       for (const Landing& d : placed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         const uint8_t* src = hex[i].blob;
         const size_t b = static_cast<size_t>(L[d.layer].blob);
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b, cudaMemcpyHostToDevice, sg.s));
+        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b, cudaMemcpyHostToDevice, ws_bg_stream));
         ws_fill_bytes += b;
+        wave0_bytes += b;
       }
-      VX_CK(cudaStreamSynchronize(sg.s));
-      VX_CK(cudaStreamDestroy(sg.s));
-      sg.s = nullptr;
+      VX_CK(cudaStreamSynchronize(ws_bg_stream));
     }
-    upload_full_table();         // the filled lent slots enter the device table before the next window
+    upload_full_table();         // the filled Wave-0 lent slots enter the device table before the next window
     mk->take_pending_patches();  // already in it
     lent_guard.committed = true;
     ws_open = true;
     ++ws_lends;
     ws_fill_items += placed.size();
     ws_fill_s += st_now_s() - t0;
+    if (use_async_waves) {
+      ws_bg_want = std::move(want);
+      ws_bg_rem_cap = (cap == ~0ull) ? ~0ull : (cap > wave0_bytes ? (cap - wave0_bytes) : 0ull);
+      ws_bg_launch_wave();  // non-blocking Wave 1 DMA starts immediately while Token 0 runs
+    }
     if (avs_switch) avs_try_on();
     pre_redo_window();  // Re-prepare the cancelled pre-launched window with the lent slots open and populated
+  }
+
+  void ws_bg_launch_wave() {
+    if (!ws_open || ws_bg_in_flight || ws_bg_want.empty() || !ws_bg_rem_cap) return;
+    static const uint64_t wave_mb = [] {
+      const char* e = std::getenv("VX_WS_LEND_WAVE_MB");
+      const int v = (e && *e) ? std::atoi(e) : 512;
+      return static_cast<uint64_t>(std::clamp(v, 64, 4096));
+    }();
+    const uint64_t budget = std::min(ws_bg_rem_cap, wave_mb << 20);
+    std::vector<RefillTicket> tickets = mk->place_lent_async(ws_bg_want, budget, 0u);
+    if (tickets.empty()) {
+      ws_bg_want.clear();
+      ws_bg_rem_cap = 0;
+      return;
+    }
+    if (!ws_bg_stream) VX_CK(cudaStreamCreateWithFlags(&ws_bg_stream, cudaStreamNonBlocking));
+    if (!ws_bg_ev) VX_CK(cudaEventCreateWithFlags(&ws_bg_ev, cudaEventDisableTiming));
+    struct WsBgGuard {
+      Impl* self;
+      std::vector<RefillTicket>* tks;
+      bool committed = false;
+      ~WsBgGuard() {
+        if (committed) return;
+        if (self->ws_bg_stream) (void)cudaStreamSynchronize(self->ws_bg_stream);
+        if (self->mk) {
+          for (const RefillTicket& t : *tks) {
+            try { (void)self->mk->finish_refill(t, false); } catch (...) {}
+          }
+        }
+        tks->clear();
+        self->ws_bg_want.clear();
+        self->ws_bg_rem_cap = 0;
+        self->ws_bg_in_flight = false;
+      }
+    } guard{this, &tickets, false};
+    uint64_t used_b = 0;
+    for (const RefillTicket& t : tickets) {
+      const size_t i = static_cast<size_t>(t.layer) * E + t.expert;
+      const uint8_t* src = hex[i].blob;
+      const size_t b = static_cast<size_t>(L[t.layer].blob);
+      VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(t.layer, t.expert)), src, b,
+                            cudaMemcpyHostToDevice, ws_bg_stream));
+      used_b += b;
+    }
+    VX_CK(cudaEventRecord(ws_bg_ev, ws_bg_stream));
+    ws_bg_tickets = std::move(tickets);
+    ws_bg_in_flight = true;
+    ws_fill_bytes += used_b;
+    ws_fill_items += ws_bg_tickets.size();
+    if (ws_bg_rem_cap != ~0ull) ws_bg_rem_cap = (ws_bg_rem_cap > used_b) ? (ws_bg_rem_cap - used_b) : 0ull;
+    guard.committed = true;
+  }
+
+  void poll_ws_bg() {
+    if (held > 0) return;
+    if (ws_bg_in_flight) {
+      const cudaError_t r = cudaEventQuery(ws_bg_ev);
+      if (r == cudaErrorNotReady) return;
+      VX_CK(r);
+      for (const RefillTicket& t : ws_bg_tickets)
+        if (!mk->finish_refill(t, true)) fail("s3: stale ws_bg refill completion epoch {} slot {}", t.epoch, t.slot);
+      ws_bg_tickets.clear();
+      ws_bg_in_flight = false;
+    }
+    if (ws_open && !ws_bg_want.empty() && ws_bg_rem_cap > 0) {
+      ws_bg_launch_wave();
+    }
   }
 
   // Runtime static fast-path switch with workspace lending: a stage whose experts all fit in VRAM once the deferred
@@ -1771,7 +1851,7 @@ namespace vx::offload {
   // is set while the route kernel emits static cells directly. Active when every table entry is resident with no pending
   // pre-launched window or P1 lease in flight. Off: the reclaim (before S4 takes its workspace back).
   void avs_try_on() {
-    if (avs_now || !avs_switch || refill_in_flight || pend_after.live || pre.live || p1_lease.active()) return;
+    if (avs_now || !avs_switch || refill_in_flight || ws_bg_in_flight || !ws_bg_want.empty() || pend_after.live || pre.live || p1_lease.active()) return;
     std::vector<char> have(static_cast<size_t>(NL) * E, 0);
     for (const TablePatch& t : mk->full_table())
       if (t.value && t.index < have.size()) have[t.index] = 1;
@@ -1819,6 +1899,14 @@ namespace vx::offload {
       refill_tickets.clear();
       refill_in_flight = false;
     }
+    if (ws_bg_in_flight) {
+      for (const RefillTicket& t : ws_bg_tickets)
+        if (!mk->finish_refill(t, true)) fail("s3: ws_lend: stale ws_bg completion epoch {} slot {}", t.epoch, t.slot);
+      ws_bg_tickets.clear();
+      ws_bg_in_flight = false;
+    }
+    ws_bg_want.clear();
+    ws_bg_rem_cap = 0;
     std::vector<int> dropped;
     if (!mk->close_lent(&dropped)) fail("s3: ws_lend: a lent slot is still in use at the prefill start (victim, refill or lease)");
     ws_last_dropped = dropped;
@@ -1858,6 +1946,13 @@ namespace vx::offload {
         refill_tickets.clear();
         refill_in_flight = false;
       }
+      if (ws_bg_in_flight) {
+        for (const RefillTicket& t : ws_bg_tickets) (void)mk->finish_refill(t, false);
+        ws_bg_tickets.clear();
+        ws_bg_in_flight = false;
+      }
+      ws_bg_want.clear();
+      ws_bg_rem_cap = 0;
       (void)mk->close_lent(nullptr);
       try { upload_full_table(); } catch (...) {}
       mk->take_pending_patches();

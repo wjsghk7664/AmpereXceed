@@ -381,6 +381,13 @@ struct MoeStage::Impl {
   std::vector<RefillTicket> refill_tickets;
   bool refill_in_flight = false;
   uint64_t refill_issued = 0, refill_published = 0, refill_pending_windows = 0;
+  // Async progressive multi-wave ws_lend background DMA (Wave 0 fast sync + Wave 1..k async)
+  cudaStream_t ws_bg_stream = nullptr;
+  cudaEvent_t ws_bg_ev = nullptr;
+  std::vector<RefillTicket> ws_bg_tickets;
+  std::vector<std::pair<int, int>> ws_bg_want;
+  uint64_t ws_bg_rem_cap = 0;
+  bool ws_bg_in_flight = false;
   StageReport acc;
   bool prefill_window = false;
   uint64_t tier_last_demand_bytes = 0, tier_last_demand_errors = 0, tier_last_gate_layers = 0, tier_last_meter_bytes = 0, tier_last_bg_bytes = 0;
@@ -743,6 +750,8 @@ struct MoeStage::Impl {
     if (dq_headh) { (void)cudaFreeHost(dq_headh); dq_headh = nullptr; }
     if (ev_refill) { (void)cudaEventDestroy(ev_refill); ev_refill = nullptr; }
     if (refill) { (void)cudaStreamDestroy(refill); refill = nullptr; }
+    if (ws_bg_stream) { (void)cudaStreamSynchronize(ws_bg_stream); (void)cudaStreamDestroy(ws_bg_stream); ws_bg_stream = nullptr; }
+    if (ws_bg_ev) { (void)cudaEventDestroy(ws_bg_ev); ws_bg_ev = nullptr; }
     if (wb_st) { (void)cudaStreamSynchronize(wb_st); (void)cudaStreamDestroy(wb_st); wb_st = nullptr; }  // copies into the tier's arena (it outlives us)
     for (auto& b : wb_q) if (b.ev) { (void)cudaEventDestroy(b.ev); b.ev = nullptr; }
     wb_q.clear();

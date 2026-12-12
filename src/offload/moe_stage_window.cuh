@@ -101,6 +101,7 @@
     }
     const double h0 = st_now_s();
     poll_refill();
+    poll_ws_bg();
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
     std::vector<int> free_c(ncls, 0);

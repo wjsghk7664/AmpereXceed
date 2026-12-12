@@ -3,9 +3,13 @@
 // Supports standalone mmproj-*.gguf (F16 / BF16 / F32 / quantized) or embedded v.* tensors,
 // runs on CUDA via block-streaming cuBLAS/CUDA kernels (<85 MB peak VRAM) with automatic
 // multi-threaded CPU FP32 fallback for host-only builds and ultra-tight VRAM environments.
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gguf/gguf.h"
@@ -50,6 +54,13 @@ VisionConfig parse_vision_config(const gguf::ModelFiles& mf);
 // Returns empty string when none is found (and no explicit path was forced). Throws if an explicit path is invalid.
 std::string discover_mmproj_path(const std::string& model_path, const std::string& explicit_mmproj = "");
 
+struct VisionCacheStats {
+  size_t hits = 0;
+  size_t misses = 0;
+  size_t entries = 0;
+  size_t capacity = 0;
+};
+
 // Formats a concise human-readable description of a loaded mmproj GGUF (used by `vx inspect` & server startup).
 std::string format_vision_summary(const VisionConfig& cfg, const std::string& source_path = "");
 
@@ -66,6 +77,8 @@ class VisionEncoder {
   const VisionConfig& config() const { return cfg_; }
   const std::string& source_path() const { return source_path_; }
   std::string summary() const { return format_vision_summary(cfg_, source_path_); }
+  VisionCacheStats cache_stats() const;
+  void clear_cache() const;
 
   // Encodes a decoded RGB image into a VisionSpan (`embeds` [n_tokens * projection_dim] FP32).
   // `cuda_device >= 0` uses CUDA when available (falling back cleanly to CPU on host builds or OOM);
@@ -110,6 +123,24 @@ class VisionEncoder {
                    int n_patches,
                    int n_merged,
                    float* out_embeds) const;
+
+  VisionSpan encode_image_impl(const RgbImage& img,
+                               const std::string& digest_hex,
+                               int64_t max_px,
+                               int cuda_device) const;
+  bool cache_lookup(const std::string& key, VisionSpan& out) const;
+  void cache_store(const std::string& key, const VisionSpan& span) const;
+
+  struct CacheEntry {
+    std::string key;
+    VisionSpan span;
+  };
+  size_t cache_cap_ = 16;
+  mutable std::mutex cache_mu_;
+  mutable std::list<CacheEntry> cache_lru_;
+  mutable std::unordered_map<std::string, std::list<CacheEntry>::iterator> cache_map_;
+  mutable size_t cache_hits_ = 0;
+  mutable size_t cache_misses_ = 0;
 };
 
 }  // namespace vx::vision

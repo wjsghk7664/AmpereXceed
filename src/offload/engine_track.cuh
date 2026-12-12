@@ -1111,6 +1111,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     else if (nw == 7 || (nw >= 11 && nw <= 16)) s.cpu_nc = -1;
   }
   if (o.count("load_threads")) s.load_threads = std::max(0, s3_parse_i(o.at("load_threads")));
+  else if (e.cfg.load_threads_explicit && e.cfg.load_threads > 0) s.load_threads = e.cfg.load_threads;
   s.host_pin = get("host_pin", "auto") != "0";  // keep host window control thread off CPU lane worker cores
   // pool_node=card (the card's NUMA node) | N | off (default: first touch by the workers + the process policy)
   const char* env_xnuma_pool = std::getenv("VX_S3_CROSS_NUMA");

@@ -22,6 +22,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_API_KEY", "", "serve", "Bearer/x-api-key authentication token for vx serve HTTP endpoints.", true},
     {"VX_MMPROJ", "", "vision", "Path to standalone mmproj-*.gguf multimodal vision projector (auto-discovered beside model when unset)."},
     {"VX_VISION_MAX_PIXELS", "1003520", "vision", "Maximum smart-resized image pixel budget for Qwen4 vision encoding (up to 16777216)."},
+    {"VX_VISION_CACHE_ENTRIES", "16", "vision", "Maximum SHA-256 LRU cached image embedding entries in VisionEncoder (0 disables, max 256)."},
     {"VX_AUTO_TP_EP", "1", "parallel", "Enable automatic TP+EP, Dual TP+EP, and Hybrid selection under --stages auto."},
     {"VX_PARALLEL_MODE", "auto", "parallel", "Default multi-GPU parallel mode override (auto|pp|tp_ep|hybrid)."},
     {"VX_PP_LANES", "1", "parallel", "Async 2-lane pipeline-parallel concurrent serving (0 disables; OFF in exact/reproducible)."},
@@ -73,6 +74,9 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_SIM_LINK_GBS", "", "sim", "Simulated PCIe link speed override in GB/s for planner testing."},
     {"VX_WDDM_CAP_FRAC", "0.865", "windows", "Windows WDDM process VRAM cap fraction ([0.50, 0.95], default 0.865)."},
     {"VX_WIN_DIRECT_PIN", "1", "windows", "Windows direct <=256 MB cudaHostAllocMapped chunk pinning (1 avoids 2x RAM spike)."},
+    {"VX_WDDM_S4_SUB", "0", "windows", "Opt-in max deferred S4 prefill sub-chunk rows on 8 GiB Windows WDDM cards (e.g. 1024; 0 disables)."},
+    {"VX_WDDM_GROW_FLOOR_MB", "1050", "windows", "Minimum WDDM margin (MB) kept beside deferred S4 reserve during s3:grow on <=13.5 GB GPUs."},
+    {"VX_HDD_SEQ_LOAD", "1", "runtime", "Sequential gate/up/down tensor-pass copy during single-threaded (--load-threads 1) HDD load (0 disables)."},
 });
 
 }  // namespace vx

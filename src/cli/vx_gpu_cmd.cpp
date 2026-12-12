@@ -677,6 +677,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
   c.pull_ctas = has(o, "pull-ctas") ? parse_strict_int(get(o, "pull-ctas", "8"), "--pull-ctas") : 0;
   if (c.pull_ctas < 0) fail("--pull-ctas {}: expected >= 0", c.pull_ctas);
   c.timing = has(o, "timing");
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");

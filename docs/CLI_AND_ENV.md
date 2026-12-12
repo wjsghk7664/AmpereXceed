@@ -82,7 +82,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
 | **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery beside the model). |
-| **`VX_VISION_MAX_PIXELS`** | `1003520` | Maximum smart-resized pixel budget for Qwen4 vision encoding (clamped to `[65536, 16777216]`). |
+| **`VX_VISION_MAX_PIXELS`** / **`VX_VISION_CACHE_ENTRIES`** | `1003520` / `16` | Maximum smart-resized pixel budget (`[65536, 16777216]`) and SHA-256 LRU embedding cache capacity (`0` disables, max `256`) for Qwen4 vision encoding. |
 | **`VX_AUTO_TP_EP`** / **`VX_PARALLEL_MODE`** | `1` / `auto` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto` (`VX_PARALLEL_MODE`: `auto\|pp\|tp_ep\|hybrid`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
@@ -114,5 +114,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
 | **`VX_WDDM_CAP_FRAC`** / **`VX_WIN_DIRECT_PIN`** | `0.865` / `1` | Windows WDDM process VRAM cap fraction (`[0.50, 0.95]`, default `0.865` ≈ `7.43 GB` on 8 GiB) and direct `<= 256 MB` `cudaHostAllocMapped` chunk pinning (`1` eliminates 2x RAM spike during load; `0` uses `cudaHostRegister`). |
+| **`VX_WDDM_S4_SUB`** / **`VX_WDDM_GROW_FLOOR_MB`** | `0` / `1050` | Opt-in 8 GiB Windows WDDM tuning: caps deferred S4 sub-chunk scratch (`VX_WDDM_S4_SUB=1024`, keeping single-pass `chunk>=8192` + 2-buf H2D) and overrides `s3:grow` post-capture WDDM headroom floor (MB). |
+| **`VX_HDD_SEQ_LOAD`** | `1` | Enables layer-wise sequential `gate`/`up`/`down` tensor-pass copy during single-threaded (`--load-threads 1`) HDD loads to avoid interleaved seeks (`0` disables). |
 
 > **Note on Internal `VX_*` Knobs**: The variables listed above form the supported public configuration surface. Undocumented `VX_*` diagnostic, ablation, and micro-benchmark variables in the source tree are internal development knobs subject to change or removal without notice.

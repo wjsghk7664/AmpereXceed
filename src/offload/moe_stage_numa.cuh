@@ -1109,8 +1109,13 @@ struct MoeStage::Impl {
         const double pm = std::atof(s_pm);
         if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
       }
+      double wddm_floor_mb = 1050.0;
+      if (const char* s_fl = std::getenv("VX_WDDM_GROW_FLOOR_MB"); s_fl && *s_fl) {
+        const double fl = std::atof(s_fl);
+        if (std::isfinite(fl) && fl >= 0.0 && fl <= 1e6) wddm_floor_mb = fl;
+      }
       const double wddm_keep_b =
-          low_vram ? std::max(wddm_post_mb * 1e6, 1050e6 - wddm_clamped_off) : (wddm_post_mb * 1e6);
+          low_vram ? std::max(wddm_post_mb * 1e6, wddm_floor_mb * 1e6 - wddm_clamped_off) : (wddm_post_mb * 1e6);
       eff_margin_b = std::max(eff_margin_b, wddm_keep_b);
     }
 #endif
@@ -1335,13 +1340,18 @@ struct MoeStage::Impl {
     }
     local_c.insert(local_c.end(), other_c.begin(), other_c.end());
     if (local_c.empty()) local_c = cfg.cpu.p_cpus;
-    int cap = cfg.load_threads > 0 ? cfg.load_threads : 32;
+    bool explicit_cap = cfg.load_threads > 0;
+    int cap = explicit_cap ? cfg.load_threads : 32;
     if (const char* env_lt = std::getenv("VX_LOAD_THREADS"); env_lt && *env_lt) {
       const int v = std::atoi(env_lt);
-      if (v > 0) cap = v;
+      if (v > 0) {
+        cap = v;
+        explicit_cap = true;
+      }
     }
-    const size_t min_keep = cfg.cpu.p_cpus.size();
-    const size_t lim = std::max<size_t>(min_keep, static_cast<size_t>(std::max(1, cap)));
+    const size_t lim = explicit_cap
+                           ? static_cast<size_t>(std::max(1, cap))
+                           : std::max<size_t>(cfg.cpu.p_cpus.size(), static_cast<size_t>(std::max(1, cap)));
     if (local_c.size() > lim) local_c.resize(lim);
     return local_c;
   }

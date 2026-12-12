@@ -1671,16 +1671,21 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_sparse_bc64_ampere_kernel(
 
 inline void ensure_qsa_ampere_smem_attrs(int optin_smem) {
   auto set_smem = [&](const void* fn, size_t bytes) {
+    (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     if (bytes > 48ull * 1024ull && optin_smem >= static_cast<int>(bytes)) {
       (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
-      (void)cudaGetLastError();
     }
+    (void)cudaGetLastError();
   };
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::F16, false>), sizeof(PfFa2DenseSmem<false>));
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::F16, true>), sizeof(PfFa2DenseSmem<true>));
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, false>), sizeof(PfFa2DenseSmem<false>));
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_fa2_dense_ampere_kernel<vx::KvMode::Int8, true>), sizeof(PfFa2DenseSmem<true>));
 #define X_QSA_SP(G_)                                                                                                 \
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::F16, false>),             \
+           sizeof(PfQsaSparseSmem<false>));                                                                          \
+  set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Int8, false>),            \
+           sizeof(PfQsaSparseSmem<false>));                                                                          \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::F16, true>),              \
            sizeof(PfQsaSparseSmem<true>));                                                                           \
   set_smem(reinterpret_cast<const void*>(&pf_qsa_attn_sparse_ampere_kernel<G_, vx::KvMode::Int8, true>),             \
@@ -1734,9 +1739,16 @@ inline bool try_launch_qsa_ampere(int cc_major, int optin_smem, bool is_dense_ca
     return true;
   }
 
-  // Sparse (or tiny-n) coalesced cp.async + ldmatrix.trans path (BC=64 256T for !hilo when >= 76 KiB SMEM available)
-  static const bool sp_bc64_on = (env_int("VX_PF_QSA_SP64", 1) != 0);
-  const bool use_bc64 = (!hilo && sp_bc64_on && optin_smem >= static_cast<int>(sizeof(PfQsaSparse64Smem)));
+  // Sparse (or tiny-n) coalesced cp.async + ldmatrix.trans path (BC=64 256T for !hilo).
+  // Auto: only pick 75 KiB BC=64 when >= 2 CTAs/SM fit (e.g. A100 164 KiB); on sm_86 (100 KiB SMEM), BC=32 gets 2 CTAs/SM.
+  static const int sp_bc64_env = [] {
+    const char* s = std::getenv("VX_PF_QSA_SP64");
+    return (s && *s) ? std::atoi(s) : -1;
+  }();
+  const bool sp_bc64_ok = (sp_bc64_env > 0)
+                              ? (optin_smem >= static_cast<int>(sizeof(PfQsaSparse64Smem)))
+                              : (sp_bc64_env < 0 && optin_smem >= 2 * static_cast<int>(sizeof(PfQsaSparse64Smem)));
+  const bool use_bc64 = (!hilo && sp_bc64_ok);
   const size_t sp_smem = use_bc64 ? sizeof(PfQsaSparse64Smem)
                                   : (hilo ? sizeof(PfQsaSparseSmem<true>) : sizeof(PfQsaSparseSmem<false>));
   if (optin_smem < static_cast<int>(sp_smem)) return false;

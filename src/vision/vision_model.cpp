@@ -421,6 +421,13 @@ std::shared_ptr<VisionEncoder> VisionEncoder::load(const gguf::ModelFiles& mf,
   auto enc = std::make_shared<VisionEncoder>();
   enc->cfg_ = parse_vision_config(mf);
   enc->source_path_ = source_path;
+  if (const auto env = platform::env_utf8("VX_VISION_CACHE_ENTRIES"); env && !env->empty()) {
+    char* end = nullptr;
+    const long long v = std::strtoll(env->c_str(), &end, 10);
+    if (end != env->c_str() && *end == '\0') {
+      enc->cache_cap_ = static_cast<size_t>(std::clamp<long long>(v, 0, 256));
+    }
+  }
   const auto& c = enc->cfg_;
 
   if (expected_llm_hidden > 0 && c.projection_dim != expected_llm_hidden) {
@@ -695,12 +702,58 @@ void VisionEncoder::forward_cpu(const float* patches,
   cpu_linear_f16w(mm_h.data(), mm2_w_.data(), mm2_b_.data(), n_merged, mdim, odim, out_embeds);
 }
 
-VisionSpan VisionEncoder::encode_image(const RgbImage& img,
-                                       const std::string& digest_hex,
-                                       int64_t max_pixels_override,
-                                       int cuda_device) const {
+VisionCacheStats VisionEncoder::cache_stats() const {
+  std::lock_guard lk(cache_mu_);
+  return VisionCacheStats{cache_hits_, cache_misses_, cache_lru_.size(), cache_cap_};
+}
+
+void VisionEncoder::clear_cache() const {
+  std::lock_guard lk(cache_mu_);
+  cache_map_.clear();
+  cache_lru_.clear();
+}
+
+bool VisionEncoder::cache_lookup(const std::string& key, VisionSpan& out) const {
+  if (cache_cap_ == 0) return false;
+  std::lock_guard lk(cache_mu_);
+  const auto it = cache_map_.find(key);
+  if (it == cache_map_.end()) {
+    ++cache_misses_;
+    return false;
+  }
+  cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+  out = it->second->span;
+  out.token_offset = 0;
+  ++cache_hits_;
+  return true;
+}
+
+void VisionEncoder::cache_store(const std::string& key, const VisionSpan& span) const {
+  if (cache_cap_ == 0) return;
+  std::lock_guard lk(cache_mu_);
+  const auto it = cache_map_.find(key);
+  if (it != cache_map_.end()) {
+    it->second->span = span;
+    it->second->span.token_offset = 0;
+    cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+    return;
+  }
+  while (cache_lru_.size() >= cache_cap_) {
+    cache_map_.erase(cache_lru_.back().key);
+    cache_lru_.pop_back();
+  }
+  VisionSpan stored = span;
+  stored.token_offset = 0;
+  cache_lru_.push_front(CacheEntry{key, std::move(stored)});
+  cache_map_.emplace(cache_lru_.front().key, cache_lru_.begin());
+}
+
+VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
+                                            const std::string& digest_hex,
+                                            int64_t max_px,
+                                            int cuda_device,
+                                            bool* ran_cuda_out) const {
   const int factor = cfg_.patch_size * cfg_.spatial_merge_size;
-  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels);
   const auto [rh, rw] = smart_resize(img.height, img.width, factor, cfg_.min_pixels, max_px);
   const RgbImage resized = resize_bicubic_rgb(img, rw, rh);
   const PatchBatch pb = extract_spatial_merge_patches(
@@ -761,6 +814,7 @@ VisionSpan VisionEncoder::encode_image(const RgbImage& img,
     forward_cpu(pb.patches.data(), pos_emb.data(), rope_cos.data(), rope_sin.data(),
                 n_patches, n_merged, embeds->data());
   }
+  if (ran_cuda_out) *ran_cuda_out = ran_cuda;
 
   VisionSpan span;
   span.token_offset = 0;
@@ -775,13 +829,44 @@ VisionSpan VisionEncoder::encode_image(const RgbImage& img,
   return span;
 }
 
+VisionSpan VisionEncoder::encode_image(const RgbImage& img,
+                                       const std::string& digest_hex,
+                                       int64_t max_pixels_override,
+                                       int cuda_device) const {
+  if (img.width <= 0 || img.height <= 0 ||
+      img.rgb.size() != static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 3u) {
+    fail("vision: invalid RgbImage {}x{} ({} bytes)", img.width, img.height, img.rgb.size());
+  }
+  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels);
+  const std::string hex = digest_hex.empty() ? sha256_hex_bytes(img.rgb.data(), img.rgb.size()) : digest_hex;
+  const char req_tag = (cuda_device >= 0 && get_cuda_vision_forward() != nullptr) ? 'g' : 'c';
+  const char* pfx = digest_hex.empty() ? "r" : "ri";
+  const std::string key = std::format("{}:{}:{}x{}:{}:{}", pfx, req_tag, img.width, img.height, hex, max_px);
+  VisionSpan cached;
+  if (cache_lookup(key, cached)) return cached;
+  bool ran_cuda = false;
+  VisionSpan span = encode_image_impl(img, hex, max_px, cuda_device, &ran_cuda);
+  const char actual_tag = ran_cuda ? 'g' : 'c';
+  cache_store(std::format("{}:{}:{}x{}:{}:{}", pfx, actual_tag, img.width, img.height, hex, max_px), span);
+  return span;
+}
+
 VisionSpan VisionEncoder::encode_bytes(const uint8_t* data,
                                        size_t len,
                                        int64_t max_pixels_override,
                                        int cuda_device) const {
+  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels);
   const std::string hex = sha256_hex_bytes(data, len);
+  const char req_tag = (cuda_device >= 0 && get_cuda_vision_forward() != nullptr) ? 'g' : 'c';
+  const std::string key = std::format("b:{}:{}:{}", req_tag, hex, max_px);
+  VisionSpan cached;
+  if (cache_lookup(key, cached)) return cached;
   const RgbImage img = decode_image_bytes(data, len);
-  return encode_image(img, hex, max_pixels_override, cuda_device);
+  bool ran_cuda = false;
+  VisionSpan span = encode_image_impl(img, hex, max_px, cuda_device, &ran_cuda);
+  const char actual_tag = ran_cuda ? 'g' : 'c';
+  cache_store(std::format("b:{}:{}:{}", actual_tag, hex, max_px), span);
+  return span;
 }
 
 }  // namespace vx::vision

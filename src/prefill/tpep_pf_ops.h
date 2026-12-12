@@ -118,6 +118,7 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
 bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const float* raw_x, int64_t raw_ldx,
                                    const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
+                                   const int32_t* n_tiles,
                                    const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                                    int n_f, int n_local, int H, int ff, int k_keep, int npos,
                                    unsigned int* d_flags, cudaStream_t s);

@@ -380,6 +380,36 @@ __global__ void __launch_bounds__(256) pf_deq_bf16_to_f16_kernel(
   }
 }
 
+// Warp-coalesced Q8_0 -> FP16 dequant (1 warp = 2 Q8_0 blocks = 68 B coalesced read -> 128 B coalesced __half2 store).
+__global__ void __launch_bounds__(256) pf_deq_q8_0_f16_kernel(
+    const uint8_t* __restrict__ w, int64_t row_bytes, int M, int K, __half* __restrict__ dst) {
+  __shared__ uint32_t sm_u32[8][18];
+  constexpr float kWScale = 64.0f;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const size_t pairs_per_row = static_cast<size_t>(K >> 6);
+  const size_t total_pairs = static_cast<size_t>(M) * pairs_per_row;
+  const size_t warps_per_grid = static_cast<size_t>(gridDim.x) * 8;
+  for (size_t pair = static_cast<size_t>(blockIdx.x) * 8 + static_cast<size_t>(warp);
+       pair < total_pairs; pair += warps_per_grid) {
+    const int r = static_cast<int>(pair / pairs_per_row);
+    const size_t p = pair - static_cast<size_t>(r) * pairs_per_row;
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(
+        w + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(p) * 68);
+    if (lane < 17) sm_u32[warp][lane] = __ldg(src + lane);
+    __syncwarp();
+    const uint8_t* sb = reinterpret_cast<const uint8_t*>(sm_u32[warp]) + ((lane >> 4) * 34);
+    const uint16_t d_bits = static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
+    const float ds = f16f(d_bits) * kWScale;
+    const int i2 = (lane & 15) * 2;
+    const float v0 = static_cast<float>(static_cast<int8_t>(sb[2 + i2])) * ds;
+    const float v1 = static_cast<float>(static_cast<int8_t>(sb[2 + i2 + 1])) * ds;
+    reinterpret_cast<__half2*>(dst)[pair * 32 + lane] = __floats2half2_rn(v0, v1);
+    __syncwarp();
+  }
+}
+
 template <int T>
 __global__ void __launch_bounds__(256) pf_deq_ggml_to_f16_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes, int M, int K, __half* __restrict__ dst) {
@@ -448,6 +478,17 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
         pf_deq_ggml_to_f16_kernel<T_F16><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
         wf16 = D.w_f16;
       }
+    } else if constexpr (T == T_Q8_0) {
+      if ((a.K & 63) == 0 && (a.row_bytes & 3) == 0 && (reinterpret_cast<uintptr_t>(a.w) & 3) == 0) {
+        const size_t tot_pairs = w_e >> 6;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_pairs + 7) / 8, 1, 65535));
+        pf_deq_q8_0_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      } else {
+        const size_t tot = w_e >> 5;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
+        pf_deq_ggml_to_f16_kernel<T_Q8_0><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      }
+      wf16 = D.w_f16;
     } else if constexpr (T == T_BF16) {
       const size_t tot8 = w_e >> 3;
       const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255) / 256, 1, 65535));

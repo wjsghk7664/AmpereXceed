@@ -2827,7 +2827,7 @@ bool pf_tpep_device_shared(int dev) {
   return (dev >= 0 && dev < 64) && g_tpep_shared_dev_count[dev].load(std::memory_order_acquire) > 0;
 }
 
-static bool g_cublas_roomy[64] = {};
+static int g_cublas_tier[64] = {};  // 0: tight (<416 MiB, preserves IMMA MoE headroom), 1: mid (416..512 MiB), 2: roomy (>=512 MiB)
 
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
   if (dev < 0 || dev >= 64) return false;
@@ -2850,11 +2850,12 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
         if (free_b >= (18ull << 20)) {
           if (g_cublas_api.create_fn(&D.handle) == 0) {
             if (g_cublas_api.set_math_fn) g_cublas_api.set_math_fn(D.handle, TpCublasApi::MATH_TC);
-            const bool roomy = (free_b >= (512ull << 20));
-            g_cublas_roomy[dev] = roomy;
-            const size_t ws_b = roomy ? (32ull << 20)
-                                      : ((free_b >= (64ull << 20)) ? (4ull << 20)
-                                         : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20)));
+            const int tier = (free_b >= (512ull << 20)) ? 2 : ((free_b >= (416ull << 20)) ? 1 : 0);
+            g_cublas_tier[dev] = tier;
+            const size_t ws_b = (tier >= 2) ? (32ull << 20)
+                                : ((tier == 1) ? (16ull << 20)
+                                   : ((free_b >= (64ull << 20)) ? (4ull << 20)
+                                      : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20))));
             if (g_cublas_api.set_ws_fn) {
               if (cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
                 g_cublas_api.set_ws_fn(D.handle, D.ws, ws_b);
@@ -2870,11 +2871,12 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
     }
   }
   if (!D.usable) return false;
-  const bool roomy = g_cublas_roomy[dev];
-  if (!roomy && w_elems > (8ull << 20)) return false;  // tight-VRAM ranks preserve 16 MB cap
+  const int tier = g_cublas_tier[dev];
+  const size_t max_w_e = (tier >= 2) ? (64ull << 20) : ((tier == 1) ? (36ull << 20) : (8ull << 20));
+  if (w_elems > max_w_e) return false;
   constexpr size_t kGuardB = (32ull << 20);
   constexpr size_t kMinSliceE = 128ull * 2560ull;  // 640 KB min row-slice buffer (128+ rows @ K=2560)
-  const size_t kMaxXSliceE = roomy ? (128ull << 20) : (8ull << 20);  // up to 256 MB on roomy VRAM (full T=8192/16384 X-cache hit)
+  const size_t kMaxXSliceE = (tier >= 2) ? (128ull << 20) : ((tier == 1) ? (16ull << 20) : (8ull << 20));
   if (x_elems > kMaxXSliceE) x_elems = kMaxXSliceE;
   if (w_elems > D.w_cap) {
     size_t free_b = 0, tot_b = 0;
@@ -4249,15 +4251,17 @@ static PfFitqCublasMoeDev g_fitq_moe_dev[64];
 
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
     const float* __restrict__ raw_x, int64_t raw_ldx,
-    const int32_t* __restrict__ order, int npos, int H, int k_keep,
+    const int32_t* __restrict__ order, const int32_t* __restrict__ n_tiles,
+    int npos, int cells, int H, int k_keep,
     __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int lim = n_tiles ? min(npos, n_tiles[1]) : npos;
   const int pos = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (pos >= npos) return;
+  if (pos >= lim) return;
   const int cell = order[pos];
-  if (cell < 0) return;
+  if (cell < 0 || cell >= cells) return;
   if (lane == 0) inv_pos[cell] = pos;
   const int tok = cell / k_keep;
   const float* src = raw_x + static_cast<int64_t>(tok) * raw_ldx;
@@ -4490,12 +4494,13 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
 
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     const __half* __restrict__ gu_f16, const int32_t* __restrict__ order,
-    int npos, int ff, __half* __restrict__ h_f16) {
+    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int lim = n_tiles ? min(npos, n_tiles[1]) : npos;
   const int pos = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (pos >= npos || order[pos] < 0) return;
+  if (pos >= lim || order[pos] < 0) return;
   const __half* g_row = gu_f16 + static_cast<int64_t>(pos) * (2 * ff);
   const __half* u_row = g_row + ff;
   __half* h_row = h_f16 + static_cast<int64_t>(pos) * ff;
@@ -5153,6 +5158,7 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
 bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const float* raw_x, int64_t raw_ldx,
                                    const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
+                                   const int32_t* n_tiles,
                                    const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                                    int n_f, int n_local, int H, int ff, int k_keep, int npos,
                                    unsigned int* d_flags, cudaStream_t s) {
@@ -5166,10 +5172,10 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       VX_CK(cudaMemsetAsync(SI.inv_pos, 0xFF, static_cast<size_t>(cells) * sizeof(int32_t), s));
       vx::arch::ampere_pf_imma::pf_fitq_imma_quant_x_tok_kernel<<<static_cast<unsigned>((n_f + 7) / 8), 256, 0, s>>>(
           raw_x, raw_ldx, n_f, H, SI.xq);
-      vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_kernel<<<static_cast<unsigned>((npos + 255) / 256), 256, 0, s>>>(
-          order, npos, SI.inv_pos);
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_chunks_kernel<<<1, 256, 0, s>>>(
           fill_cnt, off, eptr, ep_lo, n_local, SI.chunks_cap, SI.chunks, SI.meta, d_flags);
+      vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
+          SI.chunks, SI.meta, order, cells, SI.inv_pos);
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       vx::arch::ampere_pf_imma::launch_gu_fused(
           t_gu, grid_gu, s, SI.chunks, SI.meta, SI.xq, order, k_keep, slab_gu, gu_row, H, ff, SI.hq);
@@ -5198,7 +5204,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.h_off, off, static_cast<size_t>(n_local) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   VX_CK(cudaMemcpyAsync(S.h_eptr, eptr + ep_lo, static_cast<size_t>(n_local) * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
   pf_fitq_cublas_gather_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      raw_x, raw_ldx, order, npos, H, k_keep, S.x_f16, S.inv_pos);
+      raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
   VX_CK(cudaStreamSynchronize(s));
 
   int n_act = 0;
@@ -5278,7 +5284,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 
   // Step 4: Fused SiLU(gate)*up + block-128 FWHT rotation -> h_f16
   pf_fitq_cublas_silu_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      reinterpret_cast<const __half*>(S.gu_f32), order, npos, ff, S.h_f16);
+      reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
 
   // Step 5: Dequant down -> FP16 (already overlapped on aux_stream if overlap_dn) + Grouped FP16 Tensor Core GEMM -> y_f16
   int g = 0;

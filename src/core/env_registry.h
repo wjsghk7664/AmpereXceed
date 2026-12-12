@@ -22,6 +22,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_API_KEY", "", "serve", "Bearer/x-api-key authentication token for vx serve HTTP endpoints.", true},
     {"VX_MMPROJ", "", "vision", "Path to standalone mmproj-*.gguf multimodal vision projector (auto-discovered beside model when unset)."},
     {"VX_VISION_MAX_PIXELS", "1003520", "vision", "Maximum smart-resized image pixel budget for Qwen4 vision encoding (up to 16777216)."},
+    {"VX_VISION_CACHE_ENTRIES", "16", "vision", "Maximum SHA-256 LRU cached image embedding entries in VisionEncoder (0 disables, max 256)."},
     {"VX_AUTO_TP_EP", "1", "parallel", "Enable automatic TP+EP, Dual TP+EP, and Hybrid selection under --stages auto."},
     {"VX_PARALLEL_MODE", "auto", "parallel", "Default multi-GPU parallel mode override (auto|pp|tp_ep|hybrid)."},
     {"VX_PP_LANES", "1", "parallel", "Async 2-lane pipeline-parallel concurrent serving (0 disables; OFF in exact/reproducible)."},

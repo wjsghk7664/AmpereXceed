@@ -2770,7 +2770,7 @@ struct Prefiller::Impl {
       if (fitq_cublas_moe) {
         used_fitq_cublas_moe = pf_ampere_fitq_cublas_moe_run(
             I.cfg.device, w.t_gu, w.t_down, mixed, D.H,
-            fill, off, order, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
+            fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs);
         if (!used_fitq_cublas_moe) {
           if (!ffn_pa_prepped_full) {

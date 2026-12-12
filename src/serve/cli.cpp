@@ -230,7 +230,7 @@ const std::set<std::string> kValueOpts = {
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold"};
+    "plan-hit-threshold", "vision-max-tokens"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -3316,7 +3316,7 @@ int cmd_export_tokenizer(const Args& a) {
 void usage() {
   std::printf(
       CX_BRAND_NAME " serving\n"
-      "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
+      "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"

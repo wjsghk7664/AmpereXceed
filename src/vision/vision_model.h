@@ -75,6 +75,7 @@ class VisionEncoder {
                                              int expected_llm_hidden = 0);
 
   const VisionConfig& config() const { return cfg_; }
+  void set_default_max_pixels(int64_t px) { cfg_.default_max_pixels = (px < 65536) ? 65536 : ((px > 16777216) ? 16777216 : px); }
   const std::string& source_path() const { return source_path_; }
   std::string summary() const { return format_vision_summary(cfg_, source_path_); }
   VisionCacheStats cache_stats() const;

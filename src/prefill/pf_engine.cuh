@@ -735,10 +735,10 @@ struct Prefiller::Impl {
 
   // ---- expert streaming: full capacity at construction, current held non-resident spans at each run ----------------
   int ep_slice_lo(int l) const {
-    return (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_lo : 0;
+    return ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_lo : 0;
   }
   int ep_slice_hi(int l) const {
-    return (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_hi : D.n_expert;
+    return ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_hi : D.n_expert;
   }
   void setup_stream() {
     const int NL = static_cast<int>(I.L.size()), E = D.n_expert;
@@ -953,7 +953,7 @@ struct Prefiller::Impl {
     PA.s = alloc<float>(s);
     PA.sum = alloc<float>(pa_sum_elems);
     // rows by expert-run position: the cells plus at most 7 pad positions per local expert
-    const bool ep_local_ok = I.tp_dense_active && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
+    const bool ep_local_ok = (I.tp_dense_active || I.cfg.ep_world > 1) && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
     n_ep_local = ep_local_ok ? (I.tp_ep_hi - I.tp_ep_lo) : D.n_expert;
     const size_t cpos = cells + 8 * static_cast<size_t>(n_ep_local);
     cpos_cap = cpos;
@@ -1033,10 +1033,10 @@ struct Prefiller::Impl {
       gdn_state_bak = alloc<float>(I.reqs.size() * static_cast<size_t>(D.v_heads) * D.kd * D.vd);
       gch_flag = alloc<unsigned int>(1);
     }
-    if (I.tp_dense_active) {
+    if (I.tp_dense_active || I.cfg.ep_world > 1) {
       const int tw = std::max(1, I.cfg.ep_world);
       ybuf_ar[1] = alloc<float>(s * D.H);
-      if (D.H % (4 * tw) == 0) {
+      if (I.tp_dense_active && D.H % (4 * tw) == 0) {
         rbuf_ar[0] = alloc<float>(s * static_cast<size_t>(D.H / tw));
         rbuf_ar[1] = alloc<float>(s * static_cast<size_t>(D.H / tw));
       }
@@ -1341,7 +1341,43 @@ struct Prefiller::Impl {
     const int32_t* dgf = nullptr;
     const PfGroup* dgr = nullptr;
     const int32_t* dli = nullptr;
+    // Multimodal vision injection + 3D interleaved M-RoPE temporary device state (allocated only when vision_spans present)
+    bool has_vision = false;
+    int vis_req_idx = -1;
+    int vis_req_slot = -1;
+    int32_t vis_mrope_delta = 0;
+    int vis_device = -1;
+    Pools* vis_owner_pools = nullptr;
+    float* d_vis_emb = nullptr;
+    int32_t* d_vis_idx = nullptr;
+    int32_t* d_mtp_vis_idx = nullptr;
+    int32_t* d_mrope_pos = nullptr;
+    std::vector<int32_t> vis_tok_idx;
+    std::vector<int32_t> h_vis_idx;
+    std::vector<int32_t> h_mtp_vis_idx;
+    void cleanup_vision() noexcept {
+      if (vis_owner_pools) {
+        vis_owner_pools->mrope_pos = nullptr;
+        vis_owner_pools->mrope_req = -1;
+        vis_owner_pools->mrope_base = 0;
+        vis_owner_pools->mrope_len = 0;
+        vis_owner_pools->mrope_prev_delta = 0;
+        vis_owner_pools = nullptr;
+      }
+      if (d_vis_emb || d_vis_idx || d_mtp_vis_idx || d_mrope_pos) {
+        int prev = -1;
+        const bool got = (cudaGetDevice(&prev) == cudaSuccess);
+        if (vis_device >= 0 && (!got || prev != vis_device)) (void)cudaSetDevice(vis_device);
+        if (d_vis_emb) { (void)cudaFree(d_vis_emb); d_vis_emb = nullptr; }
+        if (d_vis_idx) { (void)cudaFree(d_vis_idx); d_vis_idx = nullptr; }
+        if (d_mtp_vis_idx) { (void)cudaFree(d_mtp_vis_idx); d_mtp_vis_idx = nullptr; }
+        if (d_mrope_pos) { (void)cudaFree(d_mrope_pos); d_mrope_pos = nullptr; }
+        if (got && vis_device >= 0 && prev != vis_device) (void)cudaSetDevice(prev);
+      }
+      has_vision = false;
+    }
     ~Run() {
+      cleanup_vision();
       for (const auto* list : {&evc0, &evc1, &evw0, &evw1, &evl, &evp, &mtp_ev, &idx_ev})
         for (auto e : *list) if (e) cudaEventDestroy(e);
       if (ev_gpu0) cudaEventDestroy(ev_gpu0);
@@ -1553,6 +1589,67 @@ struct Prefiller::Impl {
     for (auto& r : reqs) {
       r.logits.clear();
       r.next = -1;
+    }
+    // Optional multimodal vision spans: pack FP32 embeddings + exact 3D interleaved M-RoPE schedule.
+    {
+      int vis_ri = -1;
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        if (!reqs[i].vision_spans.empty()) {
+          if (vis_ri >= 0) fail("prefill: at most one multimodal request per prefill batch is supported");
+          vis_ri = static_cast<int>(i);
+        }
+      }
+      if (vis_ri >= 0) {
+        const auto& vrq = reqs[static_cast<size_t>(vis_ri)];
+        const int seq_len = static_cast<int>(vrq.tokens.size());
+        const int start_kv = ctx[static_cast<size_t>(vis_ri)];
+        const int prev_delta = I.slot_rope_delta_of(vrq.req);
+        const auto sched = vision::compute_mrope_schedule(seq_len, vrq.vision_spans, start_kv, start_kv + prev_delta);
+
+        size_t total_vis = 0;
+        for (const auto& sp : vrq.vision_spans) {
+          if (!sp.embeds || sp.hidden_dim != D.H ||
+              sp.embeds->size() != static_cast<size_t>(sp.n_tokens) * static_cast<size_t>(D.H)) {
+            fail("prefill: vision span embedding shape mismatch (got {}x{}, model H={})",
+                 sp.n_tokens, sp.hidden_dim, D.H);
+          }
+          total_vis += static_cast<size_t>(sp.n_tokens);
+        }
+        std::vector<float> flat_emb(total_vis * static_cast<size_t>(D.H));
+        R.vis_tok_idx.assign(static_cast<size_t>(seq_len), -1);
+        size_t vcur = 0;
+        for (const auto& sp : vrq.vision_spans) {
+          std::memcpy(flat_emb.data() + vcur * static_cast<size_t>(D.H),
+                      sp.embeds->data(),
+                      static_cast<size_t>(sp.n_tokens) * static_cast<size_t>(D.H) * sizeof(float));
+          for (int k = 0; k < sp.n_tokens; ++k) {
+            R.vis_tok_idx[static_cast<size_t>(sp.token_offset + k)] = static_cast<int32_t>(vcur + static_cast<size_t>(k));
+          }
+          vcur += static_cast<size_t>(sp.n_tokens);
+        }
+
+        R.vis_device = I.cfg.device;
+        R.vis_req_idx = vis_ri;
+        R.vis_req_slot = vrq.req;
+        R.vis_mrope_delta = sched.mrope_delta;
+        if (!flat_emb.empty()) {
+          VX_CK_ALLOC(cudaMalloc(&R.d_vis_emb, flat_emb.size() * sizeof(float)));
+          VX_CK(cudaMemcpyAsync(R.d_vis_emb, flat_emb.data(), flat_emb.size() * sizeof(float), cudaMemcpyHostToDevice, cs));
+        }
+        VX_CK_ALLOC(cudaMalloc(&R.d_vis_idx, static_cast<size_t>(std::max(1, C)) * sizeof(int32_t)));
+        VX_CK_ALLOC(cudaMalloc(&R.d_mtp_vis_idx, static_cast<size_t>(std::max(1, S)) * sizeof(int32_t)));
+        VX_CK_ALLOC(cudaMalloc(&R.d_mrope_pos, sched.pos3d.size() * sizeof(int32_t)));
+        VX_CK(cudaMemcpyAsync(R.d_mrope_pos, sched.pos3d.data(), sched.pos3d.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+        VX_CK(cudaStreamSynchronize(cs));
+
+        I.P.mrope_pos = R.d_mrope_pos;
+        I.P.mrope_req = vrq.req;
+        I.P.mrope_base = start_kv;
+        I.P.mrope_len = seq_len;
+        I.P.mrope_prev_delta = prev_delta;
+        R.vis_owner_pools = &I.P;
+        R.has_vision = true;
+      }
     }
     if (I.kv_pool.enabled) {
       for (size_t i = 0; i < reqs.size(); ++i)
@@ -2020,10 +2117,24 @@ struct Prefiller::Impl {
     R.dgr = reinterpret_cast<const PfGroup*>(d_in + off_groups);
     R.dli = reinterpret_cast<const int32_t*>(d_in + off_lidx);
     // ---- GPU: embedding, 48 layers, head ------------------------------------------------------------------------------
+    if (R.has_vision) {
+      R.h_vis_idx.assign(static_cast<size_t>(R.rows), -1);
+      for (size_t k = 0; k < ps.size(); ++k) {
+        if (ps[k].ri != R.vis_req_idx) continue;
+        for (int i = 0; i < ps[k].n; ++i) {
+          R.h_vis_idx[static_cast<size_t>(R.piece_first[k] + i)] = R.vis_tok_idx[static_cast<size_t>(ps[k].t0 + i)];
+        }
+      }
+      VX_CK(cudaMemcpyAsync(R.d_vis_idx, R.h_vis_idx.data(),
+                            static_cast<size_t>(R.rows) * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+    }
     if (pp) {
       pp_input();
     } else {
-      embed_kernel<<<R.rows, 128, 0, cs>>>(R.dh, static_cast<int>(I.embd_type), d_in + off_embd, static_cast<int64_t>(embd_stride), D, cur_hyper());
+      embed_kernel<<<R.rows, 128, 0, cs>>>(R.dh, static_cast<int>(I.embd_type), d_in + off_embd, static_cast<int64_t>(embd_stride),
+                                           D, cur_hyper(), nullptr,
+                                           R.has_vision ? R.d_vis_emb : nullptr,
+                                           R.has_vision ? R.d_vis_idx : nullptr);
       VX_CK(cudaGetLastError());
     }
     R.ride = R.dR > 0 && R.pi == 0;  // decode rows on this pass
@@ -2065,7 +2176,10 @@ struct Prefiller::Impl {
         VX_CK(cudaStreamWaitEvent(cs, evs[static_cast<size_t>(p - wait_lag)], 0));
     }
     if (pp_k == 0) {
-      embed_kernel<<<R.rows, 128, 0, cs>>>(R.dh, static_cast<int>(I.embd_type), d_in + off_embd, static_cast<int64_t>(embd_stride), D, hy_dst);
+      embed_kernel<<<R.rows, 128, 0, cs>>>(R.dh, static_cast<int>(I.embd_type), d_in + off_embd, static_cast<int64_t>(embd_stride),
+                                           D, hy_dst, nullptr,
+                                           R.has_vision ? R.d_vis_emb : nullptr,
+                                           R.has_vision ? R.d_vis_idx : nullptr);
       VX_CK(cudaGetLastError());
       return;
     }
@@ -2137,7 +2251,7 @@ struct Prefiller::Impl {
       const bool attn_norm_f16 = skip_attn_norm && R.prev_moe_norm_f16;
       R.prev_moe_fused_norm = false;
       R.prev_moe_norm_f16 = false;
-      const bool sp_sub = tpep && pf_tpep_sp_enabled() && tpep_view.world >= 2 &&
+      const bool sp_sub = tpep && I.tp_dense_active && pf_tpep_sp_enabled() && tpep_view.world >= 2 &&
                           rbuf_ar[0] && rbuf_ar[1] && !dbg && !dbg_rl && n >= 16;
       if (sp_sub) {
         int r_lo = 0, n_loc = 0;
@@ -2208,7 +2322,8 @@ struct Prefiller::Impl {
                                  gch_shape_ok && env_gch_min > 0;
         const bool use_gch6 = gch_mode_ok && I.cfg.card.cc_major >= 7 && env_gch6_on &&
                               env_gch_compact < 2 && optin_smem >= static_cast<int>(kPfGch6Smem);
-        const bool use_gch_compact = !use_gch6 && gch_mode_ok && I.cfg.card.cc_major >= 6 && env_gch_compact > 0 &&
+        const bool gch_compact_shape_ok = gch_fn_shape || gch_tpep_shape || gch_q4_shape || gch_q4_tp2_shape || gch_q4_tp4_shape;
+        const bool use_gch_compact = !use_gch6 && gch_mode_ok && gch_compact_shape_ok && I.cfg.card.cc_major >= 6 && env_gch_compact > 0 &&
                                      (I.cfg.card.cc_major < 7 || env_gch6_on || env_gch_compact >= 2) &&
                                      optin_smem >= static_cast<int>(kPfGchCompactSmem);
         int gch_min = (use_gch6 || use_gch_compact) ? env_gch_min : 0;
@@ -3050,13 +3165,35 @@ struct Prefiller::Impl {
       const int32_t tok = rq.tokens[static_cast<size_t>(v.token_offset + v.count)];
       std::memcpy(mtp_xemb_h, I.embd_host + static_cast<uint64_t>(tok) * I.embd_row_bytes, static_cast<size_t>(I.embd_row_bytes));
     }
+    const bool mtp_vis = R.has_vision && rq.req == R.vis_req_slot && R.d_vis_emb && R.d_mtp_vis_idx;
+    Pools mp_run = mp;
+    if (mtp_vis) {
+      mp_run.mrope_pos = R.d_mrope_pos;
+      mp_run.mrope_req = m.slot;
+      mp_run.mrope_base = I.P.mrope_base;
+      mp_run.mrope_len = I.P.mrope_len;
+      mp_run.mrope_prev_delta = I.P.mrope_prev_delta;
+    }
     // e = RMSNorm(embedding of the next token) via mtp_embed_norm_kernel or embed + mtp_enorm (same values)
-    auto enorm = [&](const uint8_t* raw, int rows, float* out) {
-      if (D.H <= kEmbedSmem) {
+    auto enorm = [&](const uint8_t* raw, int rows, float* out, int tok_start) {
+      if (!mtp_vis && D.H <= kEmbedSmem) {
         ::vx::spec::dev::mtp_embed_norm_kernel<<<rows, 256, 0, cs>>>(mtp_hdr, static_cast<int>(I.embd_type), raw, static_cast<int64_t>(embd_stride),
                                                                     m.norm_emb, D, out);
       } else {
-        embed_kernel<<<rows, 128, 0, cs>>>(mtp_hdr, static_cast<int>(I.embd_type), raw, static_cast<int64_t>(embd_stride), D, normed);
+        const int32_t* vidx_ptr = nullptr;
+        if (mtp_vis) {
+          R.h_mtp_vis_idx.resize(static_cast<size_t>(rows));
+          for (int q = 0; q < rows; ++q) {
+            const int ti = tok_start + q;
+            R.h_mtp_vis_idx[static_cast<size_t>(q)] =
+                (ti >= 0 && static_cast<size_t>(ti) < R.vis_tok_idx.size()) ? R.vis_tok_idx[static_cast<size_t>(ti)] : -1;
+          }
+          VX_CK(cudaMemcpyAsync(R.d_mtp_vis_idx, R.h_mtp_vis_idx.data(),
+                                static_cast<size_t>(rows) * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+          vidx_ptr = R.d_mtp_vis_idx;
+        }
+        embed_kernel<<<rows, 128, 0, cs>>>(mtp_hdr, static_cast<int>(I.embd_type), raw, static_cast<int64_t>(embd_stride),
+                                           D, normed, nullptr, mtp_vis ? R.d_vis_emb : nullptr, vidx_ptr);
         ::vx::spec::dev::mtp_enorm_kernel<<<rows, 256, 0, cs>>>(mtp_hdr, normed, m.norm_emb, D, out);
       }
       VX_CK(cudaGetLastError());
@@ -3066,8 +3203,8 @@ struct Prefiller::Impl {
     for (int j0 = j_start; j0 < known; j0 += mtp_step) {
       const int n = std::min(mtp_step, known - j0);
       const int nd = std::min(n, v.count - 1 - j0);  // rows whose next token is a row of this pass (its raw row is in d_in)
-      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, ybuf);
-      if (nd < n) enorm(mtp_xemb, 1, ybuf + static_cast<size_t>(nd) * D.H);
+      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, ybuf, v.token_offset + j0 + 1);
+      if (nd < n) enorm(mtp_xemb, 1, ybuf + static_cast<size_t>(nd) * D.H, v.token_offset + v.count);
       prep(ybuf, D.H, D.H, n, PA, hilo);
       mgemm(fc_e, PA, n, mixed, D.H);  // m_e
       ::vx::spec::dev::mtp_hnorm_kernel<<<dim3(m.joint_norm ? 1 : D.HC, n), 256, 0, cs>>>(
@@ -3088,7 +3225,7 @@ struct Prefiller::Impl {
       mgemm(wk, PA, n, kb, D.kv_heads * D.hd);
       mgemm(wv, PA, n, vb, D.kv_heads * D.hd);
       mgemm(wik, PA, n, rkb, D.ix_dim);
-      launch_pf_mtp_kv_prep(dim3(D.kv_heads + 1, n), cs, ms, m.slot, v.first_pos + j0, n, mp, 0, kb, vb, rkb, m.k_norm, m.ik_norm,
+      launch_pf_mtp_kv_prep(dim3(D.kv_heads + 1, n), cs, ms, m.slot, v.first_pos + j0, n, mp_run, 0, kb, vb, rkb, m.k_norm, m.ik_norm,
                             I.d_inv_freq, D, fast_fp32_math());
       pf_mtp_ring_kernel<<<1, 128, 0, cs>>>(ms, m.slot, v.first_pos + j0, n, mp, 0, rkb, D);
       VX_CK(cudaGetLastError());
@@ -3493,6 +3630,9 @@ struct Prefiller::Impl {
                    static_cast<unsigned long long>(R.tier_batches), static_cast<unsigned long long>(R.tier_read_bytes), R.tier_read_s,
                    static_cast<unsigned long long>(end.fill_bytes - R.tier_start.fill_bytes),
                    static_cast<unsigned long long>(end.pc_bytes - R.tier_start.pc_bytes));
+    }
+    if (R.has_vision && R.advance && R.vis_req_slot >= 0) {
+      I.set_slot_rope_delta(R.vis_req_slot, R.vis_mrope_delta);
     }
     PfTimes T = R.T;
     run_.reset();
@@ -4783,7 +4923,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
   }
-  if (e.tp_dense_active) {
+  const bool tpep_stage = e.tp_dense_active || e.cfg.ep_world > 1;
+  if (tpep_stage) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t free_b = 0, total_b = 0;
     (void)Prefiller::Impl::pf_mem_get_info(e, &free_b, &total_b);
@@ -4824,6 +4965,80 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     }
     if (env_tp_sub && std::atoi(env_tp_sub) > 0) cfg.sub = std::min(cfg.chunk, std::atoi(env_tp_sub));
     else cfg.sub = std::min(cfg.chunk, 4096);
+    // Hybrid suffix TP+EP group (layer_begin > 0): decouple chunk from sub when free VRAM is tight so prefix
+    // offloading stages are not dragged down to chunk=1024 (33-pass H2D thrash). Large scratch buffers scale with
+    // `sub`, whereas only residual/pass-input buffers scale with `chunk`.
+    if (e.cfg.layer_begin > 0 && !explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
+        !(env_tp_sub && std::atoi(env_tp_sub) > 0) && cfg.chunk < std::min(e.cfg.max_context, 8192) &&
+        free_b > (200ULL << 20)) {
+      const size_t avail_b = free_b - (144ULL << 20);
+      const auto& D = e.D;
+      const int tw = std::max(1, e.cfg.ep_world);
+      const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
+      const size_t n_ep = static_cast<size_t>(ep_loc ? (e.tp_ep_hi - e.tp_ep_lo) : D.n_expert);
+      const int low = e.L.empty() ? 0 : e.L[0].hc_attn.down.nrows;
+      const int fs = e.L.empty() ? D.ff : e.L[0].gate_sh.nrows;
+      const size_t qq = static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
+      const size_t kmax_full = std::max({qq, static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd), static_cast<size_t>(D.H)});
+      const size_t kmax = std::max<size_t>(static_cast<size_t>(D.HCH), kmax_full);
+      const size_t embd_st = static_cast<size_t>((e.embd_row_bytes + 31) / 16 * 16);
+      const size_t ple_st = (e.d_ple_tab != nullptr)
+                                ? static_cast<size_t>((static_cast<size_t>(e.ple_rows) * sizeof(int64_t) + 15) / 16 * 16)
+                                : static_cast<size_t>((e.ple_rows * e.ple_row_bytes + 31) / 16 * 16);
+      const size_t hilo_mul = cfg.hilo ? 2u : 1u;
+      const bool has_hsnap = Prefiller::Impl::hch_async_env() && e.last_stage;
+      const bool has_d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+      const bool has_head_here = e.last_stage || (e.tp_dense_active && e.le == e.n_model_layers && e.head.nrows > 0);
+      const size_t logits_cols = !has_head_here ? 1u : ((e.tp_dense_active && !e.last_stage) ? static_cast<size_t>(e.head.nrows) : static_cast<size_t>(D.vocab));
+      const size_t fixed_ws =
+          static_cast<size_t>(cfg.logit_rows) * (static_cast<size_t>(D.HCH) + logits_cols) * 4u +
+          (e.P.n_gdn > 0 ? e.reqs.size() * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.kd) * static_cast<size_t>(D.vd) * 4u : 0u) +
+          (free_b >= (300ULL << 20) && D.max_blocks > D.ix_top_blocks
+               ? (e.reqs.size() * static_cast<size_t>(e.n_qsa) * static_cast<size_t>(D.max_blocks) * 260u + (32ULL << 20))
+               : (16ULL << 20)) +
+          (32ULL << 20);
+      auto est_tpep_ws = [&](int try_c, int try_s) -> size_t {
+        const size_t c = static_cast<size_t>(try_c);
+        const size_t s = static_cast<size_t>(try_s);
+        const size_t cells = s * static_cast<size_t>(D.n_used);
+        const size_t cpos = cells + 8u * n_ep;
+        const size_t chunk_b = c * static_cast<size_t>(D.HCH) * 4u * (has_hsnap ? 2u : 1u) +
+                               (has_d2_tap ? c * static_cast<size_t>(::vx::spec::dflash2::kNumTapLayers) * static_cast<size_t>(D.H) * 2u : 0u) +
+                               c * (embd_st + ple_st + 64u) + 262144u;
+        const size_t gdn_b = 4u * s * (2u * static_cast<size_t>(D.conv_dim) + 3u * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd) + 2u * static_cast<size_t>(D.v_heads));
+        const size_t qsa_b = 4u * s * (3u * qq + 2u * static_cast<size_t>(D.kv_heads) * static_cast<size_t>(D.hd) + 2u * static_cast<size_t>(D.ix_heads) * static_cast<size_t>(D.ix_dim) + static_cast<size_t>(D.ix_dim));
+        const size_t moe_b = 4u * (2u * cpos * static_cast<size_t>(D.ff) + s * (3u * static_cast<size_t>(fs) + static_cast<size_t>(D.H) + static_cast<size_t>(D.HC)));
+        const size_t hc_b = e.tp_dense_active ? 4u * s * (2u * static_cast<size_t>(D.HCH) + static_cast<size_t>(D.HC)) : 0u;
+        const size_t pa_b = (s + 8u) * kmax * 2u * hilo_mul + s * (kmax / 32u + 1u) * 4u;
+        const size_t pb_b = (cpos + 8u) * static_cast<size_t>(D.ff) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.ff) / 32u + 1u) * 4u;
+        const size_t pg_b = (cpos + 8u) * static_cast<size_t>(D.H) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.H) / 32u + 1u) * 4u;
+        const size_t misc_s = 4u * s * (static_cast<size_t>(low) + static_cast<size_t>(D.HC) + 3u * static_cast<size_t>(D.H) + static_cast<size_t>(D.n_expert) + 2u * static_cast<size_t>(D.H / tw) + 4u) +
+                              8u * s * static_cast<size_t>(D.H) + 8u * cells + 4u * cpos +
+                              (!e.tp_dense_active ? 8u * s * static_cast<size_t>(D.HCH) : 0u);
+        return fixed_ws + chunk_b + pa_b + pb_b + pg_b + std::max({gdn_b, qsa_b, moe_b, hc_b}) + misc_s;
+      };
+      const int max_hyb_c = std::min(e.cfg.max_context, 8192);
+      static constexpr int kHybChunks[] = {8192, 6144, 4096, 3072, 2064};
+      static constexpr int kHybSubs[] = {1024, 512};
+      int best_c = cfg.chunk, best_s = cfg.sub;
+      for (int cand_c : kHybChunks) {
+        const int try_c = std::min(cand_c, max_hyb_c);
+        if (try_c <= best_c) break;
+        for (int try_s : kHybSubs) {
+          if (try_s > try_c) continue;
+          if (est_tpep_ws(try_c, try_s) <= avail_b) {
+            best_c = try_c;
+            best_s = try_s;
+            break;
+          }
+        }
+        if (best_c == try_c) break;
+      }
+      if (best_c > cfg.chunk) {
+        cfg.chunk = best_c;
+        cfg.sub = best_s;
+      }
+    }
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
     const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
                               ? std::atoi(env_sel)
@@ -4831,8 +5046,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }
-  const int min_c = (e.tp_dense_active || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
-  if (!e.tp_dense_active) {
+  const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  if (!tpep_stage) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t cur_free = 0, cur_total = 0;
     if (Prefiller::Impl::pf_mem_get_info(e, &cur_free, &cur_total) == cudaSuccess &&
@@ -5023,7 +5238,7 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
                       const std::function<double(int, int)>& ws_bytes) {
   PfSize best;
   std::string note;
-  const std::pair<int, double> subs[] = {{16384, 0.90}, {8192, 0.94}, {4096, 1.0}, {2048, 1.08}, {1024, 1.22}};
+  const std::pair<int, double> subs[] = {{4096, 1.0}, {2048, 1.08}, {1024, 1.22}};
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (ws_bytes(s, s) > budget_bytes) continue;
@@ -5068,8 +5283,8 @@ PfStream pf_stream(Engine& eng) {
   double bytes = 0;
   for (size_t l = 0; l < NL; ++l) {
     if (source && source->blob(static_cast<int>(l)) != static_cast<uint64_t>(I.L[l].blob)) fail("prefill: tier blob differs from layer {}", l);
-    const size_t e_lo = (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_lo) : 0;
-    const size_t e_hi = (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_hi) : E;
+    const size_t e_lo = ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_lo) : 0;
+    const size_t e_hi = ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_hi) : E;
     const size_t n_e = e_hi - e_lo;
     const size_t first = l * E + e_lo;
     const auto held = std::span<const uint64_t>(vp.data() + first, n_e);

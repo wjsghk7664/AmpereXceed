@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "vision/vision_types.h"
 
 namespace vx::gpu {
 
@@ -74,6 +75,7 @@ struct PfHchConsumer {
 struct PfRequest {
   int req = -1;                   // an open request slot of the engine (Engine::open_request)
   std::vector<int32_t> tokens;    // tokens read after the request's committed context
+  std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans (empty for text-only)
   bool all_logits = false;        // keep the logits of every row (reference check); else the last row only
   // results
   std::vector<std::vector<float>> logits;  // per kept row
@@ -160,12 +162,24 @@ struct PfStream {
 };
 PfStream pf_stream(Engine& eng);
 
-// Run lockstep TP+EP S4 prefill across `stages` (each from MultiEngine::stage(k)) with optional host-mailbox link.
-// `base_reqs` carries the already-open request slots (same slot index on every stage) and prompt token IDs.
+struct PfHybridGroup {
+  size_t stage_begin = 0;
+  size_t stage_end = 0;
+  bool host_link = false;
+};
+
+// Run lockstep TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill across `stages` (each from MultiEngine::stage(k)).
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
                            int32_t* next_out = nullptr);
+PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
+                             const std::vector<PfHybridGroup>& groups,
+                             const std::vector<PfRequest>& base_reqs,
+                             int32_t* next_out = nullptr);
+PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
+                         const std::vector<PfRequest>& base_reqs,
+                         int32_t* next_out = nullptr);
 
 // The prefill workspace did not fit in the device memory left after placement (cudaMalloc out of memory). The engine's
 // own executor (Prefill / Mixed windows, S2's HCH prefill) then retries with half the chunk (the sub-chunk follows:

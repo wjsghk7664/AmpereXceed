@@ -1690,8 +1690,16 @@ int main() try {
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":-1})").reply.status == 400);
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":null,"seed":-1})").reply.status == 200);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1,"seed":-1}})", "test-model").reply.status == 200);
-      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true})").reply.status == 400);
-      check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})").reply.status == 400);
+      {
+        const auto r_lp = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        check(r_lp.reply.status == 200);
+        check(r_lp.reply.body.find("\"logprobs\"") != std::string::npos && r_lp.reply.body.find("\"top_logprobs\"") != std::string::npos);
+        const auto r_clp = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":2,"echo":true})");
+        check(r_clp.reply.status == 200);
+        check(r_clp.reply.body.find("\"token_logprobs\"") != std::string::npos);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"top_logprobs":2})").reply.status == 400);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":25})").reply.status == 400);
+      }
 
       // 6. Content parts array: text parts -> 200, multimodal image_url -> 400, Ollama images -> 400, client disconnect cancels wait_reply
       check(api.chat(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}],"stream":false,"max_tokens":3})").reply.status == 200);

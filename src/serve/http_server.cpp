@@ -216,7 +216,11 @@ struct HttpServer::Impl {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       if (!c.cors_allow_origin.empty()) {
         res.set_header("Access-Control-Allow-Origin", c.cors_allow_origin);
-        res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        res.set_header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, x-api-key, openai-beta, x-stainless-lang, x-stainless-package-version, "
+            "x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, "
+            "x-stainless-retry-count, x-stainless-timeout");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       }
       if (req.path == "/health") {
@@ -283,8 +287,9 @@ struct HttpServer::Impl {
       }
       if (!c.api_key.empty()) {
         const std::string h = req.get_header_value("Authorization");
+        const std::string xk = req.get_header_value("x-api-key");
         const std::string want = "Bearer " + c.api_key;
-        if (!same_key(h, want)) {
+        if (!same_key(h, want) && !same_key(xk, c.api_key)) {
           res.status = 401;
           res.set_content(R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
                           "application/json");
@@ -301,10 +306,18 @@ struct HttpServer::Impl {
         else reply(res, r.reply);
       };
     };
+    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
+      res.status = 200;
+      res.set_content("Ollama is running", "text/plain");
+    });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
     svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.models()); });
+    svr.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
+      reply(res, api.model_by_id(req.matches[1]));
+    });
     svr.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.status()); });
+    svr.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.metrics()); });
     svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.health()); });
     svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.cancel(req.body)); });
     svr.Post("/v1/sleep", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.sleep_wake(true)); });
@@ -320,10 +333,10 @@ struct HttpServer::Impl {
     };
     svr.Post("/api/chat", ollama(true));
     svr.Post("/api/generate", ollama(false));
-    svr.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_tags(api.model_id())); });
+    svr.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_tags(api.model_id(), api.model_meta())); });
     svr.Get("/api/version", [](const httplib::Request&, httplib::Response& res) { reply(res, ollama_version()); });
-    svr.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_ps(api.model_id(), api.sleeping())); });
-    svr.Post("/api/show", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_show(api.model_id())); });
+    svr.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_ps(api.model_id(), api.sleeping(), api.model_meta())); });
+    svr.Post("/api/show", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_show(api.model_id(), api.model_meta())); });
     svr.Post("/tokenize", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.tokenize(req.body)); });
     svr.Post("/detokenize", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.detokenize(req.body)); });
     svr.set_logger([this](const httplib::Request& req, const httplib::Response& res) {

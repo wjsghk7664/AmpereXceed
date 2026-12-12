@@ -16,15 +16,24 @@
 // (vLLM penalty semantics); grammar state starts at Grammar::start() after the prompt.
 // Batch invariance: in reproducible/exact modes, a request's output depends only on its own prompt, sampling parameters,
 // and seed — per-row reductions are deterministic and PRNG draws use Philox(seed, position, node, draw).
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "spec/sampler.h"
 #include "spec/tree.h"
+#include "vision/vision_types.h"
+
+namespace vx::vision {
+class VisionEncoder;
+}
 
 namespace vx::serve {
 
@@ -58,12 +67,72 @@ struct BackendInfo {
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
   int page_tokens = 64;            // KV page block size (tokens per physical page)
+  bool has_vision = false;         // true when an mmproj / embedded vision encoder is loaded
+  int vision_device = -1;          // preferred CUDA device index for vision encoding (-1 = CPU)
 };
+
+// Per-token log-probability payload (OpenAI `logprobs` / `top_logprobs`).
+struct TokenLogprob {
+  int32_t token = -1;
+  float logprob = 0.f;
+  std::vector<std::pair<int32_t, float>> top;  // up to top_k (token_id, logprob), descending
+};
+
+inline TokenLogprob compute_token_logprob(const float* logits, size_t n, int32_t chosen, int top_k) {
+  TokenLogprob out;
+  out.token = chosen;
+  if (!logits || n == 0) return out;
+  float mx = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isfinite(logits[i]) && logits[i] > mx) mx = logits[i];
+  }
+  double sum = 0.0;
+  if (std::isfinite(mx)) {
+    for (size_t i = 0; i < n; ++i) {
+      if (std::isfinite(logits[i])) sum += std::exp(static_cast<double>(logits[i] - mx));
+    }
+  }
+  const double lse = (sum > 0.0 && std::isfinite(mx)) ? (static_cast<double>(mx) + std::log(sum)) : 0.0;
+  if (chosen >= 0 && static_cast<size_t>(chosen) < n && std::isfinite(logits[chosen])) {
+    out.logprob = static_cast<float>(static_cast<double>(logits[chosen]) - lse);
+  } else {
+    out.logprob = -9999.0f;
+  }
+  if (top_k > 0) {
+    const size_t k = std::min<size_t>(static_cast<size_t>(top_k), n);
+    auto cmp_min = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+      return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    std::vector<std::pair<float, int32_t>> best;
+    best.reserve(k + 1);
+    for (size_t i = 0; i < n; ++i) {
+      const float v = logits[i];
+      if (!std::isfinite(v)) continue;
+      if (best.size() < k) {
+        best.emplace_back(v, static_cast<int32_t>(i));
+        if (best.size() == k) std::make_heap(best.begin(), best.end(), cmp_min);
+      } else if (v > best.front().first) {
+        std::pop_heap(best.begin(), best.end(), cmp_min);
+        best.back() = {v, static_cast<int32_t>(i)};
+        std::push_heap(best.begin(), best.end(), cmp_min);
+      }
+    }
+    std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+      return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    out.top.reserve(best.size());
+    for (const auto& [v, id] : best) {
+      out.top.emplace_back(id, static_cast<float>(static_cast<double>(v) - lse));
+    }
+  }
+  return out;
+}
 
 // One request's prompt part (a prefill call).
 struct PrefillItem {
   int slot = -1;
   std::vector<int32_t> tokens;     // appended after the slot's committed context
+  std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans (relative to `tokens`)
   bool want_logits = false;        // the distribution after the last token (the first sampled token)
   std::vector<float> logits;       // out
   PrefillPath path = PrefillPath::Existing;
@@ -85,8 +154,10 @@ struct DecodeItem {
   bool suppress_overlap = false;        // suppress L1 pipeline window overlap (e.g. near reasoning budget cap)
   int max_tokens_rem = -1;              // remaining generation tokens before Finish::Length (-1 = unbounded)
   const std::vector<int32_t>* stop_tokens = nullptr;  // request-specific stop tokens
+  int want_top_logprobs = -1;           // < 0: disabled; >= 0: collect chosen + top-K logprobs
   // out
   std::vector<int32_t> out;             // accepted draft tokens, then the bonus token (the next root)
+  std::vector<TokenLogprob> logprobs;   // 1:1 with `out` when want_top_logprobs >= 0
   uint32_t flags = 0;                   // exec::kVerify*
   int error_status = 0;                 // per-item post-verify error status (0 = ok)
   std::string error_msg;                // per-item post-verify error message
@@ -114,6 +185,23 @@ class Backend {
 
   // Prompt tokens as committed context. Items of different slots may run together.
   virtual void prefill(std::vector<PrefillItem>& items) = 0;
+
+  // Optional multimodal vision encoder loaded via --mmproj / VX_MMPROJ / embedded v.* tensors.
+  virtual std::shared_ptr<vision::VisionEncoder> vision_encoder() const { return nullptr; }
+
+  // Synchronizes `slot`'s language-guard policy for the full `prompt` and `has_grammar`, and
+  // applies the active language-guard mask (if enabled) in place to raw host `logits` before
+  // sampling token 0. Called on both fresh prefills and exact radix/snapshot cache hits so cached
+  // prompt logits remain raw (policy-neutral) across requests. Returns true if forced language
+  // guard is active (grammar exhaustion must fail strictly rather than falling back).
+  virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                            bool has_grammar, std::vector<float>& logits) {
+    (void)slot;
+    (void)prompt;
+    (void)has_grammar;
+    (void)logits;
+    return false;
+  }
   // One decode window over the items (one per slot).
   virtual void decode(std::vector<DecodeItem>& items) = 0;
 

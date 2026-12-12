@@ -1,6 +1,7 @@
 // Engine::Impl (included once, at the end of src/gpu/engine.cu: one translation unit with the kernels).
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
+#include "vision/vision_cuda.h"
 #include "arch_decode_hooks.cuh"
 
 namespace vx::gpu {
@@ -256,6 +257,8 @@ struct Engine::Impl {
   void (*before_sync)(Impl&) = nullptr;       // S7+S2: finish deferred host work before stream sync in end_run
   void (*after_capture_upload)(Impl&) = nullptr;
   exec::RequestSlot* d_slots = nullptr;
+  int32_t* d_slot_rope_delta = nullptr;
+  std::vector<int32_t> slot_rope_delta;
   uint32_t epoch = 0;
   bool s7_wavefront = false;
 
@@ -2029,7 +2032,32 @@ struct Engine::Impl {
     }
     d_slots = dalloc<exec::RequestSlot>(R, &pool_bytes);
     VX_CK(cudaMemcpy(d_slots, slots.data(), slots.size() * sizeof(exec::RequestSlot), cudaMemcpyHostToDevice));
+    d_slot_rope_delta = dalloc<int32_t>(R, &pool_bytes);
+    VX_CK(cudaMemset(d_slot_rope_delta, 0, static_cast<size_t>(R) * sizeof(int32_t)));
+    slot_rope_delta.assign(static_cast<size_t>(R), 0);
+    P.slot_rope_delta = d_slot_rope_delta;
+    for (int i = 0; i < 3; ++i) P.mrope_sec[i] = mb.hp.mrope_section[static_cast<size_t>(i)];
+    vx::vision::init_cuda_vision_backend();
     reqs.assign(R, {});
+  }
+
+  int32_t slot_rope_delta_of(int req) const {
+    if (req < 0 || static_cast<size_t>(req) >= slot_rope_delta.size()) return 0;
+    return slot_rope_delta[static_cast<size_t>(req)];
+  }
+
+  void set_slot_rope_delta(int req, int32_t delta, cudaStream_t stream = nullptr) {
+    if (req < 0 || static_cast<size_t>(req) >= slot_rope_delta.size()) return;
+    slot_rope_delta[static_cast<size_t>(req)] = delta;
+    if (!d_slot_rope_delta) return;
+    int prev = 0;
+    VX_CK(cudaGetDevice(&prev));
+    if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
+    cudaStream_t use_st = stream ? stream : st;
+    VX_CK(cudaMemcpyAsync(d_slot_rope_delta + req, &slot_rope_delta[static_cast<size_t>(req)],
+                          sizeof(int32_t), cudaMemcpyHostToDevice, use_st));
+    if (!stream) VX_CK(cudaStreamSynchronize(use_st));
+    if (prev != cfg.device) VX_CK(cudaSetDevice(prev));
   }
 
   int32_t kv_alloc_page(int req = -1) { return kv_pool.alloc_page(req); }
@@ -5071,6 +5099,10 @@ struct Engine::Impl {
           VX_CK(cudaMemsetAsync(P.gdn_conv + s * n_gdn * 3 * D.conv_dim, 0, static_cast<size_t>(n_gdn) * 3 * D.conv_dim * 4, st));
           VX_CK(cudaMemsetAsync(P.ple_hist + s * 9 * D.HCH, 0, static_cast<size_t>(9) * D.HCH * 4, st));
           VX_CK(cudaMemsetAsync(P.raw_keys + s * n_qsa * 4 * D.ix_dim, 0, static_cast<size_t>(n_qsa) * 4 * D.ix_dim * 4, st));
+          if (s < slot_rope_delta.size()) {
+            slot_rope_delta[s] = 0;
+            if (d_slot_rope_delta) VX_CK(cudaMemsetAsync(d_slot_rope_delta + s, 0, sizeof(int32_t), st));
+          }
         } catch (...) {
           try {
             if (kv_pool.enabled) kv_release_slot(static_cast<int>(i));
@@ -5090,6 +5122,7 @@ struct Engine::Impl {
     if (req >= 0 && req < static_cast<int>(reqs.size())) {
       reqs[static_cast<size_t>(req)].used = false;
       reqs[static_cast<size_t>(req)].hist.clear();
+      if (static_cast<size_t>(req) < slot_rope_delta.size()) slot_rope_delta[static_cast<size_t>(req)] = 0;
       if (kv_pool.enabled) kv_release_slot(req);
     }
   }

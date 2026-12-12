@@ -27,6 +27,7 @@ struct HParams {
   int ple_ngram = 0, ple_heads_per_ngram = 0, ple_dim = 0;
   int64_t ple_eos_token_id = 0, ple_image_token_id = 0;
   double rms_eps = 0, rope_base = 0;
+  std::array<int, 3> mrope_section = {11, 11, 10};
 };
 
 enum class LayerKind { GDN, QSA };

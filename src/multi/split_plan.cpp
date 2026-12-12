@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "core/error.h"
+#include "core/ggml_types.h"
 #include "core/kv_mode.h"
 #include "kern/registry.h"
 #include "plan/hw_profile.h"
@@ -654,7 +655,7 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   }
   const int K = static_cast<int>(order.size());
   const double inf = std::numeric_limits<double>::infinity();
-  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 3);
+  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 2);
   const bool dp_l1_blend = use_l1_blend && !require_full_residency;
   struct PrefixCand {
     double cost = 0.0;
@@ -905,14 +906,37 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
       return true;
     return false;
   };
+  in.has_hc_q8_info = true;
+  auto hc_q8_bf16_savings = [&](const gguf::TensorInfo& ti) -> uint64_t {
+    if (ti.type != static_cast<uint32_t>(vx::GgmlType::BF16) || ti.shape.size() < 2) return 0ull;
+    const uint64_t nc = ti.shape[0];
+    if (nc == 0 || (nc % 32ull) != 0 || (ti.n_elems % 32ull) != 0) return 0ull;
+    const uint64_t nr = ti.n_elems / nc;
+    const std::string& tn = ti.name;
+    if (tn.find("hc_") == std::string::npos) return 0ull;
+    const uint64_t hc = static_cast<uint64_t>(std::max(0, mb.hp.hc_count));
+    const bool merged_down = (tn.ends_with("_down_inject.weight") || tn.ends_with("_down_inject")) && nr > hc;
+    const bool hc_du = merged_down || tn.ends_with("_down.weight") || tn.ends_with("_up.weight") ||
+                       tn.ends_with("_down") || tn.ends_with("_up");
+    if (!hc_du) return 0ull;
+    const uint64_t eff_rows = (merged_down && hc > 0 && nr > hc) ? (nr - hc) : nr;
+    const uint64_t ne = nc * eff_rows;
+    if ((ne % 32ull) != 0) return 0ull;
+    const uint64_t raw_b = ne * 2ull;
+    const uint64_t q8_b = (ne / 32ull) * 34ull;
+    return raw_b > q8_b ? (raw_b - q8_b) : 0ull;
+  };
   for (const auto& t : mb.tensors) {
     if (t.category == model::Category::RoutedExpert && t.layer >= 0 && t.layer < NL) in.layers[static_cast<size_t>(t.layer)].experts += t.info->nbytes;
     else if (t.category == model::Category::Dense) {
+      const uint64_t q8_save = hc_q8_bf16_savings(*t.info);
       if (t.layer >= 0 && t.layer < NL) {
         in.layers[static_cast<size_t>(t.layer)].dense += t.info->nbytes;
         if (is_tp_sharded_dense(t.info->name)) in.layers[static_cast<size_t>(t.layer)].dense_sharded += t.info->nbytes;
+        in.layers[static_cast<size_t>(t.layer)].hc_q8_save += q8_save;
       } else if (t.layer < 0) {
         in.head_bytes += t.info->nbytes;
+        in.head_hc_q8_save += q8_save;
       }
     }
   }
@@ -1180,13 +1204,26 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     tree_scratch_all += L.tree_scratch;
     routed_active_bytes += static_cast<double>(L.blob) * static_cast<double>(std::max(1, in.n_used));
   }
-  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves ~47% of ~1.27 GB = ~0.58 GB full model).
-  const double span_frac = static_cast<double>(NL_span) / static_cast<double>(std::max(1, NL));
-  const uint64_t hc_q8_thresh = static_cast<uint64_t>(800'000'000.0 * span_frac);
-  const uint64_t hc_q8_cap = static_cast<uint64_t>(550'000'000.0 * span_frac);
-  const uint64_t hc_q8_discount =
-      (tp_dense_on && !shc_p && dense_repl > hc_q8_thresh) ? std::min<uint64_t>(dense_repl / 2, hc_q8_cap) : 0ull;
-  const uint64_t dense_repl_eff = dense_repl > hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
+  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves 30/64 = 46.875% of
+  // BF16 HC down/up tensors only). Use exact BF16 savings from GGUF metadata when available so models whose HC tensors
+  // are already quantized (e.g. FITQ models with Q8_0 HC -> 0.000 GB saved) do not receive phantom VRAM headroom that
+  // would cause silent RAM expert spills on TP+EP ranks where S3 is off.
+  uint64_t hc_q8_save_span = has_head ? in.head_hc_q8_save : 0ull;
+  for (int l = layer_begin; l < layer_end; ++l) hc_q8_save_span += in.layers[static_cast<size_t>(l)].hc_q8_save;
+  const char* env_hcq8 = std::getenv("VX_HC_Q8");
+  const bool hcq8_allowed = !env_hcq8 || !*env_hcq8 || std::atoi(env_hcq8) != 0;
+  uint64_t hc_q8_discount = 0ull;
+  if (tp_dense_on && !shc_p && hcq8_allowed) {
+    if (in.has_hc_q8_info || hc_q8_save_span > 0ull) {
+      hc_q8_discount = std::min<uint64_t>(dense_repl, hc_q8_save_span);
+    } else {
+      const double span_frac = static_cast<double>(NL_span) / static_cast<double>(std::max(1, NL));
+      const uint64_t hc_q8_thresh = static_cast<uint64_t>(800'000'000.0 * span_frac);
+      const uint64_t hc_q8_cap = static_cast<uint64_t>(550'000'000.0 * span_frac);
+      if (dense_repl > hc_q8_thresh) hc_q8_discount = std::min<uint64_t>(dense_repl / 2, hc_q8_cap);
+    }
+  }
+  const uint64_t dense_repl_eff = dense_repl >= hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
   const uint64_t dense_all = dense_repl_eff + (tp_dense_on ? ((dense_sh + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : 0);
   const uint64_t head_per_rank =
       has_head ? (tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes)
@@ -1246,8 +1283,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     st.card = c_idx;
     st.layer_begin = layer_begin;
     st.layer_end = layer_end;
-    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; reserve ~900 MB for CUDA context + TP push/LL8 + graphs.
-    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, 900'000'000ull) : in.per_card_fixed;
+    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; reserve ~900 MB (+ extra-bucket graph headroom when rows > 8).
+    const uint64_t tp_fixed = 900'000'000ull +
+        (in.rows > 8 ? static_cast<uint64_t>(std::min(in.rows - 8, 24)) * 8'000'000ull : 0ull);
+    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, tp_fixed) : in.per_card_fixed;
     st.dense = dense_all + (has_head && (tp_dense_on || terminal) ? head_per_rank : 0ull);
     st.state = state_all;
     st.workspace = 0;  // S4 workspace disabled on TP+EP ranks
@@ -1454,14 +1493,20 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
 
 namespace {
 
-// Heterogeneous full-VRAM DP over `prefix_order` covering model layers [0, cut_layer) with Hybrid workspace=0 and last=false.
-PlanOut plan_prefix_dp(const PlanIn& in, const std::vector<int>& prefix_order, int cut_layer) {
+// Heterogeneous DP over `prefix_order` covering model layers [0, cut_layer) with last=false.
+// When `require_full_residency` is true (default), every prefix stage must hold 100% of its experts in VRAM
+// with Hybrid workspace=0; when false, prefix stages may spill excess experts to host RAM (S3 offload) while
+// the terminal NVLink TP+EP island stays 100% ALL-VRAM.
+PlanOut plan_prefix_dp(const PlanIn& in, const std::vector<int>& prefix_order, int cut_layer,
+                       bool require_full_residency = true) {
   PlanOut out;
   out.mode = ParallelMode::Pipeline;
   const int P = static_cast<int>(prefix_order.size());
   if (P < 1 || cut_layer < P || cut_layer >= static_cast<int>(in.layers.size())) return out;
   PlanIn pin = in;
-  pin.per_card_workspace = 0;  // Hybrid prefix stages use zero deferred S4 reservation (lazy live-free S4 sizing)
+  if (require_full_residency) {
+    pin.per_card_workspace = 0;  // Full-VRAM Hybrid prefix uses zero deferred S4 reservation (lazy live-free S4 sizing)
+  }
   struct DpNode {
     double cost = std::numeric_limits<double>::infinity();
     double sum_ms = 0.0;
@@ -1479,15 +1524,18 @@ PlanOut plan_prefix_dp(const PlanIn& in, const std::vector<int>& prefix_order, i
       for (int i = k - 1; i < j; ++i) {
         if (!std::isfinite(dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)].cost)) continue;
         double ms = 0.0;
+        double pen_ms = 0.0;
+        const int eff_n_stages = require_full_residency ? (P + 1) : P;
         const StagePlan st = stage_cost(pin, c_curr, i, j, /*last=*/false, &ms, nullptr,
-                                        /*require_full_residency=*/true, nullptr, /*penultimate=*/false, P + 1, &prefix_order);
-        if (!std::isfinite(ms) || st.expert_vram < st.expert_total) continue;
+                                        /*require_full_residency=*/require_full_residency, &pen_ms, /*penultimate=*/false,
+                                        eff_n_stages, &prefix_order);
+        if (!std::isfinite(ms) || (require_full_residency && st.expert_vram < st.expert_total)) continue;
         const double st_ms = st.dense_ms + st.miss_ms;
         const auto& prev = dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)];
         const double n_sum = prev.sum_ms + st_ms;
         const double n_max = std::max(prev.max_ms, st_ms);
         const double n_hop = prev.hop_ms + hop_k;
-        const double n_cost = 0.50 * n_max * static_cast<double>(k) + 0.50 * n_sum + n_hop;
+        const double n_cost = 0.50 * n_max * static_cast<double>(k) + 0.50 * n_sum + n_hop + pen_ms;
         if (n_cost < dp[static_cast<size_t>(k)][static_cast<size_t>(j)].cost) {
           dp[static_cast<size_t>(k)][static_cast<size_t>(j)] = {n_cost, n_sum, n_max, n_hop, i, st};
         }
@@ -1583,7 +1631,8 @@ PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, con
   return best;
 }
 
-PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& prefix_cards, const std::vector<int>& isl) {
+PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& prefix_cards, const std::vector<int>& isl,
+                                  bool allow_prefix_offload = false) {
   PlanOut best;
   const int NL = static_cast<int>(in.layers.size());
   const int P = static_cast<int>(prefix_cards.size());
@@ -1594,7 +1643,7 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
     double mf = 1e9;
     for (const auto& st : po.stages) {
       const uint64_t cv = in.cards[static_cast<size_t>(st.card)].vram;
-      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_total;
+      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_vram;
       const double f = cv > used ? static_cast<double>(cv - used) / 1e9 : 0.0;
       mf = std::min(mf, f);
     }
@@ -1604,16 +1653,22 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
   for (int cut = P; cut < NL; ++cut) {
     const PlanOut p_suf = plan_tp_ep_range(in, isl, cut, NL, false, true);
     if (!p_suf.fits || !all_stages_full_resident(p_suf)) continue;
-    const PlanOut p_pre = plan_prefix_dp(in, prefix_cards, cut);
-    if (!p_pre.fits || !all_stages_full_resident(p_pre)) continue;
+    const PlanOut p_pre = plan_prefix_dp(in, prefix_cards, cut, /*require_full_residency=*/!allow_prefix_offload);
+    if (!p_pre.fits || (!allow_prefix_offload && !all_stages_full_resident(p_pre))) continue;
     const double sum_ms = p_pre.token_ms + p_suf.token_ms + hop;
     double max_ms = p_suf.token_ms;
     for (const auto& st : p_pre.stages) max_ms = std::max(max_ms, st.dense_ms + st.miss_ms);
     const double suf_free = min_free_gb(p_suf);
     const double pre_free = min_free_gb(p_pre);
-    // Penalize cuts leaving < 0.85 GB headroom on any stage so CUDA graphs/driver never OOM at runtime.
+    // Penalize cuts leaving tight headroom on any stage; full-residency prefix PP stages also need ~1.35 GB
+    // planner headroom to avoid 1-2% dynamic expert spill (which would force a 1.3 GB S4 stream buffer OOM).
+    const bool pre_full_res = all_stages_full_resident(p_pre);
+    const double pre_pen = pre_full_res
+                               ? ((pre_free < 1.35 ? (1.35 - pre_free) * 80.0 : 0.0) +
+                                  (pre_free < 0.85 ? (0.85 - pre_free) * 200.0 : 0.0))
+                               : 0.0;
     const double hr_pen = (suf_free < 0.85 ? (0.85 - suf_free) * 40.0 : 0.0) +
-                          (pre_free < 0.85 ? (0.85 - pre_free) * 20.0 : 0.0);
+                          (suf_free < 0.55 ? (0.55 - suf_free) * 200.0 : 0.0) + pre_pen;
     // L1 pipeline cadence blend balances prefix PP and terminal TP+EP stages (matching plan_split_pass).
     const double obj = 0.65 * max_ms * eff_groups + 0.35 * sum_ms + hr_pen;
     if (obj < best_obj) {
@@ -1809,11 +1864,14 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
   }
 
   // Helper: trim an island to largest valid TP+EP world W in {8, 4, 2} (when allow_subset, or exact match).
-  auto valid_worlds_of = [&](const std::vector<int>& isl) {
+  // For prefix+island hybrid plans, skip W == pool.size() when !allow_subset so a 4-GPU NVLink clique
+  // still considers W = 2 (2+2 Hybrid) when --parallel hybrid is explicitly requested.
+  auto valid_worlds_of = [&](const std::vector<int>& isl, bool need_prefix_cards = false) {
     std::vector<std::vector<int>> out;
     const size_t sz = isl.size();
     for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
       if (W <= sz) {
+        if (need_prefix_cards && W >= pool.size()) continue;
         out.emplace_back(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
         if (!allow_subset) break;
       }
@@ -1865,7 +1923,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
 
   // Family 3: Clique-Aware Hybrid (Heterogeneous PP Prefix + Terminal NVLink TP+EP).
   for (const auto& isl : islands) {
-    for (const auto& w_isl : valid_worlds_of(isl)) {
+    for (const auto& w_isl : valid_worlds_of(isl, /*need_prefix_cards=*/true)) {
       const auto rem = remaining_excluding(w_isl);
       if (rem.empty()) continue;
       if (!allow_subset) {
@@ -1909,6 +1967,39 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
           for (size_t p_cnt = 1; p_cnt <= max_p; ++p_cnt) {
             std::vector<int> p_sub(rem.begin(), rem.begin() + static_cast<std::ptrdiff_t>(p_cnt));
             consider(plan_hybrid_prefix_dual_tpep(in, p_sub, wa, wb));
+          }
+        }
+      }
+    }
+  }
+
+  // Family 3b: Prefix-Offload Hybrid fallback (only when NO 100% ALL-VRAM plan fits, or --parallel hybrid was
+  // explicitly requested and all-VRAM Hybrid did not fit — e.g. 5.1bpw on 1+4 where the 4x NVLink island stays
+  // 100% ALL-VRAM TP-4+EP-4 while the prefix card absorbs the excess via S3 RAM offload + ws_lend).
+  if (!best.fits || !all_stages_full_resident(best) || (req == ParallelMode::Hybrid && best.mode != ParallelMode::Hybrid)) {
+    auto consider_offload = [&](PlanOut&& cand) {
+      if (!cand.fits || cand.mode != ParallelMode::Hybrid) return;
+      if (better_global_plan(in, cand, best) || (req == ParallelMode::Hybrid && best.mode != ParallelMode::Hybrid)) {
+        best = std::move(cand);
+      }
+    };
+    for (const auto& isl : islands) {
+      for (const auto& w_isl : valid_worlds_of(isl, /*need_prefix_cards=*/true)) {
+        const auto rem = remaining_excluding(w_isl);
+        if (rem.empty()) continue;
+        if (!allow_subset) {
+          if (rem.size() + w_isl.size() != pool.size()) continue;
+          consider_offload(plan_hybrid_prefix_island(in, rem, w_isl, /*allow_prefix_offload=*/true));
+          if (rem.size() >= 2) {
+            std::vector<int> rem_asc = rem;
+            std::reverse(rem_asc.begin(), rem_asc.end());
+            consider_offload(plan_hybrid_prefix_island(in, rem_asc, w_isl, /*allow_prefix_offload=*/true));
+          }
+        } else {
+          const size_t max_p = std::min<size_t>(rem.size(), 4);
+          for (size_t p_cnt = 1; p_cnt <= max_p; ++p_cnt) {
+            std::vector<int> p_sub(rem.begin(), rem.begin() + static_cast<std::ptrdiff_t>(p_cnt));
+            consider_offload(plan_hybrid_prefix_island(in, p_sub, w_isl, /*allow_prefix_offload=*/true));
           }
         }
       }
@@ -2547,7 +2638,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
 
     if (req_pm == ParallelMode::Hybrid && (!opt_plan.fits || opt_plan.mode != ParallelMode::Hybrid)) {
       if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
-      const int tp_w = (n >= 5) ? 4 : (n - 1);
+      const int tp_w = (n >= 5) ? 4 : 2;
       const int n_prefix = n - tp_w;
       if (mb.hp.n_layer <= n_prefix)
         fail("--parallel hybrid fallback requires at least {} layers for {} prefix stages + terminal TP+EP group, got {}",

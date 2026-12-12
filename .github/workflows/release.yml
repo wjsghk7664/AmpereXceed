@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package (defaults to github.ref_name)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-host:
+    name: Build Host Tarball (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure & Build (Host-Only, WERROR)
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVX_CUDA=OFF \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-host -j
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Package Host Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="amperexceed-${SAFE_TAG}-linux-x86_64-host"
+          cmake --install build-host --prefix "${PWD}/dist/${PKG}"
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload Host Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-host
+          path: |
+            amperexceed-*-linux-x86_64-host.tar.gz
+            amperexceed-*-linux-x86_64-host.sha256
+
+  build-ampere:
+    name: Build Ampere sm_80+sm_86 CUDA 12.9 Tarball (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++ python3
+
+      - name: Configure & Build (Ampere sm_80+sm_86, WERROR)
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-ampere -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVX_CUDA=ON \
+            -DCX_CUDA_ARCH="80-real;86-real" \
+            -DVX_NVCC_THREADS=2 \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-ampere -j 4
+          ctest --test-dir build-ampere --output-on-failure
+
+      - name: Package Ampere Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="amperexceed-${SAFE_TAG}-linux-x86_64-ampere-sm80-sm86-cuda12.9"
+          cmake --install build-ampere --prefix "${PWD}/dist/${PKG}"
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload Ampere Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ampere
+          path: |
+            amperexceed-*-linux-x86_64-ampere-sm80-sm86-cuda12.9.tar.gz
+            amperexceed-*-linux-x86_64-ampere-sm80-sm86-cuda12.9.sha256
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-host, build-ampere]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REL_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt --clobber
+          else
+            gh release create "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt \
+              --verify-tag --title "AmpereXceed ${REL_TAG}" --generate-notes
+          fi

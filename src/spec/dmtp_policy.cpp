@@ -1,0 +1,397 @@
+#include "spec/dmtp_policy.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace vx::spec::dflash2 {
+
+TapConfig resolve_tap_config_from_inputs(const TapConfigInputs& in) {
+  TapConfig out;
+  bool attn_mix = false;
+  bool attn_mix_explicit = false;
+  if (!in.env_tap_mode.empty()) {
+    if (in.env_tap_mode == "attn_mix" || in.env_tap_mode == "mixed" || in.env_tap_mode == "1") {
+      attn_mix = true;
+      attn_mix_explicit = true;
+    } else if (in.env_tap_mode == "hc4_mean" || in.env_tap_mode == "hc4" || in.env_tap_mode == "0") {
+      attn_mix = false;
+      attn_mix_explicit = true;
+    } else {
+      throw std::runtime_error("dflash2: unsupported VX_DFLASH2_TAP_MODE='" + in.env_tap_mode + "'");
+    }
+  }
+
+  if (in.have_model_cfg && !attn_mix_explicit && in.cfg_has_tap_attn_mix) {
+    attn_mix = in.cfg_tap_attn_mix;
+    attn_mix_explicit = true;
+  }
+  if (!attn_mix_explicit && in.hidden_size == 2048) {
+    attn_mix = true;
+  }
+
+  std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};
+  if (!in.env_tap_layers.empty()) {
+    std::vector<int> parsed;
+    const char* p = in.env_tap_layers.c_str();
+    while (*p) {
+      while (*p == ' ' || *p == ',' || *p == ';') ++p;
+      if (!*p) break;
+      errno = 0;
+      char* end = nullptr;
+      const long long lv = std::strtoll(p, &end, 10);
+      if (end == p || errno == ERANGE || lv < 0 || lv > std::numeric_limits<int>::max() ||
+          (*end != '\0' && *end != ',' && *end != ' ' && *end != ';')) {
+        throw std::runtime_error("dflash2: malformed or out-of-range VX_DFLASH2_TAP_LAYERS='" + in.env_tap_layers + "'");
+      }
+      parsed.push_back(static_cast<int>(lv));
+      p = end;
+    }
+    if (parsed.size() != kNumTapLayers) {
+      throw std::runtime_error("dflash2: VX_DFLASH2_TAP_LAYERS must contain exactly 5 layer indices");
+    }
+    for (int i = 0; i < kNumTapLayers; ++i) layers[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
+  } else if (in.have_model_cfg) {
+    layers = in.cfg_tap_layers;
+    if (attn_mix) {
+      for (int i = 0; i < kNumTapLayers; ++i) {
+        if (layers[static_cast<size_t>(i)] < 0 ||
+            layers[static_cast<size_t>(i)] >= std::numeric_limits<int>::max()) {
+          throw std::runtime_error("dflash2: tap layer index overflow when applying attn_mix offset");
+        }
+        layers[static_cast<size_t>(i)] += 1;
+      }
+    }
+  } else if (in.hidden_size == 2048) {
+    layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
+                      : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
+  }
+
+  if (in.target_body_layers > 0) {
+    for (int i = 0; i < kNumTapLayers; ++i) {
+      const int l = layers[static_cast<size_t>(i)];
+      if (l < 0 || l >= in.target_body_layers) {
+        throw std::runtime_error("dflash2: tap layer " + std::to_string(l) +
+                                 " out of range [0, " + std::to_string(in.target_body_layers) +
+                                 ") for target model body layers (tap_mode=" + (attn_mix ? "attn_mix" : "hc4_mean") + ")");
+      }
+      if (i > 0 && l <= layers[static_cast<size_t>(i - 1)]) {
+        throw std::runtime_error("dflash2: tap layers must be unique and strictly ascending (got " +
+                                 std::to_string(layers[static_cast<size_t>(i - 1)]) + " then " +
+                                 std::to_string(l) + ")");
+      }
+    }
+  }
+
+  out.layers = layers;
+  out.attn_mix = attn_mix;
+  return out;
+}
+
+namespace {
+inline float clamp_prob(float p) {
+  return std::isfinite(p) ? std::clamp(p, 1e-6f, 1.0f) : 1e-6f;
+}
+inline float clamp_ms(float v, float fallback) {
+  return std::isfinite(v) ? std::clamp(v, 0.25f, 1e4f) : fallback;
+}
+inline float clamp_gamma(float g) {
+  return std::isfinite(g) ? std::clamp(g, 0.05f, 10.0f) : 1.0f;
+}
+inline double bucket_rows_ms(const DmtpBucketCostParams& p, int rows) {
+  const int r = std::max(0, rows);
+  const double base =
+      (r <= 2) ? static_cast<double>(p.r2_ms)
+               : ((r == 3 && p.r3_ms > 0.0f)
+                      ? static_cast<double>(p.r3_ms)
+                      : ((r <= 4) ? static_cast<double>(p.r4_ms)
+                                  : ((r <= 8) ? static_cast<double>(p.r8_ms)
+                                              : ((p.b12_on && r <= 12 && p.r12_ms > 0.0f)
+                                                     ? static_cast<double>(p.r12_ms)
+                                                     : static_cast<double>(p.r16_ms)))));
+  return base + 0.04 * static_cast<double>(r);
+}
+}  // namespace
+
+void DmtpBucketEwma::init(float r2, float r3, float r4, float r8, float r16,
+                          bool lock2, bool lock3, bool lock4, bool lock8, bool lock16,
+                          float r12, bool lock12) {
+  r_ms[0] = clamp_ms(r2, 6.40f);
+  r_ms[1] = clamp_ms(r3, 6.75f);
+  r_ms[2] = clamp_ms(r4, 7.10f);
+  r_ms[3] = clamp_ms(r8, 9.30f);
+  const float r16_c = clamp_ms(r16, 13.50f);
+  const float r12_def = 0.5f * (r_ms[3] + r16_c);
+  r_ms[4] = (r12 > 0.0f && std::isfinite(r12)) ? clamp_ms(r12, r12_def) : r12_def;
+  r_ms[5] = r16_c;
+  env_locked[0] = lock2;
+  env_locked[1] = lock3;
+  env_locked[2] = lock4;
+  env_locked[3] = lock8;
+  env_locked[4] = lock12;
+  env_locked[5] = lock16;
+  for (int i = 0; i < kNumBuckets; ++i) count[i] = 0;
+}
+
+void DmtpBucketEwma::observe(int r_bucket, double verify_ms) {
+  if (r_bucket < 2 || !std::isfinite(verify_ms) || verify_ms < 0.25 || verify_ms > 500.0) return;
+  const int idx = bucket_index(r_bucket);
+  if (env_locked[idx]) return;
+  const float x = static_cast<float>(verify_ms);
+  const uint32_t n = count[idx];
+  // Winsorize first-launch CUDA graph capture spikes (>1.75x prior) and steady-state spikes (>2.5x)
+  // rather than dropping them outright so slower GPUs/offload configs still converge monotonically.
+  float x_eff = x;
+  float a = (n == 0) ? 0.20f : ((n < 4) ? 0.15f : alpha);
+  if (n < 2 && x > 1.75f * r_ms[idx]) {
+    x_eff = 1.35f * r_ms[idx];
+    a = alpha;
+  } else if (n >= 2 && x > 2.5f * r_ms[idx]) {
+    x_eff = 2.0f * r_ms[idx];
+    a = alpha;
+  }
+  r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
+  count[idx] = n + 1;
+  // Keep unobserved R=12 prior interpolated cleanly between R=8 and R=16 until directly observed.
+  if (idx != 4 && count[4] == 0 && !env_locked[4] && (idx == 3 || idx == 5)) {
+    r_ms[4] = 0.5f * (r_ms[3] + r_ms[5]);
+  }
+}
+
+void DmtpBucketEwma::fill_params(DmtpBucketCostParams& p) const {
+  float m[kNumBuckets];
+  for (int i = 0; i < kNumBuckets; ++i) m[i] = r_ms[i];
+  // Enforce gentle monotonicity so unobserved/noisy buckets never invert the optimizer.
+  for (int i = 1; i < kNumBuckets; ++i) {
+    if (m[i] < m[i - 1]) m[i] = m[i - 1];
+  }
+  p.r2_ms = m[0];
+  p.r3_ms = m[1];
+  p.r4_ms = m[2];
+  p.r8_ms = m[3];
+  p.r12_ms = m[4];
+  p.r16_ms = m[5];
+}
+
+double DmtpBucketEwma::estimate_rows_ms(int rows) const {
+  DmtpBucketCostParams p;
+  fill_params(p);
+  return bucket_rows_ms(p, rows);
+}
+
+int choose_dmtp_ext_len(const DmtpBucketCostParams& p,
+                        float t1_prob,
+                        const int32_t* raw_toks,
+                        const float* raw_probs,
+                        int lim,
+                        int32_t eos_token) {
+  if (lim <= 0 || !raw_toks || !raw_probs) return 0;
+  if (p.dmtp_full) {
+    int n_ext = 0;
+    for (int k = 0; k < lim; ++k) {
+      ++n_ext;
+      if (eos_token >= 0 && raw_toks[k] == eos_token) break;
+    }
+    return n_ext;
+  }
+  if (p.cutoff_mode == 2) {
+    auto target_ms_est = [&](int rows) -> double {
+      if (p.dmtp_bucket_cost) return bucket_rows_ms(p, rows);
+      if (p.legacy_cost) {
+        if (rows <= 4) return 8.20 + 0.90 * rows;
+        if (rows <= 8) return 12.20 + 0.52 * rows;
+        return 16.50 + 0.42 * rows;
+      }
+      return static_cast<double>(p.t0_ms) + static_cast<double>(p.trow_ms) * static_cast<double>(rows);
+    };
+    const double dms_est = std::max(0.0, p.draft_wait_ms);
+    const double g = static_cast<double>(clamp_gamma(p.gamma));
+    double pq = static_cast<double>(clamp_prob(t1_prob));
+    double e_tau = 1.0 + std::pow(pq, g);
+    double best_score = e_tau / (target_ms_est(2) + dms_est + 0.30);
+    int best_k = 0;
+    for (int k = 1; k <= lim; ++k) {
+      pq *= static_cast<double>(clamp_prob(raw_probs[k - 1]));
+      e_tau += std::pow(pq, g);
+      const double score = e_tau / (target_ms_est(k + 2) + dms_est + 0.30);
+      if (score > best_score) {
+        best_score = score;
+        best_k = k;
+      }
+      if (eos_token >= 0 && raw_toks[k - 1] == eos_token) break;
+    }
+    return best_k;
+  }
+  int n_ext = 0;
+  float pq = clamp_prob(t1_prob);
+  for (int k = 0; k < lim; ++k) {
+    pq *= clamp_prob(raw_probs[k]);
+    if (pq < p.cutoff) break;
+    ++n_ext;
+    if (eos_token >= 0 && raw_toks[k] == eos_token) break;
+  }
+  return n_ext;
+}
+
+std::vector<DmtpFreeSlotBranch> choose_dmtp_free_slot_branches(
+    float t1_prob,
+    const int32_t* ext_toks,
+    const float* ext_probs,
+    const int32_t* alt_toks,
+    const float* alt_probs,
+    int n_ext,
+    int verify_bucket_rows,
+    int max_branches,
+    float gamma,
+    float min_branch_ev,
+    int32_t eos_token) {
+  std::vector<DmtpFreeSlotBranch> out;
+  if (!ext_toks || !ext_probs || !alt_toks || !alt_probs || n_ext <= 0 || max_branches <= 0) return out;
+  const int used_rows = 2 + n_ext;  // root + T1 + n_ext chain nodes
+  const int free_slots = std::min(verify_bucket_rows - used_rows, max_branches);
+  if (free_slots <= 0) return out;
+
+  const double g = static_cast<double>(clamp_gamma(gamma));
+  std::vector<DmtpFreeSlotBranch> cands;
+  cands.reserve(static_cast<size_t>(n_ext));
+  double reach_p = static_cast<double>(clamp_prob(t1_prob));
+  for (int k = 0; k < n_ext; ++k) {
+    const int32_t alt_t = alt_toks[k];
+    const float alt_p = alt_probs[k];
+    if (alt_t >= 0 && alt_t != ext_toks[k] && alt_p > 0.0f && std::isfinite(alt_p)) {
+      const double pq = reach_p * static_cast<double>(clamp_prob(alt_p));
+      const double ev = std::pow(pq, g);
+      if (ev >= static_cast<double>(min_branch_ev)) {
+        DmtpFreeSlotBranch br;
+        br.chain_ext_idx = k;
+        br.token = alt_t;
+        br.path_q = static_cast<float>(pq);
+        br.ev = static_cast<float>(ev);
+        cands.push_back(br);
+      }
+    }
+    if (eos_token >= 0 && ext_toks[k] == eos_token) break;
+    reach_p *= static_cast<double>(clamp_prob(ext_probs[k]));
+  }
+  if (cands.empty()) return out;
+  std::stable_sort(cands.begin(), cands.end(), [](const DmtpFreeSlotBranch& a, const DmtpFreeSlotBranch& b) {
+    return a.ev > b.ev;
+  });
+  const int take = std::min(free_slots, static_cast<int>(cands.size()));
+  out.assign(cands.begin(), cands.begin() + take);
+  // Sort by ascending chain_ext_idx for deterministic DFS tree layout.
+  std::sort(out.begin(), out.end(), [](const DmtpFreeSlotBranch& a, const DmtpFreeSlotBranch& b) {
+    return a.chain_ext_idx < b.chain_ext_idx;
+  });
+  return out;
+}
+
+std::vector<int> choose_dmtp_batch_ext_lens(
+    const std::vector<DmtpBatchItemPolicy>& items,
+    const DmtpBucketEwma& batch_ewma,
+    int max_total_rows,
+    double draft_exec_ms,
+    bool dmtp_full,
+    int cutoff_mode,
+    float cutoff) {
+  const size_t n = items.size();
+  std::vector<int> chosen(n, 0);
+  if (n == 0) return chosen;
+  const int base_rows = static_cast<int>(2 * n);  // root + T1 per request
+  const int total_ext_cap = std::max(0, max_total_rows - base_rows);
+
+  if (dmtp_full) {
+    int rem = total_ext_cap;
+    for (size_t b = 0; b < n && rem > 0; ++b) {
+      const auto& it = items[b];
+      if (!it.raw_toks || it.lim <= 0) continue;
+      int take = 0;
+      for (int k = 0; k < it.lim && rem > 0; ++k) {
+        ++take;
+        --rem;
+        if (it.eos_token >= 0 && it.raw_toks[k] == it.eos_token) break;
+      }
+      chosen[b] = take;
+    }
+    return chosen;
+  }
+
+  if (cutoff_mode != 2) {
+    int rem = total_ext_cap;
+    for (size_t b = 0; b < n && rem > 0; ++b) {
+      const auto& it = items[b];
+      if (!it.raw_toks || !it.raw_probs || it.lim <= 0) continue;
+      int take = 0;
+      float pq = clamp_prob(it.t1_prob);
+      for (int k = 0; k < it.lim && rem > 0; ++k) {
+        pq *= clamp_prob(it.raw_probs[k]);
+        if (pq < cutoff) break;
+        ++take;
+        --rem;
+        if (it.eos_token >= 0 && it.raw_toks[k] == it.eos_token) break;
+      }
+      chosen[b] = take;
+    }
+    return chosen;
+  }
+
+  // Precompute per-request strictly non-increasing marginal EV gains for each extension step k = 1..lim.
+  std::vector<std::vector<double>> gains(n);
+  double base_e_tau = 0.0;
+  int max_possible_ext = 0;
+  for (size_t b = 0; b < n; ++b) {
+    const auto& it = items[b];
+    const double g = static_cast<double>(clamp_gamma(it.gamma));
+    double pq = static_cast<double>(clamp_prob(it.t1_prob));
+    base_e_tau += 1.0 + std::pow(pq, g);
+    if (!it.raw_toks || !it.raw_probs || it.lim <= 0) continue;
+    gains[b].reserve(static_cast<size_t>(it.lim));
+    for (int k = 0; k < it.lim; ++k) {
+      pq *= static_cast<double>(clamp_prob(it.raw_probs[k]));
+      gains[b].push_back(std::pow(pq, g));
+      if (it.eos_token >= 0 && it.raw_toks[k] == it.eos_token) break;
+    }
+    max_possible_ext += static_cast<int>(gains[b].size());
+  }
+
+  const int max_ext = std::min(total_ext_cap, max_possible_ext);
+  // Build the unique globally optimal greedy allocation path for total_ext = 0 .. max_ext.
+  // Because gains[b][k] is non-increasing in k, picking the highest remaining gain at every step
+  // yields the exact maximum total expected tokens for every total row count R = base_rows + e!
+  std::vector<int> cur_len(n, 0);
+  double cur_e_tau = base_e_tau;
+  const double dms = std::max(0.0, draft_exec_ms);
+  double best_score = cur_e_tau / (batch_ewma.estimate_rows_ms(base_rows) + dms + 0.15);
+  std::vector<int> best_len = cur_len;
+
+  for (int e = 1; e <= max_ext; ++e) {
+    int best_b = -1;
+    double best_gain = -1.0;
+    for (size_t b = 0; b < n; ++b) {
+      const int k = cur_len[b];
+      if (k < static_cast<int>(gains[b].size())) {
+        const double gn = gains[b][static_cast<size_t>(k)];
+        if (gn > best_gain) {
+          best_gain = gn;
+          best_b = static_cast<int>(b);
+        }
+      }
+    }
+    if (best_b < 0) break;
+    cur_len[static_cast<size_t>(best_b)] += 1;
+    cur_e_tau += best_gain;
+    const int tot_rows = base_rows + e;
+    const double score = cur_e_tau / (batch_ewma.estimate_rows_ms(tot_rows) + dms + 0.15);
+    if (score > best_score) {
+      best_score = score;
+      best_len = cur_len;
+    }
+  }
+  return best_len;
+}
+
+}  // namespace vx::spec::dflash2

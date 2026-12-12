@@ -54,6 +54,7 @@
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
 #include "spec/spec_engine.h"
+#include "vision/vision_model.h"
 #include "tier/slot_state_store.h"
 
 namespace vx::serve {
@@ -495,12 +496,16 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots) -> int {
+    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+      const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const char* d2m = std::getenv("VX_DFLASH2_MODEL");
       if (d2m && *d2m && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(gpu::kMaxWindowRows, std::max(32, req_slots * 8));
+        return std::min(cap, std::max(32, req_slots * 8));
       }
-      return plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots);
+      if (allow_128 && req_slots >= 8 && multi_stages) {
+        return std::min(cap, std::max(64, req_slots * 8));
+      }
+      return std::min(cap, plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots));
     };
     uint64_t kv_b_per_tok = 26112ULL;
     uint64_t state_b_per_slot = 118'100'000ULL;
@@ -886,8 +891,10 @@ class GpuBackend final : public Backend {
           }
         }
       }
+      const bool allow_auto_128 = planned_tp_ep || (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end());
       if (!explicit_rows) {
-        c.max_rows = std::min(64, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots)));
+        const int row_cap = allow_auto_128 ? gpu::kMaxWindowRows : 64;
+        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128)));
       }
     }
     gpu::resolve_max_context(mb, c);
@@ -944,7 +951,8 @@ class GpuBackend final : public Backend {
       if (s && *s) return std::atoi(s) > 0;
       return d2_is_dmtp_dir;
     }();
-    const bool d2_standalone = d2_model_on && !d2_hybrid_mtp;
+    const bool d2_can_attach_topology = !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
+    const bool d2_standalone = d2_model_on && !d2_hybrid_mtp && d2_can_attach_topology;
     const int dflt_spec_rows =
         (!o.count("max-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? std::max(8, c.max_rows)
@@ -1057,6 +1065,10 @@ class GpuBackend final : public Backend {
           std::fprintf(stderr,
                        "[vx serve] note: standalone VX_DFLASH2_MODEL active; skipping auto-load of unused embedded MTP drafter (saves ~0.8 GB VRAM; set VX_DFLASH2_HYBRID_MTP=1 to keep MTP)\n");
         } else {
+          if (d2_model_on && !d2_can_attach_topology) {
+            std::fprintf(stderr,
+                         "[vx serve] note: VX_DFLASH2_MODEL requires single-GPU or --parallel tp_ep (all tap layers on one rank); falling back to embedded/file MTP drafter on pipeline-parallel stages\n");
+          }
           if (mb.has_embedded_mtp) {
             sc.drafter = "@embedded";
           } else {
@@ -1593,6 +1605,27 @@ class GpuBackend final : public Backend {
                 : "";
     notes += se_->report();
     notes += draft_policy_note;
+    // Vision encoder (mmproj-*.gguf or embedded v.* tensors in main GGUF)
+    {
+      const std::string explicit_mmproj = get(o, "mmproj", "");
+      const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
+      if (!explicit_mmproj.empty() &&
+          (explicit_mmproj == "0" || explicit_mmproj == "off" || explicit_mmproj == "none")) {
+        // explicitly disabled
+      } else {
+        const std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
+        if (!mm_path.empty()) {
+          vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
+        } else if (vision::has_vision_tensors(mf)) {
+          vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);
+        }
+        if (vision_enc_) {
+          info_.has_vision = true;
+          info_.vision_device = (pp && !pp->config().stages.empty()) ? pp->config().stages[0].device : c.device;
+          notes += vision_enc_->summary() + "\n";
+        }
+      }
+    }
     pos_hint_.assign(static_cast<size_t>(slots), 0);
   }
 
@@ -1629,6 +1662,25 @@ class GpuBackend final : public Backend {
     return se_->position(slot);
   }
 
+  std::shared_ptr<vision::VisionEncoder> vision_encoder() const override { return vision_enc_; }
+
+  bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                    bool has_grammar, std::vector<float>& logits) override {
+    require_awake();
+    if (lg_mode_ == spec::LangGuardMode::Off || !se_) return false;
+    bool on = true;
+    if (lg_mode_ == spec::LangGuardMode::Auto) {
+      if (has_grammar) {
+        on = false;
+      } else {
+        on = spec::should_enable_lang_guard(lg_mode_, lg_mask_, prompt);
+      }
+    }
+    se_->set_slot_lang_guard(slot, on);
+    if (on && !logits.empty()) spec::apply_lang_guard_logits(logits, lg_mask_);
+    return lg_mode_ == spec::LangGuardMode::Force;
+  }
+
   void prefill(std::vector<PrefillItem>& items) override {
     require_awake();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1646,15 +1698,24 @@ class GpuBackend final : public Backend {
         const bool s4_enabled = cfg_.prefill_allowed &&
                                 std::find(cfg_.tracks_off.begin(), cfg_.tracks_off.end(), "s4") == cfg_.tracks_off.end();
         const bool will_run_s4 = s4_enabled &&
-                                 (route == spec::PrefillRoute::S4 ||
+                                 (!it.vision_spans.empty() ||
+                                  route == spec::PrefillRoute::S4 ||
                                   (route == spec::PrefillRoute::Existing &&
                                    static_cast<int>(it.tokens.size()) > std::max(0, measured_short_cap_)));
+        for (size_t ti = 0; ti < it.tokens.size(); ++ti) {
+          const int32_t tk = it.tokens[ti];
+          if (tk < 0 || tk >= info_.n_vocab)
+            fail_request(it.slot, "serve: prefill token {} at index {} outside active vocabulary ({})", tk, ti, info_.n_vocab);
+        }
         if (ws_lent_ && will_run_s4) {
           acquire_prefill_workspace();
         }
         eng::continue_with(*se_, it.slot, it.tokens.front());  // a parked slot continues after its last window
-        update_slot_lang_guard(it.slot, it.tokens, it.has_grammar);
-        auto z = se_->prefill(it.slot, it.tokens, route);
+        // Produce raw (unmasked) prompt logits during prefill so radix/snapshot caches stay policy-neutral;
+        // apply_first_token_lang_guard() masks per-request logits in sample_first().
+        if (lg_mode_ != spec::LangGuardMode::Off) se_->set_slot_lang_guard(it.slot, false);
+        auto z = se_->prefill(it.slot, it.tokens, route, it.vision_spans);
+        update_slot_lang_guard(it.slot, {}, it.has_grammar);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
         {
@@ -1691,6 +1752,8 @@ class GpuBackend final : public Backend {
     std::vector<spec::TreePolicy> pols(N);
     std::vector<const spec::SamplerConfig*> cfgs(N);
     std::vector<const spec::SamplerConfig*> draft_cfgs(N);
+    std::vector<spec::SamplerConfig> draft_cfg_storage;
+    draft_cfg_storage.reserve(N);
     spec::SamplerConfig unshaped_draft_cfg{};
     std::vector<const spec::SamplerState*> sts(N);
     struct HostOnlyDecider final : public spec::Decider {
@@ -1720,7 +1783,13 @@ class GpuBackend final : public Backend {
       roots[k] = it.root;
       pols[k] = it.policy;
       cfgs[k] = it.cfg;
-      draft_cfgs[k] = it.cfg;
+      if (lg_mode_ == spec::LangGuardMode::Force && it.cfg->grammar) {
+        draft_cfg_storage.push_back(*it.cfg);
+        draft_cfg_storage.back().strict_grammar_on_premasked = true;
+        draft_cfgs[k] = &draft_cfg_storage.back();
+      } else {
+        draft_cfgs[k] = it.cfg;
+      }
       sts[k] = it.st;
       decs.emplace_back(it.seed);
       dps[k] = &decs.back();
@@ -1736,9 +1805,10 @@ class GpuBackend final : public Backend {
         pols[k].max_depth = 0;
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
       greedy[k] = c.greedy() && (!c.relaxed() || pols[k].max_nodes <= 0) && !shaped;
-      host[k] = !greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
+      const bool want_lp = it.want_top_logprobs >= 0;
+      host[k] = (!greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c))) || (want_lp && !greedy[k]);
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
       if (host[k] != 0) {
         host_decs.emplace_back(decs.back());
@@ -1750,8 +1820,8 @@ class GpuBackend final : public Backend {
     for (size_t k = 0; k < N; ++k) {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
-      vi[k].want_logits = host[k];
-      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap);
+      vi[k].want_logits = host[k] || (items[k].want_top_logprobs >= 0);
+      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap || (cfgs[k] && cfgs[k]->grammar != nullptr));
       if (!greedy[k] && !host[k]) {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
@@ -1790,6 +1860,8 @@ class GpuBackend final : public Backend {
       try {
         spec::DraftTree& t = trees[k];
         const spec::SamplerConfig& cfg = *cfgs[k];
+        spec::SamplerConfig eff_cfg = cfg;
+        if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
         spec::AcceptResult ar;
         if (vi[k].cfg) {
           const spec::WalkResult& w = vo.walk[k];
@@ -1808,9 +1880,9 @@ class GpuBackend final : public Backend {
             std::vector<float> z = ro.logits;
             std::vector<int32_t> path;
             for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-            spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-            spec::apply_mask_and_penalties(z, cfg, s);
+            spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+            spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
         } else {
@@ -1824,13 +1896,26 @@ class GpuBackend final : public Backend {
             } else {
               std::vector<int32_t> path;
               for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-              spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), cfg, s);
+              spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), eff_cfg, s);
             }
             return pd[static_cast<size_t>(v)];
           };
           ar = spec::verify_tree(t, tgt, *dps[k]);
+        }
+        items[k].logprobs.clear();
+        if (items[k].want_top_logprobs >= 0) {
+          items[k].logprobs.reserve(ar.tokens.size());
+          spec::SamplerState lps = spec::advance(*items[k].st, eff_cfg, t.nodes[0].token);
+          for (size_t idx = 0; idx < ar.tokens.size(); ++idx) {
+            const int32_t src_node = (idx == 0) ? 0 : ar.path[idx - 1];
+            const auto& ro = vo.nodes[k][static_cast<size_t>(src_node)];
+            std::vector<float> z_lp = ro.logits;
+            if (!z_lp.empty()) spec::apply_mask_and_penalties(z_lp, eff_cfg, lps);
+            items[k].logprobs.push_back(compute_token_logprob(z_lp.data(), z_lp.size(), ar.tokens[idx], items[k].want_top_logprobs));
+            if (idx < ar.path.size()) lps = spec::advance(lps, eff_cfg, t.nodes[static_cast<size_t>(ar.path[idx])].token);
+          }
         }
         paths[k] = ar.path;
         finals[k] = ar.tokens.back();
@@ -1893,6 +1978,8 @@ class GpuBackend final : public Backend {
     lc.pols.resize(N);
     lc.cfgs.resize(N);
     lc.draft_cfgs.resize(N);
+    lc.draft_cfg_storage.clear();
+    lc.draft_cfg_storage.reserve(N);
     lc.sts.resize(N);
     lc.decs.reserve(N);
     lc.host_decs.reserve(N);
@@ -1909,7 +1996,13 @@ class GpuBackend final : public Backend {
       lc.roots[k] = it.root;
       lc.pols[k] = it.policy;
       lc.cfgs[k] = it.cfg;
-      lc.draft_cfgs[k] = it.cfg;
+      if (lg_mode_ == spec::LangGuardMode::Force && it.cfg->grammar) {
+        lc.draft_cfg_storage.push_back(*it.cfg);
+        lc.draft_cfg_storage.back().strict_grammar_on_premasked = true;
+        lc.draft_cfgs[k] = &lc.draft_cfg_storage.back();
+      } else {
+        lc.draft_cfgs[k] = it.cfg;
+      }
       lc.sts[k] = it.st;
       lc.decs.emplace_back(it.seed);
       lc.dps[k] = &lc.decs.back();
@@ -1925,9 +2018,10 @@ class GpuBackend final : public Backend {
         lc.pols[k].max_depth = 0;
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) lc.any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
       lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
-      lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
+      const bool want_lp = it.want_top_logprobs >= 0;
+      lc.host[k] = (!lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c))) || (want_lp && !lc.greedy[k]);
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
       if (lc.host[k] != 0) {
         lc.host_decs.emplace_back(lc.decs.back());
@@ -1940,8 +2034,8 @@ class GpuBackend final : public Backend {
       for (size_t k = 0; k < N; ++k) {
         lc.vi[k].req = lc.rs[k];
         lc.vi[k].tree = &lc.trees[k];
-        lc.vi[k].want_logits = lc.host[k];
-        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
+        lc.vi[k].want_logits = lc.host[k] || (items[k].want_top_logprobs >= 0);
+        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap || (lc.cfgs[k] && lc.cfgs[k]->grammar != nullptr));
         if (!lc.greedy[k] && !lc.host[k]) {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
@@ -2005,6 +2099,8 @@ class GpuBackend final : public Backend {
       try {
         spec::DraftTree& t = lc.trees[k];
         const spec::SamplerConfig& cfg = *lc.cfgs[k];
+        spec::SamplerConfig eff_cfg = cfg;
+        if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
         spec::AcceptResult ar;
         if (lc.vi[k].cfg) {
           const spec::WalkResult& w = vo.walk[k];
@@ -2023,9 +2119,9 @@ class GpuBackend final : public Backend {
             std::vector<float> z = ro.logits;
             std::vector<int32_t> path;
             for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-            spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-            spec::apply_mask_and_penalties(z, cfg, s);
+            spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+            spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
         } else {
@@ -2039,13 +2135,26 @@ class GpuBackend final : public Backend {
             } else {
               std::vector<int32_t> path;
               for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-              spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), cfg, s);
+              spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), eff_cfg, s);
             }
             return pd[static_cast<size_t>(v)];
           };
           ar = spec::verify_tree(t, tgt, *lc.dps[k]);
+        }
+        items[k].logprobs.clear();
+        if (items[k].want_top_logprobs >= 0) {
+          items[k].logprobs.reserve(ar.tokens.size());
+          spec::SamplerState lps = spec::advance(*items[k].st, eff_cfg, t.nodes[0].token);
+          for (size_t idx = 0; idx < ar.tokens.size(); ++idx) {
+            const int32_t src_node = (idx == 0) ? 0 : ar.path[idx - 1];
+            const auto& ro = vo.nodes[k][static_cast<size_t>(src_node)];
+            std::vector<float> z_lp = ro.logits;
+            if (!z_lp.empty()) spec::apply_mask_and_penalties(z_lp, eff_cfg, lps);
+            items[k].logprobs.push_back(compute_token_logprob(z_lp.data(), z_lp.size(), ar.tokens[idx], items[k].want_top_logprobs));
+            if (idx < ar.path.size()) lps = spec::advance(lps, eff_cfg, t.nodes[static_cast<size_t>(ar.path[idx])].token);
+          }
         }
         paths[k] = ar.path;
         finals[k] = ar.tokens.back();
@@ -2572,6 +2681,7 @@ class GpuBackend final : public Backend {
   }
 
   std::unique_ptr<spec::SpecEngine> se_;
+  std::shared_ptr<vision::VisionEncoder> vision_enc_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::LangGuardMask lg_mask_;
   const gguf::ModelFiles* mf_ = nullptr;
@@ -2629,6 +2739,7 @@ class GpuBackend final : public Backend {
     std::vector<spec::TreePolicy> pols;
     std::vector<const spec::SamplerConfig*> cfgs;
     std::vector<const spec::SamplerConfig*> draft_cfgs;
+    std::vector<spec::SamplerConfig> draft_cfg_storage;
     spec::SamplerConfig unshaped_draft_cfg{};
     std::vector<const spec::SamplerState*> sts;
     std::vector<spec::PhiloxDecider> decs;

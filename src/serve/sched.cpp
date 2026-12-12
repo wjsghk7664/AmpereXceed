@@ -2104,7 +2104,7 @@ bool Scheduler::tick() {
             return true;
           }
           if (s >= 0) {
-            cache_.push_back(Cached{pre, s, -1, true, {}, ++clock_, r.prefill_path});
+            cache_.push_back(Cached{pre, s, -1, true, {}, ++clock_, r.prefill_path, {}});
             std::lock_guard lk(stat_mu_);
             st_.snapshots++;
           }

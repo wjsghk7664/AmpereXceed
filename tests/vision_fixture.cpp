@@ -460,6 +460,14 @@ void test_vit_encoder_and_serving() {
     check(st3.misses == st2.misses + 1 && span_diff_img.digest_hex != span_cpu.digest_hex,
           "different image bytes miss vision cache");
 
+    // Reshaped raw RgbImages with identical pixel byte buffers (16x32 vs 32x16) must NOT collide on (grid_h, grid_w)
+    vx::vision::RgbImage raw_portrait{16, 32, std::vector<uint8_t>(16u * 32u * 3u, 120)};
+    vx::vision::RgbImage raw_landscape{32, 16, std::vector<uint8_t>(16u * 32u * 3u, 120)};
+    const auto sp_port = enc->encode_image(raw_portrait, "", 65536, /*cuda_device=*/-1);
+    const auto sp_land = enc->encode_image(raw_landscape, "", 65536, /*cuda_device=*/-1);
+    check(sp_port.grid_h != sp_land.grid_h && sp_port.grid_w != sp_land.grid_w,
+          "reshaped RgbImage dimensions do not collide in vision cache");
+
     enc->clear_cache();
     check(enc->cache_stats().entries == 0, "clear_cache empties LRU entries");
   }

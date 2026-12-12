@@ -81,10 +81,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DVX_CUDA=ON \
             -DCX_CUDA_ARCH="80-real;86-real" \
-            -DVX_NVCC_THREADS=2 \
+            -DVX_NVCC_THREADS=1 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
-          cmake --build build-ampere -j 4
+          cmake --build build-ampere -j 2
           ctest --test-dir build-ampere --output-on-failure
 
       - name: Package Ampere Tarball

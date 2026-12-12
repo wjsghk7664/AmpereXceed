@@ -108,7 +108,7 @@ __device__ __forceinline__ uint16_t kvfp8_scale_bits(float amax) {
 }
 
 __device__ __forceinline__ uint8_t kvfp8_code(float x, float s) {
-  if (!(s > 0.f)) return 0u;
+  if (!isfinite(x) || !isfinite(s) || !(s > 0.f)) return 0u;
   return static_cast<uint8_t>(kvfp8_pack2(x / s, 0.0f) & 0xffu);
 }
 

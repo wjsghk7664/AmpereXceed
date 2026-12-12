@@ -127,7 +127,8 @@ class VisionEncoder {
   VisionSpan encode_image_impl(const RgbImage& img,
                                const std::string& digest_hex,
                                int64_t max_px,
-                               int cuda_device) const;
+                               int cuda_device,
+                               bool* ran_cuda_out = nullptr) const;
   bool cache_lookup(const std::string& key, VisionSpan& out) const;
   void cache_store(const std::string& key, const VisionSpan& span) const;
 

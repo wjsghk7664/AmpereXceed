@@ -388,6 +388,7 @@ struct alignas(16) GuSmemLayout {
 };
 static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3>) <= 50176, "GuSmemLayout<T3> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3P5>) <= 50176, "GuSmemLayout<T3P5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T4>) <= 50176, "GuSmemLayout<T4> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 
 template <int FTYPE>
 struct alignas(16) DnSmemLayout {

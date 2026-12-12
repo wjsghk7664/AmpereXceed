@@ -2827,7 +2827,7 @@ bool pf_tpep_device_shared(int dev) {
   return (dev >= 0 && dev < 64) && g_tpep_shared_dev_count[dev].load(std::memory_order_acquire) > 0;
 }
 
-static int g_cublas_tier[64] = {};  // 0: tight (<256 MiB), 1: mid (256..512 MiB), 2: roomy (>=512 MiB)
+static int g_cublas_tier[64] = {};  // 0: tight (<416 MiB, preserves IMMA MoE headroom), 1: mid (416..512 MiB), 2: roomy (>=512 MiB)
 
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
   if (dev < 0 || dev >= 64) return false;
@@ -2850,7 +2850,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
         if (free_b >= (18ull << 20)) {
           if (g_cublas_api.create_fn(&D.handle) == 0) {
             if (g_cublas_api.set_math_fn) g_cublas_api.set_math_fn(D.handle, TpCublasApi::MATH_TC);
-            const int tier = (free_b >= (512ull << 20)) ? 2 : ((free_b >= (256ull << 20)) ? 1 : 0);
+            const int tier = (free_b >= (512ull << 20)) ? 2 : ((free_b >= (416ull << 20)) ? 1 : 0);
             g_cublas_tier[dev] = tier;
             const size_t ws_b = (tier >= 2) ? (32ull << 20)
                                 : ((tier == 1) ? (16ull << 20)

@@ -4892,11 +4892,33 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         tc.sub = s;
         return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max);
       };
-      const int min_s = std::min(1024, max_c);
+      int wddm_sub_cap = 0;
+#if defined(_WIN32)
+      if (!e.cfg.sim_vram_applied) {
+        if (const char* env_wsub = std::getenv("VX_WDDM_S4_SUB"); env_wsub && std::atoi(env_wsub) > 0) {
+          VX_CK(cudaSetDevice(e.cfg.device));
+          int tcc = 0;
+          size_t fb = 0, tb = 0;
+          if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, e.cfg.device) == cudaSuccess && !tcc &&
+              Prefiller::Impl::pf_mem_get_info(e, &fb, &tb) == cudaSuccess && tb > 0 && tb <= 9'000'000'000ULL) {
+            wddm_sub_cap = std::clamp(std::atoi(env_wsub), 256, 4096);
+          }
+        }
+      }
+#endif
+      const int min_s = std::min(wddm_sub_cap > 0 ? std::min(1024, wddm_sub_cap) : 1024, max_c);
       if (ws_fn(min_s, min_s) <= reserve_budget_b) {
         const PfSize picked = pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn);
         cfg.chunk = picked.chunk;
         cfg.sub = picked.sub;
+        if (wddm_sub_cap > 0 && cfg.sub > wddm_sub_cap) {
+          cfg.sub = wddm_sub_cap;
+          const int step = std::max(512, cfg.sub);
+          for (int try_c = cfg.chunk + step; try_c <= max_c; try_c += step) {
+            if (ws_fn(try_c, cfg.sub) <= reserve_budget_b) cfg.chunk = try_c;
+            else break;
+          }
+        }
         if (stream_layers == 0 && e.cfg.track_opts.count("s7")) {
           const int step = std::max(512, cfg.sub);
           for (int try_c = cfg.chunk + step; try_c <= max_c; try_c += step) {

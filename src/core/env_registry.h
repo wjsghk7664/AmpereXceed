@@ -74,8 +74,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_SIM_LINK_GBS", "", "sim", "Simulated PCIe link speed override in GB/s for planner testing."},
     {"VX_WDDM_CAP_FRAC", "0.865", "windows", "Windows WDDM process VRAM cap fraction ([0.50, 0.95], default 0.865)."},
     {"VX_WIN_DIRECT_PIN", "1", "windows", "Windows direct <=256 MB cudaHostAllocMapped chunk pinning (1 avoids 2x RAM spike)."},
-    {"VX_WDDM_S4_SUB", "1024", "windows", "Max deferred S4 prefill sub-chunk rows on <=10 GiB Windows WDDM cards (0 disables cap)."},
-    {"VX_WDDM_GROW_FLOOR_MB", "820", "windows", "Minimum WDDM margin (MB) kept beside deferred S4 reserve during s3:grow on <=13.5 GB GPUs."},
+    {"VX_WDDM_S4_SUB", "0", "windows", "Opt-in max deferred S4 prefill sub-chunk rows on 8 GiB Windows WDDM cards (e.g. 1024; 0 disables)."},
+    {"VX_WDDM_GROW_FLOOR_MB", "1050", "windows", "Minimum WDDM margin (MB) kept beside deferred S4 reserve during s3:grow on <=13.5 GB GPUs."},
     {"VX_HDD_SEQ_LOAD", "1", "runtime", "Sequential gate/up/down tensor-pass copy during single-threaded (--load-threads 1) HDD load (0 disables)."},
 });
 

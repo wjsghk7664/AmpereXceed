@@ -57,6 +57,7 @@ struct Config {
   int pull_ctas = 8;           // CTAs of the synchronous SM-pull kernel
   bool timing = false;         // also capture the timing graphs (GPU timestamps between the phases of every layer)
   int load_threads = 16;       // host threads filling the pinned pool
+  bool load_threads_explicit = false;  // true when --load-threads was explicitly supplied by caller
   std::vector<int> load_cpus;  // logical CPUs for those threads (first touch puts the pool on their NUMA node)
   kern::CardKey card;          // what the probe knows about the card (name, VRAM, PCIe); the engine adds the HBM speed
   kern::Selection sel;         // which registry entries may run (mode, opt-in lossy features, verify, disabled families)

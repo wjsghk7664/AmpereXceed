@@ -316,6 +316,7 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
   c.expert_vram_gb = parse_double_strict(get(o, "expert-vram-gb", "-1"), "--expert-vram-gb");
   c.expert_ram_gb = parse_double_strict(get(o, "expert-ram-gb", "-1"), "--expert-ram-gb");
   c.popularity = get(o, "popularity");
+  c.load_threads_explicit = o.count("load-threads") > 0;
   c.load_threads = parse_int_strict(get(o, "load-threads", "8"), "--load-threads");
   if (c.device < 0) fail("--device must be >= 0, got {}", c.device);
   if (c.max_requests < 1 || c.max_requests > 4096) fail("--max-requests must be in 1..4096, got {}", c.max_requests);

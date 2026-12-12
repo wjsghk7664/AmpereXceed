@@ -1100,7 +1100,7 @@ struct MoeStage::Impl {
         const double pm = std::atof(s_pm);
         if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
       }
-      double wddm_floor_mb = prepared.deferred_reserve_bytes > 0 ? 820.0 : 1050.0;
+      double wddm_floor_mb = 1050.0;
       if (const char* s_fl = std::getenv("VX_WDDM_GROW_FLOOR_MB"); s_fl && *s_fl) {
         const double fl = std::atof(s_fl);
         if (std::isfinite(fl) && fl >= 0.0 && fl <= 1e6) wddm_floor_mb = fl;

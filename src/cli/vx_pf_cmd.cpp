@@ -251,6 +251,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
     fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
   c.popularity = get(o, "popularity");
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");

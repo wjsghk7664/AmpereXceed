@@ -402,6 +402,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   c.popularity = get(o, "popularity");
   c.pull_ctas = parse_strict_int(get(o, "pull-ctas", "0"), "--pull-ctas");
   if (c.pull_ctas < 0 || c.pull_ctas > 4096) fail("--pull-ctas {}: expected value in [0, 4096]", c.pull_ctas);
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1 || c.load_threads > 1024) fail("--load-threads {}: expected value in [1, 1024]", c.load_threads);
   if (has(o, "load-cpus")) {

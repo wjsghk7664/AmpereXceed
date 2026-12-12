@@ -2563,7 +2563,7 @@ struct Engine::Impl {
               const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
               const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
               free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
-              wddm_low_vram = (total_b <= (10ULL << 30));
+              wddm_low_vram = (total_b <= 9'000'000'000ULL);  // 8 GiB WDDM cards only (excludes 10/12 GB cards)
             }
           }
 #endif
@@ -2581,11 +2581,11 @@ struct Engine::Impl {
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
           const bool has_explicit_chunk = (std::getenv("VX_PF_CHUNK") && std::atoi(std::getenv("VX_PF_CHUNK")) > 0);
           if (wddm_low_vram && !has_explicit_chunk && stage_layer_max > 0) {
-            // On <= 10 GiB Windows WDDM cards, keep S4's sub-chunk scratch compact (sub=1024) while preserving
-            // chunk >= 8192 (1-pass 5.5K/8K prefill) and double-buffered H2D overlap, so S4 does not absorb the
-            // raised WDDM headroom into sub=2048/4096 scratch and trigger WDDM paging or starve s3:grow.
+            // Optional opt-in cap (VX_WDDM_S4_SUB=1024) on 8 GiB Windows WDDM cards: shrinks deferred S4 sub-chunk
+            // scratch while preserving chunk >= 8192 + 2-buf H2D (default 0 = disabled to preserve 5.5K prefill speed).
             const char* env_wsub = std::getenv("VX_WDDM_S4_SUB");
-            const int wsub = (env_wsub && *env_wsub) ? std::atoi(env_wsub) : 1024;
+            const int raw_wsub = (env_wsub && *env_wsub) ? std::atoi(env_wsub) : 0;
+            const int wsub = raw_wsub > 0 ? std::clamp(raw_wsub, 256, 4096) : 0;
             if (wsub > 0 && pc.sub > wsub) {
               pc.sub = wsub;
               bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);

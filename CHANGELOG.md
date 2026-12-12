@@ -4,6 +4,27 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.2.0] - 2026-12-12
+
+### Ampere `sm_86` Prefill Throughput (+13–24% on 4K–16K, 6.02× on 1M Tight VRAM), 334× Vision LRU Cache, 4.17× HDD Load, Opt-in Async `ws_lend` & Community PRs (#4–#11)
+- **FITQ MoE Prefill Correctness & `sm_86` Occupancy (`src/arch/ampere/pf_fitq_imma_ampere.cuh`, `src/arch/ampere/arch_pf_ops_hook.cuh`, `src/kern/kv_q8.cuh`, #4, #6, `4a0a750`)**:
+  - Fixed P0 stale `order[]` / `inv_pos` race & OOB in FITQ MoE prefill (`0` tail race across `6/6` deterministic 16K 24-token runs) and added finite-value guards on `kvfp8_code` / KV scale computation (#4, `4a0a750`, thanks `@moamoa-code`).
+  - Packed `GuSmemLayout` for `FITQ_T2..T4` into `<= 50 KiB` shared memory (`static_assert` verified), doubling `sm_86` occupancy from `1 -> 2 CTAs/SM` and lifting RTX 3060 12 GB 4K prefill **`1,452.7 -> 1,642.7 tok/s` (+13.1%)** while reclaiming temporary workspace cleanly before growing (#6, thanks `@moamoa-code`).
+- **Prefill Q8_0 Coalesced Dequant, Auto QSA `BC=32`, Mid-VRAM cuBLAS Tier & Tight Long-Context (`>= 512K`) Chunking (`src/prefill/{tpep_pf_ops.{h,cu},pf_engine.cuh}`, `src/gpu/engine_pf_gemm.cu`, #5, #11, `4a0a750`)**:
+  - Added coalesced `Q8_0 -> FP16` prefill dequantization, auto QSA `BC=32` on 100 KiB SMEM (`sm_86`) with max-shared carveout hardening, and mid-VRAM cuBLAS Tier-1 (`416 MiB` IMMA headroom guard), lifting RTX 3060 4K **`+5.3%`** and 16K **`+10.4%`** (#5, thanks `@moamoa-code`).
+  - Clamped live VRAM `live_cap = cur_free - 144 MiB` *before* `pick_chunk_sub()` (avoiding lockstep `chunk`/`sub` halving under tight live VRAM) and added `{512, 1.38}` sub-chunk candidate + `sel_rows <= 64` + exact `idx_tc = false` (S1 v1) fallback on tight `>= 512K` budgets (`< 2.4 GB`), delivering **`6.02×` faster 1M prefill (`898 -> 5,411 tok/s`)** and `-52%` H2D traffic on 256K+DFlash2 with 4/4 Needle accuracy (#11, thanks `@moamoa-code`).
+- **Vision Embedding SHA-256 LRU Cache (`334×` Hit Speedup) & `--vision-max-tokens` CLI (`src/vision/vision_model.{h,cpp}`, `src/serve/{cli,gpu_backend}.cpp`, `src/core/env_registry.h`, `tests/vision_fixture.cpp`, #7, #10, `4a0a750`)**:
+  - Added thread-safe bounded SHA-256 LRU cache for `VisionEncoder` (`VX_VISION_CACHE_ENTRIES`, default `16`, `0..256`), cutting repeated image encoding **`11,887 -> 35.6 ms` (`334×`)**, hardened with raw `width×height` + actual `ran_cuda` cache keys (#7, `4a0a750`, thanks `@moamoa-code`).
+  - Added `--vision-max-tokens N` (`[4, 16384]`) on `vx serve` and `vx chat` with explicit CLI > `VX_VISION_MAX_PIXELS` precedence, `< 64`-token lower-bound support, upfront validation, and unit tests (#10, thanks `@moamoa-code`).
+- **HDD Sequential Tensor-Pass Load (`4.17×`), Explicit `--load-threads` & Opt-in 8 GiB WDDM / Async `ws_lend` Tuning (`src/offload/{market_dyn.{h,cpp},moe_stage_{host,numa,window}.cuh,engine_track.cuh}`, `src/gpu/engine{,_impl.cuh}.h`, `src/prefill/pf_engine.cuh`, `tests/close_fixture.cpp`, #8, #9)**:
+  - Fixed `--load-threads` propagation via explicit `gpu::Config::load_threads_explicit` across all CLI/serve/spec/tier entrypoints and added layer-wise sequential `gate`/`up`/`down` tensor-pass copy (`VX_HDD_SEQ_LOAD=1`, isolated dedicated loader thread with full multi-NUMA 3-pass first-touch), accelerating single-threaded HDD loads up to **`4.17×`** (#9, thanks `@caffentrager`).
+  - Added opt-in 8 GiB (`<= 9 GB`) Windows WDDM tuning (`VX_WDDM_S4_SUB`, default `0`; `VX_WDDM_GROW_FLOOR_MB`, default `1050`) wired consistently through deferred reservation and `pf_executor()` (#9, thanks `@caffentrager`).
+  - Added opt-in progressive async multi-wave `ws_lend` H2D fill (`VX_WS_LEND_ASYNC`, default `0`; `VX_WS_LEND_WAVE_MB`, default `128`) cutting post-prefill TTFT by `-121 ms` to `-189 ms` (and `+7.2%` end-to-end on 2.3K -> 16-tok short replies) while keeping startup lend full-sync and full lifecycle/UAF/drain/`free_after`/S5-tier/mixed-quant/startup-trial safety + unit tests (#8, thanks `@moamoa-code`).
+- **Release CI & Benchmark Checksums (`.github/workflows/release.yml`, `benchmarks/prompts/SHA256SUMS.txt`, `4a0a750`, `073c043`)**:
+  - Reduced dual-arch Linux CUDA release workflow concurrency to `-DVX_NVCC_THREADS=1 -j 2` to prevent 16 GB runner OOM during `sm_80+sm_86` compilation, and synced `sparkdash_ko/*_c16.json` checksums in `SHA256SUMS.txt`.
+
+---
+
 ## [0.1.9] - 2026-12-12
 
 ### Native Qwen4 Vision / Multimodal Encoding (`mmproj` 27L ViT + 3D Interleaved M-RoPE), OpenAI/Ollama API Parity (`logprobs`, `echo`, Streaming `tool_calls`, `/metrics`) & Multi-GPU/FITQ Backports

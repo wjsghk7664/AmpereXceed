@@ -14,6 +14,7 @@
 //
 // Strictly gated to Mode::Default + --opt-in pf_hi (non-hilo, non-reproducible); Mode::Exact & Mode::Reproducible untouched.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -377,14 +378,16 @@ struct alignas(16) GuSmemLayout {
   static constexpr int W_STRIDE = fitq_w_stride_u32<BB>();
   uint32_t w[2][8][16][W_STRIDE];
   uint32_t q[8][128];
-  float h[kNTile][129];           // FP32 gate stash after pass 0, then SiLU(g)*u for FWHT128 epilogue
-  int32_t x_qs[kNTile][36];       // 16B-aligned rows (36 u32 = 144 B) + 0-bank-conflict LDS.32 for m16n8k32
+  __nv_bfloat16 h[kNTile][128];   // BF16 gate stash (exact FP32 exponent range) -> <=50.1 KiB = 2 CTAs/SM on sm_86
+  int32_t x_qs[kNTile][32];       // 16B-aligned XOR-swizzled rows (0 bank conflicts, saves 1 KiB SMEM)
   float x_sc[kNTile];
   float x_sum[kNTile];
   uint8_t lead[2][8][16];
-  int32_t tok[kNTile];
+  int16_t tok[kNTile];
   int s_work;
 };
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3>) <= 50176, "GuSmemLayout<T3> must fit 2 CTAs/SM on sm_86 (100 KiB)");
+static_assert(sizeof(GuSmemLayout<quant::fitq::kFITQ_T3P5>) <= 50176, "GuSmemLayout<T3P5> must fit 2 CTAs/SM on sm_86 (100 KiB)");
 
 template <int FTYPE>
 struct alignas(16) DnSmemLayout {
@@ -456,9 +459,9 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     if (tid < kNTile) {
       if (tid < ntok) {
         const int cell = __ldg(order + pos_start + tid);
-        sm.tok[tid] = (cell >= 0) ? (cell / k_keep) : -1;
+        sm.tok[tid] = static_cast<int16_t>((cell >= 0) ? (cell / k_keep) : -1);
       } else {
-        sm.tok[tid] = -1;
+        sm.tok[tid] = static_cast<int16_t>(-1);
       }
     }
     __syncthreads();
@@ -478,9 +481,10 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
       for (int u = 0; u < 2; ++u) {
         const int r = g8 + 32 * u;
         const int tok = sm.tok[r];
+        const int sw_l8 = l8 ^ (r & 7);
         if (tok >= 0) {
           const PfFitqAct128* ax = xq + static_cast<int64_t>(tok) * nb_h + blk;
-          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[r]) + l8,
+          vx::gpu::cp_async_cg_16B(reinterpret_cast<uint4*>(sm.x_qs[r]) + sw_l8,
                                    reinterpret_cast<const uint4*>(ax->qs) + l8);
           if (l8 == 0) {
             const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
@@ -488,7 +492,7 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
             sm.x_sum[r] = ss.y;
           }
         } else {
-          reinterpret_cast<uint4*>(sm.x_qs[r])[l8] = make_uint4(0u, 0u, 0u, 0u);
+          reinterpret_cast<uint4*>(sm.x_qs[r])[sw_l8] = make_uint4(0u, 0u, 0u, 0u);
           if (l8 == 0) {
             sm.x_sc[r] = 0.0f;
             sm.x_sum[r] = 0.0f;
@@ -547,11 +551,14 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
           __syncwarp();
           const int k0 = 8 * s32 + t_id;
           const int k1 = k0 + 4;
+          const int sw_k = (g_id & 7) << 2;
+          const int k0_sw = k0 ^ sw_k;
+          const int k1_sw = k1 ^ sw_k;
 #pragma unroll
           for (int nt = 0; nt < kNTiles8; ++nt) {
             const int col_g = 8 * nt + g_id;
-            const int32_t b0 = sm.x_qs[col_g][k0];
-            const int32_t b1 = sm.x_qs[col_g][k1];
+            const int32_t b0 = sm.x_qs[col_g][k0_sw];
+            const int32_t b1 = sm.x_qs[col_g][k1_sw];
             vx::gpu::mma_m16n8k32_s32_u8_s8(id[nt][0], id[nt][1], id[nt][2], id[nt][3], a0, a1, a2, a3, b0, b1);
           }
         }
@@ -588,12 +595,12 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
           const int c0 = 8 * nt + 2 * t_id;
           const int c1 = c0 + 1;
           if (c0 < ntok) {
-            sm.h[c0][r_lo] = acc[nt][0];
-            sm.h[c0][r_hi] = acc[nt][2];
+            sm.h[c0][r_lo] = __float2bfloat16(acc[nt][0]);
+            sm.h[c0][r_hi] = __float2bfloat16(acc[nt][2]);
           }
           if (c1 < ntok) {
-            sm.h[c1][r_lo] = acc[nt][1];
-            sm.h[c1][r_hi] = acc[nt][3];
+            sm.h[c1][r_lo] = __float2bfloat16(acc[nt][1]);
+            sm.h[c1][r_hi] = __float2bfloat16(acc[nt][3]);
           }
         }
         __syncthreads();
@@ -603,16 +610,16 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
           const int c0 = 8 * nt + 2 * t_id;
           const int c1 = c0 + 1;
           if (c0 < ntok) {
-            const float g0 = sm.h[c0][r_lo];
-            const float g2 = sm.h[c0][r_hi];
-            sm.h[c0][r_lo] = __fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0];
-            sm.h[c0][r_hi] = __fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2];
+            const float g0 = __bfloat162float(sm.h[c0][r_lo]);
+            const float g2 = __bfloat162float(sm.h[c0][r_hi]);
+            sm.h[c0][r_lo] = __float2bfloat16(__fdividef(g0, 1.0f + __expf(-g0)) * acc[nt][0]);
+            sm.h[c0][r_hi] = __float2bfloat16(__fdividef(g2, 1.0f + __expf(-g2)) * acc[nt][2]);
           }
           if (c1 < ntok) {
-            const float g1 = sm.h[c1][r_lo];
-            const float g3 = sm.h[c1][r_hi];
-            sm.h[c1][r_lo] = __fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1];
-            sm.h[c1][r_hi] = __fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3];
+            const float g1 = __bfloat162float(sm.h[c1][r_lo]);
+            const float g3 = __bfloat162float(sm.h[c1][r_hi]);
+            sm.h[c1][r_lo] = __float2bfloat16(__fdividef(g1, 1.0f + __expf(-g1)) * acc[nt][1]);
+            sm.h[c1][r_hi] = __float2bfloat16(__fdividef(g3, 1.0f + __expf(-g3)) * acc[nt][3]);
           }
         }
       }
@@ -623,8 +630,9 @@ __global__ void __launch_bounds__(256, 2) pf_fitq_imma_gu_fused_kernel(
     for (int u = 0; u < 8; ++u) {
       const int t = warp + 8 * u;
       if (t < ntok) {
-        const float* hr = sm.h[t] + lane * 4;
-        quant_act128_reg(hr[0], hr[1], hr[2], hr[3], lane,
+        const __nv_bfloat16* hr = sm.h[t] + lane * 4;
+        quant_act128_reg(__bfloat162float(hr[0]), __bfloat162float(hr[1]),
+                         __bfloat162float(hr[2]), __bfloat162float(hr[3]), lane,
                          hq + static_cast<int64_t>(pos_start + t) * nb_ff + b128);
       }
     }
@@ -856,6 +864,7 @@ inline bool env_enabled(int dev = 0) {
 }
 
 inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int n_f, int npos, int cells) {
+  if (n_f > 32767) return false;
   const size_t xq_need = static_cast<size_t>(n_f) * static_cast<size_t>(H >> 7);
   const size_t hq_need = static_cast<size_t>(npos) * static_cast<size_t>(ff >> 7);
   const size_t y_need = static_cast<size_t>(npos) * static_cast<size_t>(H);
@@ -874,17 +883,30 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
     }
   }
   size_t add_b = 0;
-  if (S.xq_cap < xq_need) add_b += xq_need * sizeof(PfFitqAct128);
-  if (S.hq_cap < hq_need) add_b += hq_need * sizeof(PfFitqAct128);
-  if (S.y_cap < y_need) add_b += y_need * sizeof(__half);
-  if (S.inv_cap < inv_need) add_b += inv_need * sizeof(int32_t);
-  if (S.chunks_cap < ch_need) add_b += static_cast<size_t>(ch_need) * sizeof(PfImmaChunk);
+  size_t reclaim_b = 0;
+  if (S.xq_cap < xq_need) { add_b += xq_need * sizeof(PfFitqAct128); reclaim_b += S.xq_cap * sizeof(PfFitqAct128); }
+  if (S.hq_cap < hq_need) { add_b += hq_need * sizeof(PfFitqAct128); reclaim_b += S.hq_cap * sizeof(PfFitqAct128); }
+  if (S.y_cap < y_need) { add_b += y_need * sizeof(__half); reclaim_b += S.y_cap * sizeof(__half); }
+  if (S.inv_cap < inv_need) { add_b += inv_need * sizeof(int32_t); reclaim_b += S.inv_cap * sizeof(int32_t); }
+  if (S.chunks_cap < ch_need) { add_b += static_cast<size_t>(ch_need) * sizeof(PfImmaChunk); reclaim_b += static_cast<size_t>(S.chunks_cap) * sizeof(PfImmaChunk); }
 
   if (add_b > 0) {
+    constexpr size_t kGuardB = (24ULL << 20);
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < add_b + (64ULL << 20)) {
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b + reclaim_b < add_b + kGuardB) {
       (void)cudaGetLastError();
       return false;
+    }
+    if (free_b < add_b + kGuardB && reclaim_b > 0) {
+      (void)cudaDeviceSynchronize();
+      auto drop = [](auto*& ptr, auto& cap, auto need) {
+        if (cap < need && ptr) { (void)cudaFree(ptr); ptr = nullptr; cap = 0; }
+      };
+      drop(S.xq, S.xq_cap, xq_need);
+      drop(S.hq, S.hq_cap, hq_need);
+      drop(S.y_f16, S.y_cap, y_need);
+      drop(S.inv_pos, S.inv_cap, inv_need);
+      drop(S.chunks, S.chunks_cap, ch_need);
     }
     auto grow = [&](auto*& ptr, auto& cap, auto need) -> bool {
       if (cap >= need) return true;
@@ -915,6 +937,7 @@ inline void ensure_dyn_smem(Fn fn, size_t bytes) {
   (void)cudaGetDevice(&dev);
   if (dev < 0 || dev >= 64) dev = 0;
   if (configured[dev].load(std::memory_order_acquire) < bytes) {
+    (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     if (bytes > 49152) {
       (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
     }

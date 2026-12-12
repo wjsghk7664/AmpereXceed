@@ -316,13 +316,24 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_imma_quant_x_tok_kernel(
   }
 }
 
-// Step 1b: Build inv_pos[cell] = pos map in 1 coalesced pass (~4 us at 4K).
-__global__ void __launch_bounds__(256) pf_fitq_imma_build_inv_pos_kernel(
-    const int32_t* __restrict__ order, int npos, int32_t* __restrict__ inv_pos) {
-  const int pos = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (pos >= npos) return;
-  const int cell = order[pos];
-  if (cell >= 0) inv_pos[cell] = pos;
+// Step 1b: Build inv_pos[cell] = pos strictly from emitted valid chunks (guarantees pos < actual_npos,
+// ptr != 0, and cell in [0, cells), preventing stale order[] tail races and OOB heap writes).
+__global__ void __launch_bounds__(256) pf_fitq_imma_build_inv_pos_from_chunks_kernel(
+    const PfImmaChunk* __restrict__ chunks, const int32_t* __restrict__ meta,
+    const int32_t* __restrict__ order, int cells, int32_t* __restrict__ inv_pos) {
+  const int n_chunks = meta[0];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int stride = static_cast<int>(gridDim.x) * 8;
+  for (int cid = static_cast<int>(blockIdx.x) * 8 + warp; cid < n_chunks; cid += stride) {
+    const PfImmaChunk ch = chunks[cid];
+    for (int t = lane; t < ch.ntok; t += 32) {
+      const int pos = ch.pos_start + t;
+      const int cell = order[pos];
+      if (cell >= 0 && cell < cells) inv_pos[cell] = pos;
+    }
+  }
 }
 
 // Step 2: 100% GPU-driven chunk builder (0 cudaStreamSynchronize!). Splits each active expert's tokens into N<=64 chunks

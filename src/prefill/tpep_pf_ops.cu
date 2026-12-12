@@ -4249,15 +4249,17 @@ static PfFitqCublasMoeDev g_fitq_moe_dev[64];
 
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
     const float* __restrict__ raw_x, int64_t raw_ldx,
-    const int32_t* __restrict__ order, int npos, int H, int k_keep,
+    const int32_t* __restrict__ order, const int32_t* __restrict__ n_tiles,
+    int npos, int cells, int H, int k_keep,
     __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int lim = n_tiles ? min(npos, n_tiles[1]) : npos;
   const int pos = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (pos >= npos) return;
+  if (pos >= lim) return;
   const int cell = order[pos];
-  if (cell < 0) return;
+  if (cell < 0 || cell >= cells) return;
   if (lane == 0) inv_pos[cell] = pos;
   const int tok = cell / k_keep;
   const float* src = raw_x + static_cast<int64_t>(tok) * raw_ldx;
@@ -4490,12 +4492,13 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
 
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     const __half* __restrict__ gu_f16, const int32_t* __restrict__ order,
-    int npos, int ff, __half* __restrict__ h_f16) {
+    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int lim = n_tiles ? min(npos, n_tiles[1]) : npos;
   const int pos = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (pos >= npos || order[pos] < 0) return;
+  if (pos >= lim || order[pos] < 0) return;
   const __half* g_row = gu_f16 + static_cast<int64_t>(pos) * (2 * ff);
   const __half* u_row = g_row + ff;
   __half* h_row = h_f16 + static_cast<int64_t>(pos) * ff;
@@ -5153,6 +5156,7 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
 bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const float* raw_x, int64_t raw_ldx,
                                    const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
+                                   const int32_t* n_tiles,
                                    const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                                    int n_f, int n_local, int H, int ff, int k_keep, int npos,
                                    unsigned int* d_flags, cudaStream_t s) {
@@ -5166,10 +5170,10 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       VX_CK(cudaMemsetAsync(SI.inv_pos, 0xFF, static_cast<size_t>(cells) * sizeof(int32_t), s));
       vx::arch::ampere_pf_imma::pf_fitq_imma_quant_x_tok_kernel<<<static_cast<unsigned>((n_f + 7) / 8), 256, 0, s>>>(
           raw_x, raw_ldx, n_f, H, SI.xq);
-      vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_kernel<<<static_cast<unsigned>((npos + 255) / 256), 256, 0, s>>>(
-          order, npos, SI.inv_pos);
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_chunks_kernel<<<1, 256, 0, s>>>(
           fill_cnt, off, eptr, ep_lo, n_local, SI.chunks_cap, SI.chunks, SI.meta, d_flags);
+      vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
+          SI.chunks, SI.meta, order, cells, SI.inv_pos);
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       vx::arch::ampere_pf_imma::launch_gu_fused(
           t_gu, grid_gu, s, SI.chunks, SI.meta, SI.xq, order, k_keep, slab_gu, gu_row, H, ff, SI.hq);
@@ -5198,7 +5202,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.h_off, off, static_cast<size_t>(n_local) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   VX_CK(cudaMemcpyAsync(S.h_eptr, eptr + ep_lo, static_cast<size_t>(n_local) * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
   pf_fitq_cublas_gather_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      raw_x, raw_ldx, order, npos, H, k_keep, S.x_f16, S.inv_pos);
+      raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
   VX_CK(cudaStreamSynchronize(s));
 
   int n_act = 0;
@@ -5278,7 +5282,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 
   // Step 4: Fused SiLU(gate)*up + block-128 FWHT rotation -> h_f16
   pf_fitq_cublas_silu_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      reinterpret_cast<const __half*>(S.gu_f32), order, npos, ff, S.h_f16);
+      reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
 
   // Step 5: Dequant down -> FP16 (already overlapped on aux_stream if overlap_dn) + Grouped FP16 Tensor Core GEMM -> y_f16
   int g = 0;

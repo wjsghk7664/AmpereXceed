@@ -75,6 +75,7 @@ class VisionEncoder {
                                              int expected_llm_hidden = 0);
 
   const VisionConfig& config() const { return cfg_; }
+  void set_default_max_pixels(int64_t px);
   const std::string& source_path() const { return source_path_; }
   std::string summary() const { return format_vision_summary(cfg_, source_path_); }
   VisionCacheStats cache_stats() const;
@@ -103,6 +104,7 @@ class VisionEncoder {
 
  private:
   VisionConfig cfg_;
+  bool max_pixels_explicit_ = false;
   std::string source_path_;
 
   std::vector<uint16_t> patch_w_;      // [H, patch_dim] FP16 (W0 + W1 for still images)

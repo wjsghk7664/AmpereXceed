@@ -193,15 +193,16 @@ void cpu_layernorm(const float* x, const float* w, const float* b,
   });
 }
 
-int64_t resolve_max_pixels(int64_t override_val, int64_t default_val) {
+int64_t resolve_max_pixels(int64_t override_val, int64_t default_val, int64_t min_pixels, bool explicit_default) {
+  const int64_t lo = std::clamp<int64_t>(min_pixels, 256, 65536);
   int64_t mp = override_val > 0 ? override_val : default_val;
-  if (override_val <= 0) {
+  if (override_val <= 0 && !explicit_default) {
     if (const auto env = platform::env_utf8("VX_VISION_MAX_PIXELS"); env && !env->empty()) {
       const long long v = std::atoll(env->c_str());
       if (v >= 65536 && v <= 16777216) mp = static_cast<int64_t>(v);
     }
   }
-  return std::clamp<int64_t>(mp, 65536, 16777216);
+  return std::clamp<int64_t>(mp, lo, 16777216);
 }
 
 }  // namespace
@@ -829,6 +830,17 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
   return span;
 }
 
+void VisionEncoder::set_default_max_pixels(int64_t px) {
+  const int64_t factor = static_cast<int64_t>(std::max(1, cfg_.patch_size)) *
+                         static_cast<int64_t>(std::max(1, cfg_.spatial_merge_size));
+  const int64_t min_allowed = std::max<int64_t>(256, 4 * factor * factor);
+  const int64_t clamped = std::clamp<int64_t>(px, min_allowed, 16777216);
+  cfg_.default_max_pixels = clamped;
+  if (clamped < cfg_.min_pixels) cfg_.min_pixels = clamped;
+  max_pixels_explicit_ = true;
+  clear_cache();
+}
+
 VisionSpan VisionEncoder::encode_image(const RgbImage& img,
                                        const std::string& digest_hex,
                                        int64_t max_pixels_override,
@@ -837,7 +849,7 @@ VisionSpan VisionEncoder::encode_image(const RgbImage& img,
       img.rgb.size() != static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 3u) {
     fail("vision: invalid RgbImage {}x{} ({} bytes)", img.width, img.height, img.rgb.size());
   }
-  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels);
+  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels, cfg_.min_pixels, max_pixels_explicit_);
   const std::string hex = digest_hex.empty() ? sha256_hex_bytes(img.rgb.data(), img.rgb.size()) : digest_hex;
   const char req_tag = (cuda_device >= 0 && get_cuda_vision_forward() != nullptr) ? 'g' : 'c';
   const char* pfx = digest_hex.empty() ? "r" : "ri";
@@ -855,7 +867,7 @@ VisionSpan VisionEncoder::encode_bytes(const uint8_t* data,
                                        size_t len,
                                        int64_t max_pixels_override,
                                        int cuda_device) const {
-  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels);
+  const int64_t max_px = resolve_max_pixels(max_pixels_override, cfg_.default_max_pixels, cfg_.min_pixels, max_pixels_explicit_);
   const std::string hex = sha256_hex_bytes(data, len);
   const char req_tag = (cuda_device >= 0 && get_cuda_vision_forward() != nullptr) ? 'g' : 'c';
   const std::string key = std::format("b:{}:{}:{}", req_tag, hex, max_px);

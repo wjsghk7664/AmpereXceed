@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -470,6 +471,35 @@ void test_vit_encoder_and_serving() {
 
     enc->clear_cache();
     check(enc->cache_stats().entries == 0, "clear_cache empties LRU entries");
+  }
+
+  // 1c. set_default_max_pixels (--vision-max-tokens): explicit CLI budget beats VX_VISION_MAX_PIXELS
+  // and honors small budgets (< 64 tokens) without silently clamping up to 65536 px.
+  {
+    const auto enc_lim = vx::vision::VisionEncoder::load(mf, tmp.string(), 48);
+    const int64_t factor = static_cast<int64_t>(enc_lim->config().patch_size) * enc_lim->config().spatial_merge_size;
+    // Set VX_VISION_MAX_PIXELS to a large value, then apply explicit 16-token budget via set_default_max_pixels
+#if defined(_WIN32)
+    _putenv_s("VX_VISION_MAX_PIXELS", "1003520");
+#else
+    setenv("VX_VISION_MAX_PIXELS", "1003520", 1);
+#endif
+    struct EnvReset {
+      ~EnvReset() {
+#if defined(_WIN32)
+        _putenv_s("VX_VISION_MAX_PIXELS", "");
+#else
+        unsetenv("VX_VISION_MAX_PIXELS");
+#endif
+      }
+    } env_reset;
+    enc_lim->set_default_max_pixels(16 * factor * factor);
+    const auto bmp_big = make_bmp_rgb(64, 64, 180, 90, 45, true);
+    const auto sp_small = enc_lim->encode_bytes(bmp_big.data(), bmp_big.size(), -1, /*cuda_device=*/-1);
+    check(sp_small.n_tokens == 16, "explicit --vision-max-tokens=16 beats VX_VISION_MAX_PIXELS and is not clamped up to 64");
+    enc_lim->set_default_max_pixels(64 * factor * factor);
+    const auto sp_med = enc_lim->encode_bytes(bmp_big.data(), bmp_big.size(), -1, /*cuda_device=*/-1);
+    check(sp_med.n_tokens == 64, "explicit --vision-max-tokens=64 produces 64 tokens for 64x64 tiny-ViT image");
   }
 
   // 2. End-to-end OpenAI multimodal /v1/chat/completions + anti-injection + prefix-cache isolation + Ollama /api/chat + /api/show

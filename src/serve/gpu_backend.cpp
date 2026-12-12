@@ -1608,6 +1608,12 @@ class GpuBackend final : public Backend {
     notes += draft_policy_note;
     // Vision encoder (mmproj-*.gguf or embedded v.* tensors in main GGUF)
     {
+      int explicit_vis_max_tok = 0;
+      if (o.count("vision-max-tokens")) {
+        explicit_vis_max_tok = parse_strict_int(get(o, "vision-max-tokens", "1024"), "--vision-max-tokens");
+        if (explicit_vis_max_tok < 4 || explicit_vis_max_tok > 16384)
+          fail("--vision-max-tokens {}: expected in [4, 16384]", explicit_vis_max_tok);
+      }
       const std::string explicit_mmproj = get(o, "mmproj", "");
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
       if (!explicit_mmproj.empty() &&
@@ -1621,6 +1627,11 @@ class GpuBackend final : public Backend {
           vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);
         }
         if (vision_enc_) {
+          if (explicit_vis_max_tok > 0) {
+            const int64_t patch_px = static_cast<int64_t>(vision_enc_->config().patch_size) *
+                                     static_cast<int64_t>(vision_enc_->config().spatial_merge_size);
+            vision_enc_->set_default_max_pixels(static_cast<int64_t>(explicit_vis_max_tok) * patch_px * patch_px);
+          }
           info_.has_vision = true;
           info_.vision_device = (pp && !pp->config().stages.empty()) ? pp->config().stages[0].device : c.device;
           notes += vision_enc_->summary() + "\n";

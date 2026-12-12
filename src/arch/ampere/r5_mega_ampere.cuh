@@ -2122,6 +2122,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
   const exec::Row row = p->rows[0];
   const exec::RequestSlot rs = p->slots[row.req];
   const int pos = row.pos;
+  const int rdelta = (p->P.slot_rope_delta != nullptr) ? p->P.slot_rope_delta[row.req] : 0;
 
   for (int b = bid; b < total_b; b += nblk) {
     if (b < d.q_heads) {
@@ -2129,7 +2130,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       sm->prep.x[tid + 128] = p->qg[b * 512 + tid + 128];
       __syncthreads();
       r5_qsa_rmsnorm256(sm->prep.x, p->q_norm, d.eps, sm->prep.sh, tid);
-      r5_qsa_rope128(sm->prep.x, d.rot, pos, p->inv_freq, p->fast_fp32, tid);
+      r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
       p->q_out[b * 256 + tid] = sm->prep.x[tid];
       p->q_out[b * 256 + tid + 128] = sm->prep.x[tid + 128];
     } else if (b < d.q_heads + d.kv_heads) {
@@ -2138,7 +2139,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       sm->prep.x[tid + 128] = p->kb[j * 256 + tid + 128];
       __syncthreads();
       r5_qsa_rmsnorm256(sm->prep.x, p->k_norm, d.eps, sm->prep.sh, tid);
-      r5_qsa_rope128(sm->prep.x, d.rot, pos, p->inv_freq, p->fast_fp32, tid);
+      r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
       const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + pos / d.page]);
       const int64_t k = vx::kern::kv_index(d, p->P, p->ql, page_id, pos % d.page, j);
       if constexpr (vx::kern::KvTypes<KM>::is_int8) {
@@ -2160,7 +2161,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       sm->prep.x[tid] = p->iqb[h * 128 + tid];
       __syncthreads();
       r5_qsa_rmsnorm128(sm->prep.x, p->iq_norm, d.eps, sm->prep.sh, tid);
-      r5_qsa_rope128(sm->prep.x, d.rot, pos, p->inv_freq, p->fast_fp32, tid);
+      r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
       p->iq_out[h * 128 + tid] = sm->prep.x[tid];
     } else {
       float* ring = p->P.raw_keys + (static_cast<int64_t>(rs.state) * p->P.n_qsa + p->ql) * 4 * 128;
@@ -2173,7 +2174,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
         __syncthreads();
         r5_qsa_rmsnorm128(sm->prep.x, p->ik_norm, d.eps, sm->prep.sh, tid);
         const int start = pos - 3;
-        r5_qsa_rope128(sm->prep.x, d.rot, start, p->inv_freq, p->fast_fp32, tid);
+        r5_qsa_rope128(sm->prep.x, d.rot, start + rdelta, p->inv_freq, p->fast_fp32, tid);
         const int blk = pos >> 2;
         const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + start / d.page]);
         const int per_page = d.page >> 2;

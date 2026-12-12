@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build tools
         run: |
@@ -58,34 +58,33 @@ jobs:
             amperexceed-*-linux-x86_64-host.sha256
 
   build-ampere:
-    name: Build Ampere sm_80+sm_86 Tarball (Linux x86_64, CUDA 12.9)
+    name: Build Ampere sm_80+sm_86 CUDA 12.9 Tarball (Linux x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install CUDA 12.9 Toolkit & Ninja
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build wget gnupg
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-profiler-api-12-9
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++ python3
 
       - name: Configure & Build (Ampere sm_80+sm_86, WERROR)
-        env:
-          PATH: /usr/local/cuda-12.9/bin:${{ env.PATH }}
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-ampere -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DVX_CUDA=ON \
             -DCX_CUDA_ARCH="80-real;86-real" \
+            -DVX_NVCC_THREADS=2 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
-          cmake --build build-ampere -j
+          cmake --build build-ampere -j 4
           ctest --test-dir build-ampere --output-on-failure
 
       - name: Package Ampere Tarball

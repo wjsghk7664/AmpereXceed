@@ -163,6 +163,12 @@ struct Conv {
   bool chat = true;
   std::string reason = "stop";
   std::map<int, std::pair<std::string, std::string>> pending_tcs;  // index -> (name, accumulated JSON args)
+  json pending_lp = nullptr;
+
+  static json extract_lp(const json& ch) {
+    if (!ch.contains("logprobs") || ch["logprobs"].is_null()) return nullptr;
+    return ch["logprobs"].contains("content") ? ch["logprobs"]["content"] : ch["logprobs"];
+  }
 
   json drain_pending_tcs() {
     json out = json::array();
@@ -196,6 +202,10 @@ struct Conv {
       } else {
         out["response"] = "";
       }
+      if (!pending_lp.is_null()) {
+        out["logprobs"] = std::move(pending_lp);
+        pending_lp = nullptr;
+      }
       final_fields(out, c["usage"], reason);
       return dumps(out);
     }
@@ -203,11 +213,14 @@ struct Conv {
     const json& ch = c["choices"][0];
     if (!ch["finish_reason"].is_null()) {
       reason = ch["finish_reason"].get<std::string>();
+      const json lp = extract_lp(ch);
       if (chat && !pending_tcs.empty()) {
         out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", drain_pending_tcs()}};
+        if (!lp.is_null()) out["logprobs"] = lp;
         out["done"] = false;
         return dumps(out);
       }
+      if (!lp.is_null()) pending_lp = lp;
       return "";  // the usage chunk that follows carries the final line
     }
     if (chat) {

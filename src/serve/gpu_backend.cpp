@@ -51,6 +51,7 @@
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
 #include "spec/spec_engine.h"
@@ -904,56 +905,17 @@ class GpuBackend final : public Backend {
         !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
         c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     sc.allow_dflash2 = allow_d2_env;
-    const bool d2_model_on = allow_d2_env && [] { const char* s = std::getenv("VX_DFLASH2_MODEL"); return s && *s; }();
-    const bool d2_is_dmtp_dir = [&]() -> bool {
-      if (!d2_model_on) return false;
-      const char* md = std::getenv("VX_DFLASH2_MODEL");
-      if (!md || !*md) return false;
-      namespace fs = std::filesystem;
-      std::error_code ec;
-      const fs::path p = utf8_path(md);
-      if (fs::exists(p / "metrics_dmtp.json", ec)) return true;
-      // Match dflash2_engine.cuh: check safetensors header directly for the DMTP prefix conditioner weight.
-      {
-        std::ifstream sf_in(p / "model.safetensors", std::ios::binary);
-        if (sf_in) {
-          uint64_t hdr_len = 0;
-          if (sf_in.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len)) && hdr_len > 0 && hdr_len <= (16ULL << 20)) {
-            const size_t nread = static_cast<size_t>(std::min<uint64_t>(hdr_len, 1ULL << 20));
-            std::string shdr(nread, '\0');
-            if (sf_in.read(shdr.data(), static_cast<std::streamsize>(nread))) {
-              return shdr.find("mtp_prefix_conditioner.linear_fc.weight") != std::string::npos;
-            }
-          }
-        }
-      }
-      std::ifstream cfg_in(p / "config.json");
-      if (cfg_in) {
-        std::string jtxt((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
-        auto json_bool_true = [&](std::string_view key) -> bool {
-          const size_t pos = jtxt.find(key);
-          if (pos == std::string::npos) return false;
-          const size_t col = jtxt.find(':', pos + key.size());
-          if (col == std::string::npos) return false;
-          const size_t tpos = jtxt.find("true", col + 1);
-          const size_t cpos = jtxt.find_first_of(",}", col + 1);
-          return tpos != std::string::npos && (cpos == std::string::npos || tpos < cpos);
-        };
-        if (json_bool_true("\"has_mtp_prefix_conditioner\"") || json_bool_true("\"mtp_prefix\"") ||
-            json_bool_true("\"mtp_t1_fusion\"") || jtxt.find("DMTPT1") != std::string::npos ||
-            jtxt.find("qwen4_dmtp") != std::string::npos) {
-          return true;
-        }
-      }
-      return false;
-    }();
+    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+    bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
+    const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
     const bool d2_hybrid_mtp = [&] {
       const char* s = std::getenv("VX_DFLASH2_HYBRID_MTP");
       if (s && *s) return std::atoi(s) > 0;
       return d2_is_dmtp_dir;
     }();
     const bool d2_can_attach_topology = !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
-    const bool d2_standalone = d2_model_on && !d2_hybrid_mtp && d2_can_attach_topology;
+    const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
+    const bool s3_disabled = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end();
     const int dflt_spec_rows =
         (!o.count("max-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? std::max(8, c.max_rows)
@@ -1203,27 +1165,47 @@ class GpuBackend final : public Backend {
         }
       }
     }
-    if (d2_model_on && !has_multi_stages && !o.count("expert-vram-gb")) {
-      std::string& s3_opt = c.track_opts["s3"];
+    if (d2_model_on && d2_is_dmtp_dir && sc.drafter.empty()) {
+      d2_model_on = false;
+      sc.allow_dflash2 = false;
+    }
+    if (d2_model_on && spec::dflash2::live_enabled() && !s3_disabled && !has_multi_stages && !o.count("expert-vram-gb")) {
+      const auto env_s3 = platform::env_utf8("VX_S3");
+      const bool env_has_res_ex = (env_s3 && env_s3->find("reserve_extra_mb=") != std::string::npos);
+      const bool env_has_res_gb = (env_s3 && env_s3->find("reserve_gb=") != std::string::npos);
       const char* q4e = std::getenv("VX_DFLASH2_Q4");
       const int d2_res_mb = (q4e && std::atoi(q4e) > 0) ? 1500 : 1800;
-      if (s3_opt.find("reserve_extra_mb=") == std::string::npos) {
-        if (!s3_opt.empty()) s3_opt.push_back(';');
-        s3_opt += std::format("reserve_extra_mb={}", d2_res_mb);
+      auto append_s3 = [&](const std::string& kv) {
+        auto it = c.track_opts.find("s3");
+        if (it == c.track_opts.end()) {
+          c.track_opts["s3"] = "+" + kv;
+        } else {
+          std::string& s3_opt = it->second;
+          if (!s3_opt.empty() && s3_opt != "+") s3_opt.push_back(';');
+          s3_opt += kv;
+        }
+      };
+      auto has_s3_key = [&](const char* key, bool in_env) -> bool {
+        auto it = c.track_opts.find("s3");
+        if (it == c.track_opts.end()) return in_env;
+        const std::string& s3_opt = it->second;
+        return (s3_opt.find(key) != std::string::npos) || (!s3_opt.empty() && s3_opt[0] == '+' && in_env);
+      };
+      if (!has_s3_key("reserve_extra_mb=", env_has_res_ex)) {
+        append_s3(std::format("reserve_extra_mb={}", d2_res_mb));
       }
       // On <=13.5 GB GPUs, S3 clamps reserve_extra_mb to 120 MB during prepare(), so DFlash2/DMTP
       // allocations made after S3::prepare() would otherwise eat into the deferred S4 workspace
       // and WDDM non-paging headroom. Add DFlash2's footprint directly to s3:reserve_gb after
       // resolve_kv_budget() so c.prefill_allowed is final.
       if (card_tier_vram > 0 && card_tier_vram <= 13'500'000'000ULL &&
-          s3_opt.find("reserve_gb=") == std::string::npos) {
+          !has_s3_key("reserve_gb=", env_has_res_gb)) {
         const double s4_base_gb =
             c.prefill_allowed
                 ? (c.prefill_workspace_bytes >= 0 ? static_cast<double>(c.prefill_workspace_bytes) / 1e9 : 2.60)
                 : 0.0;
         const double d2_res_gb = static_cast<double>(d2_res_mb) / 1000.0;
-        if (!s3_opt.empty()) s3_opt.push_back(';');
-        s3_opt += std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb);
+        append_s3(std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb));
       }
     }
     sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");
@@ -1468,15 +1450,19 @@ class GpuBackend final : public Backend {
         const int tpep_d = (env_tpep_d && *env_tpep_d) ? std::atoi(env_tpep_d) : 7;
         const char* env_tpep_c = std::getenv("VX_TPEP_AUTO_CONF");
         const float tpep_c = (env_tpep_c && *env_tpep_c) ? static_cast<float>(std::atof(env_tpep_c)) : 0.4f;
-        const double fv_thresh = d2_model_on ? 0.80 : 0.95;
+        const bool d2_attached = d2_model_on && spec::dflash2::live_enabled() && d2_can_attach_topology;
+        const double fv_thresh = d2_attached ? 0.80 : 0.95;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
         int d2_bs = 8;
-        if (d2_model_on) {
+        if (d2_attached) {
           if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
             d2_bs = std::clamp(std::atoi(bse), 2, 16);
-          } else if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
-            std::ifstream cfg_in(utf8_path(md) / "config.json");
+          } else if (d2_env && !d2_env->empty()) {
+            std::error_code ec;
+            std::filesystem::path d2p = utf8_path(*d2_env);
+            if (std::filesystem::is_regular_file(d2p, ec)) d2p = d2p.parent_path();
+            std::ifstream cfg_in(d2p / "config.json");
             if (cfg_in) {
               std::string jtxt((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
               const size_t pos = jtxt.find("\"block_size\"");
@@ -1492,10 +1478,10 @@ class GpuBackend final : public Backend {
         }
         if (all_vram_auto && tpep_d > 3) {
           int want_nodes = tpep_d;
-          if (d2_model_on) want_nodes = std::max(want_nodes, d2_bs - 1);
+          if (d2_attached) want_nodes = std::max(want_nodes, d2_bs - 1);
           info_.auto_draft_nodes = want_nodes;
           info_.auto_draft_conf = tpep_c;
-        } else if (d2_model_on && !sr_dr.tier && c.sel.mode == kern::Mode::Default &&
+        } else if (d2_attached && !sr_dr.tier && c.sel.mode == kern::Mode::Default &&
                    !c.sel.require_batch_invariance && !c.sel.verify) {
           // Single-pass parallel DFlash2 / DMTP pays ~constant drafter cost up to block_size, so match
           // the captured engine window (e.g. R=8 -> 7 draft nodes on 12 GB offload GPUs) instead of capping at 3.
@@ -1520,7 +1506,8 @@ class GpuBackend final : public Backend {
                                       ? spec::DepthRule::default_16g()
                                       : spec::DepthRule::load(dr_opt);
         }
-      } else if (!d2_model_on && c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm")) {
+      } else if (!(d2_model_on && spec::dflash2::live_enabled() && d2_can_attach_topology) &&
+                 c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm")) {
         const bool tier_chain3_ok = !sr_dr.tier || (sr_dr.live_skip && sr_dr.ssd_only <= 0.55 && sr_dr.ssd_gbs >= 1.0);
         if (tier_chain3_ok) {
           const uint64_t res_dr = multi_pp ? pp->resident_expert_bytes() : se_->base().resident_expert_bytes();

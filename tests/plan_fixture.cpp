@@ -7,10 +7,12 @@
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
 #include "offload/s3_registry.h"
+#include "offload/sched.h"
 #include "offload/loss_policy.h"
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
@@ -3967,6 +3969,146 @@ int main(int argc, char** argv) {
         }
       }
       std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
+    }
+
+    // PASS 36: Field-stability regressions (shared cuBLAS loader null-safety, TP+EP extra-bucket fixed headroom, PP-lanes budget flag)
+    {
+      check(vx::gpu::dlsym_cublas(nullptr, "cublasCreate_v2") == nullptr,
+            "PASS 36.1: dlsym_cublas(nullptr, ...) must return nullptr safely");
+      vx::gpu::dlclose_cublas(nullptr);
+
+      vx::spec::SpecConfig def_sc;
+      check(!def_sc.pp_lanes_budget, "PASS 36.2: SpecConfig::pp_lanes_budget must default to false");
+
+      vx::multi::PlanIn pin;
+      pin.k_heads = 16; pin.v_heads = 16; pin.q_heads = 16; pin.kv_heads = 4;
+      pin.hc_count = 4; pin.vocab = 248320; pin.vd = 128; pin.hd = 256;
+      pin.head_bytes = 600'000'000ull;
+      pin.per_card_fixed = 2'300'000'000ull;
+      for (int l = 0; l < 48; ++l) {
+        vx::multi::LayerIn li;
+        li.dense = 60'000'000ull; li.dense_sharded = 45'000'000ull;
+        li.experts = 400'000'000ull; li.blob = 2'000'000ull; li.qsa = (l % 4 == 3);
+        pin.layers.push_back(li);
+      }
+      for (int i = 0; i < 4; ++i) {
+        vx::multi::CardIn c;
+        c.device = i; c.label = "A100-40GB"; c.vram = 16ULL << 30;
+        c.nvlink = true; c.p2p_bw_gbs = 85.0; c.link_gbs = 12.5; c.speed = 1.0;
+        pin.cards.push_back(c);
+      }
+      pin.rows = 8;
+      const auto p_r8 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r8.fits && p_r8.stages.size() == 4 && p_r8.stages[0].fixed == 900'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=8 must keep 900 MB fixed reserve");
+      pin.rows = 32;
+      const auto p_r32 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r32.fits && p_r32.stages.size() == 4 && p_r32.stages[0].fixed == 1'092'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=32 must add +192 MB extra-bucket CUDA Graph headroom");
+      std::puts("PASS 36 Field-stability regressions (cublas_loader, pp_lanes_budget, TP+EP extra-bucket headroom) verified");
+    }
+
+    // PASS 37: FITQ-128 per-layer CPU latency prior (scalar protection + AVX2 hybrid WaterFill unlock)
+    {
+      vx::offload::SchedConfig sc;
+      sc.n_layers = 3;
+      sc.n_chunks = 10;
+      sc.cpu_workers = 16;
+      sc.link_Bpus = 12500.0;  // 12.5 GB/s PCIe Gen3 x16
+      sc.blob = {1'650'000.0, 1'650'000.0, 1'650'000.0};
+      sc.chunk_us0 = 60.0;
+      sc.chunk_us0_layer = {60.0, 2400.0, 180.0};  // layer 0: fast SIMD; layer 1: scalar FITQ-128; layer 2: AVX2 FITQ-128
+      sc.tcpu_c1_layer = {1, 0, 1};
+      sc.pull_async = true;
+      sc.land_credit_us = 35.0;
+      sc.policy = vx::offload::SplitPolicy::WaterFill;
+      vx::offload::Scheduler wf(sc);
+      check(wf.params().split[0][4] > 0,
+            "PASS 37.1: WaterFill must keep fast SIMD layer (60 us/chunk) hybrid on CPU");
+      check(wf.params().split[1][4] == 0 && wf.params().split[1][8] == 0,
+            "PASS 37.2: WaterFill must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      check(wf.params().split[2][4] > 0 && wf.params().split[2][8] > 0,
+            "PASS 37.3: WaterFill must enable hybrid CPU+PCIe splitting on AVX2 FITQ-128 layer (180 us/chunk) from window 0");
+      sc.policy = vx::offload::SplitPolicy::FreeToken;
+      vx::offload::Scheduler ft(sc);
+      check(ft.params().split[1][4] == 0,
+            "PASS 37.4: FreeToken must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      std::puts("PASS 37 FITQ-128 per-layer CPU latency prior (scalar protection + AVX2 hybrid unlock) verified");
+    }
+
+    // PASS 38: Pure-PCIe auto-TP & DFlash2 auto-unlock in select_optimal_auto_plan()
+    {
+      auto make_qwen4_pcie_in = [](int n_cards, uint64_t vram_a, uint64_t vram_b, double link_gbs,
+                                   bool dflash2, uint64_t exp_per_layer) {
+        vx::multi::PlanIn in{};
+        in.k_heads = 16; in.v_heads = 32; in.q_heads = 16; in.kv_heads = 2;
+        in.hc_count = 4; in.vocab = 248320; in.vd = 128; in.hd = 256;
+        in.n_used = 8;
+        in.head_bytes = 550'000'000ull;
+        in.per_card_fixed = 2'000'000'000ull;
+        in.rows = 1;
+        in.requests = 1;
+        in.prefer_tp_for_dflash2 = dflash2;
+        in.hit = {{0.0, 0.0}, {0.2, 0.70}, {0.5, 0.88}, {0.8, 0.96}, {1.0, 1.0}};
+        for (int l = 0; l < 40; ++l) {
+          vx::multi::LayerIn li{};
+          li.dense = 65'000'000ull;
+          li.dense_sharded = 45'000'000ull;
+          li.experts = exp_per_layer;
+          li.blob = exp_per_layer / 256ull;
+          li.qsa = (l % 4 == 3);
+          in.layers.push_back(li);
+        }
+        for (int i = 0; i < n_cards; ++i) {
+          vx::multi::CardIn c{};
+          c.device = i;
+          c.label = (i == 0) ? "RTX-3090-A" : "RTX-3090-B";
+          c.vram = (i == 0) ? vram_a : vram_b;
+          c.link_gbs = link_gbs;
+          c.speed = 1.0;
+          c.arch_cc = 86;
+          c.vram_bw_gbs = 936.0;
+          c.nvlink = false;
+          c.p2p_bw_gbs = 0.0;
+          in.cards.push_back(c);
+        }
+        return in;
+      };
+
+      // 38.1: 2x PCIe Gen4 24GB (100% VRAM fit on ~20 GB Qwen4-35B) -> selects TpEp with DFlash2
+      const auto p2 = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 24.0, true, 450'000'000ull), {0, 1});
+      check(p2.fits && p2.mode == vx::multi::ParallelMode::TpEp && p2.stages.size() == 2,
+            "PASS 38.1: 2x 24GB PCIe Gen4 full-VRAM with prefer_tp_for_dflash2 must select TpEp");
+
+      // 38.2: 4x PCIe Gen4 16GB (100% VRAM fit on ~42 GB model) -> selects TpEp with DFlash2
+      const auto p4 = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(4, 16ULL << 30, 16ULL << 30, 22.0, true, 900'000'000ull), {0, 1, 2, 3});
+      check(p4.fits && p4.mode == vx::multi::ParallelMode::TpEp && p4.stages.size() == 4,
+            "PASS 38.2: 4x 16GB PCIe Gen4 full-VRAM with prefer_tp_for_dflash2 must select TpEp");
+
+      // 38.3: Heterogeneous 16GB + 32GB PCIe (100% VRAM fit in TpEp):
+      //       without prefer_tp_for_dflash2 stays Pipeline (hom_vram guard); with prefer_tp_for_dflash2 unlocks TpEp!
+      const auto p_het_off = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 16ULL << 30, 32ULL << 30, 13.0, false, 450'000'000ull), {0, 1});
+      check(p_het_off.fits && p_het_off.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.3: heterogeneous 16G+32G PCIe without prefer_tp_for_dflash2 must keep Pipeline");
+      const auto p_het_on = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 16ULL << 30, 32ULL << 30, 13.0, true, 450'000'000ull), {0, 1});
+      check(p_het_on.fits && p_het_on.mode == vx::multi::ParallelMode::TpEp && p_het_on.stages.size() == 2,
+            "PASS 38.3: heterogeneous 16G+32G PCIe full-VRAM with prefer_tp_for_dflash2 must unlock TpEp");
+
+      // 38.4: Narrow PCIe x4 (3.2 GB/s) or non-full-VRAM offload (2x 12GB on 48GB model) must stay Pipeline!
+      const auto p_narrow = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 3.2, true, 450'000'000ull), {0, 1});
+      check(p_narrow.fits && p_narrow.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.4: narrow PCIe x4 (3.2 GB/s) must NOT select TpEp even with prefer_tp_for_dflash2");
+      const auto p_offload = vx::multi::select_optimal_auto_plan(
+          make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 1'050'000'000ull), {0, 1});
+      check(p_offload.fits && p_offload.mode == vx::multi::ParallelMode::Pipeline,
+            "PASS 38.4: non-full-VRAM offload (2x 12GB on 48GB model) must stay Pipeline");
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

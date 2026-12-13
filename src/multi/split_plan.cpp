@@ -555,25 +555,59 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
 void measure_spec_ranges(PlanIn& in, const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                          const gpu::Config& base, const spec::SpecConfig& spec_cfg) {
   if (base.spec_stage) fail("s7: automatic S2 sizing requires the unprepared base config");
-  std::vector<std::pair<int, uint64_t>> seen_dev_vram;
-  for (const auto& card : in.cards) {
-    const std::pair<int, uint64_t> key{card.device, card.vram};
-    if (std::find(seen_dev_vram.begin(), seen_dev_vram.end(), key) != seen_dev_vram.end()) continue;
-    seen_dev_vram.push_back(key);
-    for (int a = 0; a < mb.hp.n_layer; ++a)
-      for (int b = a + 1; b <= mb.hp.n_layer; ++b) {
-        gpu::Config cfg = base;
-        cfg.device = card.device;
-        cfg.card.vram = card.vram;
-        cfg.layer_begin = a;
-        cfg.layer_end = b;
-        const auto ledger = spec::internal::measure_stage(mf, mb, cfg, spec_cfg);
-        if (ledger.device != cfg.device || ledger.layer_begin != a || ledger.layer_end != b ||
-            ledger.last_stage != (b == mb.hp.n_layer) || ledger.mtp_bytes > ledger.total_device_bytes ||
-            (b != mb.hp.n_layer && (ledger.has_drafter || ledger.mtp_bytes)))
-          fail("s7: S2 allocation size does not match device {} layers [{}, {})", cfg.device, a, b);
-        in.spec_stage_bytes[{cfg.device, a, b}] = {ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
+  // Pure TP+EP uses spec_measure_tp_fn only and never inspects O(L^2) PP spec_stage_bytes.
+  // For PP/Auto/Hybrid, deduplicate identical card profiles (label, arch_cc, vram, integrated)
+  // so homogeneous N-GPU nodes measure each [a, b) layer range once instead of N times.
+  if (in.parallel_mode != ParallelMode::TpEp) {
+    using CardSig = std::tuple<std::string, int, uint64_t, bool>;
+    std::map<CardSig, int> rep_dev_by_sig;
+    for (const auto& card : in.cards) {
+      const CardSig sig{card.label, card.arch_cc, card.vram, card.integrated};
+      auto it_rep = rep_dev_by_sig.find(sig);
+      if (it_rep != rep_dev_by_sig.end()) {
+        const int rep_dev = it_rep->second;
+        if (rep_dev != card.device) {
+          for (int a = 0; a < mb.hp.n_layer; ++a)
+            for (int b = a + 1; b <= mb.hp.n_layer; ++b)
+              in.spec_stage_bytes[{card.device, a, b}] = in.spec_stage_bytes[{rep_dev, a, b}];
+        }
+        continue;
       }
+      rep_dev_by_sig[sig] = card.device;
+      const char* ppl_env = std::getenv("VX_PP_LANES");
+      const bool ppl_on = !ppl_env || !*ppl_env || std::atoi(ppl_env) != 0;
+      spec::SpecConfig range_sc = spec_cfg;
+      if (in.cards.size() >= 2 && range_sc.l1_pw < 0) {
+        const char* e = std::getenv("VX_L1_PW");
+        std::string es = (e && *e) ? std::string(e) : std::string();
+        for (char& ch : es)
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (!es.empty() && es != "auto") {
+          range_sc.l1_pw = std::atoi(e);
+          range_sc.l1_pw_auto = false;
+        } else {
+          range_sc.l1_pw = 1;
+          range_sc.l1_pw_auto = true;
+        }
+      }
+      range_sc.pp_lanes_budget = (in.parallel_mode != ParallelMode::Hybrid) && (in.cards.size() >= 2) && ppl_on &&
+                                 base.max_requests >= 2 && base.sel.mode == kern::Mode::Default &&
+                                 !base.sel.require_batch_invariance;
+      for (int a = 0; a < mb.hp.n_layer; ++a)
+        for (int b = a + 1; b <= mb.hp.n_layer; ++b) {
+          gpu::Config cfg = base;
+          cfg.device = card.device;
+          cfg.card.vram = card.vram;
+          cfg.layer_begin = a;
+          cfg.layer_end = b;
+          const auto ledger = spec::internal::measure_stage(mf, mb, cfg, range_sc);
+          if (ledger.device != cfg.device || ledger.layer_begin != a || ledger.layer_end != b ||
+              ledger.last_stage != (b == mb.hp.n_layer) || ledger.mtp_bytes > ledger.total_device_bytes ||
+              (b != mb.hp.n_layer && (ledger.has_drafter || ledger.mtp_bytes)))
+            fail("s7: S2 allocation size does not match device {} layers [{}, {})", cfg.device, a, b);
+          in.spec_stage_bytes[{cfg.device, a, b}] = {ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
+        }
+    }
   }
   using TpSpecKey = std::tuple<int, uint64_t, int, int, bool, int, bool>;
   auto tp_cache = std::make_shared<std::map<TpSpecKey, SpecStageBytes>>();
@@ -1239,8 +1273,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   if (min_card_link > 1e8) min_card_link = 6.4;
   const bool is_nvlink_clique = (raw_p2p >= 40.0);
   const double p2p_bw = is_nvlink_clique ? raw_p2p : std::max(5.0, min_card_link);
-  // Calibrated per-layer all-reduce latency: NVLink P2P (~5 us) vs Host-L3 PCIe (~52 us, 2 CPU-reducer syncs/layer).
-  const double ar_lat = is_nvlink_clique ? (shc_p ? 0.014 : 0.005) : (shc_p ? 0.065 : 0.052);
+  // Calibrated per-layer all-reduce latency: NVLink P2P (~5 us) vs Host-L3 PCIe zero-bounce (~24 us K=2, ~44 us K=4).
+  const double ar_lat = is_nvlink_clique
+                            ? (shc_p ? 0.014 : 0.005)
+                            : (K <= 2 ? (shc_p ? 0.032 : 0.024) : (shc_p ? 0.055 : 0.044));
   const double reduce_ms_per_layer = tp_dense_on
       ? (ar_lat + (static_cast<double>(std::max(1, in.rows)) * (shc_p ? 43520.0 : 20480.0) * static_cast<double>(K - 1)) / (p2p_bw * 1e6))
       : ((is_nvlink_clique ? 0.002 : 0.020) + (static_cast<double>(std::max(1, in.rows)) * 8192.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6));
@@ -1484,7 +1520,10 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
       max_v = std::max(max_v, cd.vram);
     }
     const bool fast_pcie = (min_link >= 6.0);
-    const bool hom_vram = (max_v > 0 && static_cast<double>(min_v) >= 0.85 * static_cast<double>(max_v));
+    // When standalone DFlash2/DMTP is active (`prefer_tp_for_dflash2`), `full_vram` already guarantees the smallest
+    // card fits 100% of its expert slice — allow heterogeneous VRAM (e.g. 16+32 GB PCIe) if compute speed matches.
+    const bool hom_vram = in.prefer_tp_for_dflash2 ||
+                          (max_v > 0 && static_cast<double>(min_v) >= 0.85 * static_cast<double>(max_v));
     const bool hom_spd = (max_spd > 0.0 && min_spd >= 0.70 * max_spd);
     if (fast_pcie && hom_vram && hom_spd) return ParallelMode::TpEp;
   }
@@ -1754,15 +1793,23 @@ bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cu
   if (!c_full) return cand.token_ms < cur.token_ms;
   // Both fit 100% in VRAM: compare effective token_ms (0.25 ms bucket), then fewer macro-stages,
   // then lower max macro-stage latency (better L1 balance), then fewer cards, then exact token_ms.
-  const int64_t c_ms = llround_clamped(cand.token_ms * 4.0);
-  const int64_t b_ms = llround_clamped(cur.token_ms * 4.0);
+  // When standalone DFlash2 / DMTP is active (`prefer_tp_for_dflash2`), single-card and single-clique TP+EP keep all
+  // tap layers on one rank and activate DFlash2 (+47-80% over PP @embedded MTP), whereas PP/Hybrid cannot attach it.
+  auto eff_ms = [&](const PlanOut& p) -> double {
+    if (!in.prefer_tp_for_dflash2) return p.token_ms;
+    const bool d2_ok = (p.stages.size() == 1 || p.mode == ParallelMode::TpEp);
+    return d2_ok ? (p.token_ms * 0.70) : p.token_ms;
+  };
+  const double c_eff = eff_ms(cand);
+  const double b_eff = eff_ms(cur);
+  const int64_t c_ms = llround_clamped(c_eff * 4.0);
+  const int64_t b_ms = llround_clamped(b_eff * 4.0);
   const size_t c_ng = plan_num_groups(cand);
   const size_t b_ng = plan_num_groups(cur);
   const int64_t c_mx = llround_clamped(plan_max_group_ms(cand) * 10.0);
   const int64_t b_mx = llround_clamped(plan_max_group_ms(cur) * 10.0);
-  (void)in;
-  return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), cand.token_ms) <
-         std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), cur.token_ms);
+  return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), c_eff) <
+         std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), b_eff);
 }
 
 }  // namespace
@@ -1771,6 +1818,17 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
                                  bool allow_subset, bool allow_auto_tpep) {
   PlanOut best;
   if (in.layers.empty() || pool.empty()) return best;
+
+  ParallelMode req = in.parallel_mode;
+  if (req == ParallelMode::Auto) {
+    if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
+      ParallelMode parsed = ParallelMode::Auto;
+      if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
+    }
+  }
+  if (pool.size() >= 2 && req == ParallelMode::TpEp) {
+    return plan_tp_ep(in, pool);
+  }
 
   // Family 0: Baseline PP plan (exact existing subset/order logic).
   if (allow_subset && pool.size() == in.cards.size()) {
@@ -1803,18 +1861,8 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     }
   }
 
-  ParallelMode req = in.parallel_mode;
-  if (req == ParallelMode::Auto) {
-    if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
-      ParallelMode parsed = ParallelMode::Auto;
-      if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
-    }
-  }
   if (pool.size() < 2 || req == ParallelMode::Pipeline || (req == ParallelMode::Auto && !allow_auto_tpep)) {
     return best;
-  }
-  if (req == ParallelMode::TpEp) {
-    return plan_tp_ep(in, pool);
   }
 
   auto consider = [&](PlanOut&& cand) {
@@ -2618,6 +2666,13 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.host_physical_cores = ci_auto.physical_cores;
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
+    {
+      const char* d2m = std::getenv("VX_DFLASH2_MODEL");
+      const bool d2_eligible = d2m && *d2m && !o.count("no-drafter") && get("draft", "auto") != "0" &&
+                               pc.base.sel.mode == kern::Mode::Default && !pc.base.sel.require_batch_invariance &&
+                               !pc.base.sel.verify && !o.count("arm");
+      in.prefer_tp_for_dflash2 = d2_eligible;
+    }
     configure_startup_budget(in, mf, mb, o, &pc.base);
     const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');
     for (size_t k = 0; !in.startup_budget->expert_vram_track_override && k < vram_caps.size() && k < in.cards.size(); ++k)
@@ -2946,6 +3001,7 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
   out.topo_notes.assign(n, "");
   return out;
 }
+bool all_pairs_nvlink(const std::vector<int>&) { return false; }
 }  // namespace vx::probe
 namespace vx::spec::internal {
 StageLedger measure_stage(const gguf::ModelFiles&, const model::ModelBinding&,

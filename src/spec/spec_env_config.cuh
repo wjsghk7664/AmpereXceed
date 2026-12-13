@@ -177,7 +177,7 @@ __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
     const unsigned long long t_end = t0 + 30000000000ull;
     for (;;) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-      asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(ready_flag));
+      asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(ready_flag) : "memory");
 #else
       asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(ready_flag) : "memory");
 #endif
@@ -455,7 +455,18 @@ struct SpecEngine::Impl {
   internal::TreeWindow controller_tree;
   bool sizing_only = false;
   bool attached_steps = false, step_fused = false, step_timed = false;
+  bool wddm_driver = false;
   int prepared_device = -1, local_begin = 0, local_end = 0;
+  static bool detect_wddm_driver(int dev) {
+#if defined(_WIN32)
+    int tcc = 0;
+    if (dev >= 0 && cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev) == cudaSuccess) return tcc == 0;
+    return true;
+#else
+    (void)dev;
+    return false;
+#endif
+  }
   std::vector<exec::Row> attached_rows;
   internal::TreeWindow attached_tree;
   bool attached_window_live = false, attached_window_done = false;
@@ -494,6 +505,7 @@ struct SpecEngine::Impl {
   int dflash2_tap_max_rows = 0;
   int dflash2_tap_dev = -1;
   dflash2::Session* dflash2_sess = nullptr;
+  dflash2::TapConfig dflash2_tap_cfg;
   bool standalone_dflash2_active() const {
     return !mtp && sc.allow_dflash2 && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
            E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
@@ -566,6 +578,7 @@ struct SpecEngine::Impl {
   bool s3_tier = false;  // standalone S5 metadata; placement fixes this for the engine lifetime
   unsigned long long* s3_stats = nullptr;  // [layer][cells, misses, miss bytes, windows] - the stage's S1-style counters
   int max_req_slots = 0;                   // engine request slots
+  uint64_t prepared_card_vram = 0;         // stage card VRAM budget (matches measure_stage & prepare_stage)
   std::vector<int> buckets, mbuckets;
   cudaStream_t st = nullptr;
   std::vector<void*> allocs;
@@ -1307,6 +1320,7 @@ struct SpecEngine::Impl {
   Impl(const gguf::ModelFiles& mf, const model::ModelBinding& mb, gpu::Config cfg, SpecConfig s) : sc(std::move(s)) {
     validate_draft_vocab_config();
     prepared_device = cfg.device;
+    wddm_driver = detect_wddm_driver(prepared_device);
     VX_CK(cudaSetDevice(cfg.device));
     try {
       Rm = std::max(1, sc.max_rows);
@@ -1411,6 +1425,7 @@ struct SpecEngine::Impl {
     side_mtp_worker = true;
     attached_steps = true;  // skips g_main capture; captures g_mtp and g_mtp_prefix only
     prepared_device = cfg.device;
+    wddm_driver = detect_wddm_driver(prepared_device);
     VX_CK(cudaSetDevice(prepared_device));
     try {
       cfg.mtp_only_carrier = true;
@@ -1492,6 +1507,7 @@ struct SpecEngine::Impl {
     sizing_only = measure;
     attached_steps = true;
     prepared_device = cfg.device;
+    wddm_driver = !sizing_only && detect_wddm_driver(prepared_device);
     if (!sizing_only) VX_CK(cudaSetDevice(prepared_device));
     local_begin = cfg.layer_begin;
     local_end = cfg.layer_end < 0 ? mb.hp.n_layer : cfg.layer_end;
@@ -1511,6 +1527,7 @@ struct SpecEngine::Impl {
     Rmtp = (terminal || tp_mtp_pre) ? std::max(1, sc.mtp_max_rows) : 1;
     max_rows_all = std::max(Rm, Rmtp);
     max_req_slots = cfg.max_requests;
+    prepared_card_vram = cfg.card.vram;
     if (Rw < 1 || (Rw > kGemvRows && Rw % kGemvRows)) fail("spec: invalid Tree row bucket");
     dims_from(mf, mb, cfg);
     m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
@@ -1723,6 +1740,7 @@ struct SpecEngine::Impl {
     }
     for (void*& p : allocs) if (p) { (void)cudaFree(p); p = nullptr; }
     allocs.clear();
+    pp_pre_snap_pool.clear();
     s2_canon[0] = {};
     s2_canon[1] = {};
     lsa_state.release();

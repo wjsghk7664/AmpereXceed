@@ -3240,7 +3240,9 @@ void after_capture(Engine::Impl& e) {
   const std::string n = s->stage->grow_after_capture();
   e.expert_vram_bytes = s->stage->vram_bytes();
   if (n.empty()) return;
+  if (!e.place_note.empty() && e.place_note.back() != '\n') e.place_note += "\n  ";
   e.place_note += n;
+  std::fflush(stdout);
   std::fputs(n.c_str(), stderr);
 }
 
@@ -3507,18 +3509,18 @@ bool step(Step st, StepCtx& c) {
       VX_CK(cudaEventRecord(e.tp_ev1, e.tp_sh_st));
     });
   }
-  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32 shg dot product!)
+  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32/F16/BF16 shg dot product!)
   const uint64_t* svp = (!v.prune.n && !v.cell_ptr_pull) ? sg.static_vram_ptr_fast() : nullptr;
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
-  const bool fuse_shg = (rp_gum > 0) && w.shg.type == T_F32 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
-                        (e.D.H % 4) == 0 && (reinterpret_cast<uintptr_t>(w.shg.d) & 15u) == 0u;
+  const bool fuse_shg = (rp_gum > 0) && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+                        kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   if (fuse_shg) {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}}, e.mixed, e.D.H, R);
   } else {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
   }
   const bool fused_rp = (rp_gum > 0) && e.try_fused_route_prep(
-      w, l, R, svp, c.st, fuse_shg ? reinterpret_cast<const float*>(w.shg.d) : nullptr);
+      w, l, R, svp, c.st, fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
   // Fuse bit 1: the route and the plan in one launch (no tier: the stage refuses it when the SSD gate must run between)
   if (!fused_rp && !sg.route_plan(l, R, c.st, v, {e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D})) {
     moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);

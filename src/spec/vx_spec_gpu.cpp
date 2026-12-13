@@ -41,6 +41,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
 #include "spec/lang_guard.h"
@@ -2044,6 +2045,16 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
       s.sc.allow_dflash2 = false;
     }
+    const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
+    const bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    const bool d2_hybrid_spec = [&] {
+      const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      if (e && *e) return std::atoi(e) != 0;
+      return d2_is_dmtp_spec;
+    }();
+    const bool d2_standalone_spec =
+        d2_on_spec && !d2_hybrid_spec && (!has(o, "stages") || get(o, "parallel", "") == "tp_ep");
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
@@ -2059,6 +2070,8 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             fail("VX_DRAFTER='{}' does not point to an existing file", ed);
           }
         }
+      } else if (d2_standalone_spec) {
+        std::printf("auto-drafter: skipped embedded/external MTP (standalone VX_DFLASH2_MODEL active)\n");
       } else if (mb.has_embedded_mtp) {
         s.sc.drafter = "@embedded";
       } else {
@@ -2074,10 +2087,13 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
-      } else {
+      } else if (!d2_standalone_spec) {
         std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER, embedded GGUF MTP, or model directory (%s); pass --drafter <file.vxd|file.gguf|@embedded> to enable MTP speculation\n",
                      model_dir.empty() ? "." : model_dir.string().c_str());
       }
+    }
+    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
+      s.sc.allow_dflash2 = false;
     }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
       const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")

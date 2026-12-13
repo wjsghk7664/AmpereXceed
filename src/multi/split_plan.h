@@ -115,6 +115,7 @@ struct PlanIn {
   std::vector<probe::PairTopologyInfo> topo_pairs;
   int rows = 1;
   ParallelMode parallel_mode = ParallelMode::Auto;
+  bool prefer_tp_for_dflash2 = false;  // true when standalone DFlash2 / DMTP is active (requires single-card or TP+EP; PP cannot attach)
 };
 
 struct StagePlan {

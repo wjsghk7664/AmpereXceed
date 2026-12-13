@@ -116,6 +116,8 @@ struct PlanIn {
   int rows = 1;
   ParallelMode parallel_mode = ParallelMode::Auto;
   bool prefer_tp_for_dflash2 = false;  // true when standalone DFlash2 / DMTP is active (requires single-card or TP+EP; PP cannot attach)
+  uint64_t dflash2_bytes = 0;          // estimated DFlash2 weights + KV + workspace VRAM on draft rank (0 = compute default when prefer_tp_for_dflash2)
+  int dflash2_device = -1;             // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
 };
 
 struct StagePlan {

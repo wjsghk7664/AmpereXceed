@@ -52,6 +52,7 @@
 #include "spec/pipeline_caller.h"
 #include "spec/prefill_bridge.h"
 #include "multi/multi_engine.h"
+#include "multi/split_plan.h"
 #include "offload/ssd_regime.h"
 #include "spec/tree.h"
 #include "spec/gold_verify_input.h"
@@ -2053,8 +2054,22 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       if (e && *e) return std::atoi(e) != 0;
       return d2_is_dmtp_spec;
     }();
-    const bool d2_standalone_spec =
-        d2_on_spec && !d2_hybrid_spec && (!has(o, "stages") || get(o, "parallel", "") == "tp_ep");
+    bool d2_can_attach_spec = !has(o, "stages");
+    if (!d2_can_attach_spec && d2_on_spec) {
+      std::map<std::string, std::string> pre_o = o;
+      pre_o["vx_quiet_preselect"] = "1";
+      try {
+        const auto pre_pc = multi::pipeline_from_options(pre_o, s.cfg, mf, mb, nullptr);
+        d2_can_attach_spec = dflash2::topology_allows_attach(
+            true, pre_pc.stages.size(), pre_pc.mode == multi::ParallelMode::TpEp);
+      } catch (...) {
+        multi::ParallelMode pm = multi::ParallelMode::Auto;
+        if (has(o, "parallel")) (void)multi::try_parse_parallel_mode(get(o, "parallel"), pm);
+        else if (const char* ep = std::getenv("VX_PARALLEL_MODE"); ep && *ep) (void)multi::try_parse_parallel_mode(ep, pm);
+        d2_can_attach_spec = (pm == multi::ParallelMode::TpEp);
+      }
+    }
+    const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {

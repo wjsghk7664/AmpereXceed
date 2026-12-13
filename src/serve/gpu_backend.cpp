@@ -498,11 +498,42 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto dflash2_block_size_hint = []() -> int {
+      int d2_bs = 8;
+      if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
+        return std::clamp(std::atoi(bse), 2, 16);
+      }
+      const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      if (d2m && !d2m->empty()) {
+        std::error_code ec;
+        std::filesystem::path d2p = utf8_path(*d2m);
+        if (std::filesystem::is_regular_file(d2p, ec)) d2p = d2p.parent_path();
+        std::ifstream cfg_in(d2p / "config.json");
+        if (cfg_in) {
+          std::string jtxt((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+          const size_t pos = jtxt.find("\"block_size\"");
+          if (pos != std::string::npos) {
+            const size_t col = jtxt.find(':', pos + 12);
+            if (col != std::string::npos) {
+              const int v = std::atoi(jtxt.c_str() + col + 1);
+              if (v >= 2 && v <= 16) d2_bs = v;
+            }
+          }
+        }
+      }
+      return d2_bs;
+    };
+    const int d2_block_hint = dflash2_block_size_hint();
+    const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const char* d2m = std::getenv("VX_DFLASH2_MODEL");
-      if (d2m && *d2m && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(cap, std::max(32, req_slots * 8));
+      if (d2m && *d2m) {
+        if (req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
+          return std::min(cap, std::max(32, req_slots * 8));
+        }
+        if (d2_block_hint > 8 && (multi_stages || vram_b >= 15'000'000'000ULL)) {
+          return std::min(cap, std::max(d2_block_hint, plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots)));
+        }
       }
       if (allow_128 && req_slots >= 8 && multi_stages) {
         return std::min(cap, std::max(64, req_slots * 8));
@@ -817,6 +848,7 @@ class GpuBackend final : public Backend {
       const bool auto_kv_on = auto_kv_env ? (std::atoi(auto_kv_env) != 0) : true;
       const uint64_t bgt_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
       const uint64_t bgt_tier_vram = has_multi_stages ? min_stage_tier_vram : card_tier_vram;
+      bool tp_ep_all_resident_est = false;
       if (bgt_vram > 0) {
         if (auto_kv_on) {
           const auto ci_host = platform::cpu_info();
@@ -859,6 +891,12 @@ class GpuBackend final : public Backend {
                              sb.ple_per_request + sb.ring_per_request;
             // TP+EP per-rank fixed beyond kPreCtxMargin: S2 Tree+MTP (~0.78 GB) + graphs/buffers/allocator margin (~0.90 GB).
             bgt_extra_fixed = std::min<uint64_t>(bgt_vram / 4, 1'680'000'000ULL);
+            const char* d2m_bgt = std::getenv("VX_DFLASH2_MODEL");
+            if (d2m_bgt && *d2m_bgt && !o.count("no-drafter") && get(o, "draft", "auto") != "0") {
+              const char* q4_bgt = std::getenv("VX_DFLASH2_Q4");
+              const uint64_t d2_w_bgt = (q4_bgt && std::atoi(q4_bgt) > 0) ? 820'000'000ULL : 1'200'000'000ULL;
+              bgt_extra_fixed += d2_w_bgt;
+            }
           }
           const int prev_slots = slots;
           const int prev_ctx = c.max_context;
@@ -868,6 +906,7 @@ class GpuBackend final : public Backend {
                                             pin_slots ? slots : 0, pin_ctx ? c.max_context : 0,
                                             card_hbm_gbs, pin_slots, pin_ctx, bgt_extra_fixed, bgt_tier_vram,
                                             tp_ep_cliff);
+          tp_ep_all_resident_est = planned_tp_ep && (kv_bgt.fv_with_budget >= 0.9999);
           if (!pin_slots) {
             slots = kv_bgt.slots;
             c.max_requests = slots;
@@ -893,7 +932,9 @@ class GpuBackend final : public Backend {
           }
         }
       }
-      const bool allow_auto_128 = planned_tp_ep || (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end());
+      // S3 enforces max_rows <= 64 whenever active; only allow auto-128 when S3 is disabled or TP+EP is estimated 100% resident.
+      const bool allow_auto_128 = (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end()) ||
+                                  (planned_tp_ep && tp_ep_all_resident_est);
       if (!explicit_rows) {
         const int row_cap = allow_auto_128 ? gpu::kMaxWindowRows : 64;
         c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128)));
@@ -913,7 +954,8 @@ class GpuBackend final : public Backend {
       if (s && *s) return std::atoi(s) > 0;
       return d2_is_dmtp_dir;
     }();
-    const bool d2_can_attach_topology = !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
+    const bool d2_can_attach_topology =
+        spec::dflash2::topology_allows_attach(has_multi_stages, n_planned_stages, planned_tp_ep);
     const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
     const bool s3_disabled = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end();
     const int dflt_spec_rows =
@@ -1191,21 +1233,18 @@ class GpuBackend final : public Backend {
         const std::string& s3_opt = it->second;
         return (s3_opt.find(key) != std::string::npos) || (!s3_opt.empty() && s3_opt[0] == '+' && in_env);
       };
-      if (!has_s3_key("reserve_extra_mb=", env_has_res_ex)) {
-        append_s3(std::format("reserve_extra_mb={}", d2_res_mb));
-      }
-      // On <=13.5 GB GPUs, S3 clamps reserve_extra_mb to 120 MB during prepare(), so DFlash2/DMTP
-      // allocations made after S3::prepare() would otherwise eat into the deferred S4 workspace
-      // and WDDM non-paging headroom. Add DFlash2's footprint directly to s3:reserve_gb after
-      // resolve_kv_budget() so c.prefill_allowed is final.
-      if (card_tier_vram > 0 && card_tier_vram <= 13'500'000'000ULL &&
-          !has_s3_key("reserve_gb=", env_has_res_gb)) {
+      // On <=13.5 GB GPUs, put DFlash2's footprint into s3:reserve_gb once (alongside S4 workspace)
+      // and leave reserve_extra_mb for graphs/driver headroom (avoiding double subtraction).
+      const bool small_card_d2 = (card_tier_vram > 0 && card_tier_vram <= 13'500'000'000ULL);
+      if (small_card_d2 && !has_s3_key("reserve_gb=", env_has_res_gb)) {
         const double s4_base_gb =
             c.prefill_allowed
                 ? (c.prefill_workspace_bytes >= 0 ? static_cast<double>(c.prefill_workspace_bytes) / 1e9 : 2.60)
                 : 0.0;
         const double d2_res_gb = static_cast<double>(d2_res_mb) / 1000.0;
         append_s3(std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb));
+      } else if (!has_s3_key("reserve_extra_mb=", env_has_res_ex)) {
+        append_s3(std::format("reserve_extra_mb={}", d2_res_mb));
       }
     }
     sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");
@@ -1454,28 +1493,7 @@ class GpuBackend final : public Backend {
         const double fv_thresh = d2_attached ? 0.80 : 0.95;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
-        int d2_bs = 8;
-        if (d2_attached) {
-          if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
-            d2_bs = std::clamp(std::atoi(bse), 2, 16);
-          } else if (d2_env && !d2_env->empty()) {
-            std::error_code ec;
-            std::filesystem::path d2p = utf8_path(*d2_env);
-            if (std::filesystem::is_regular_file(d2p, ec)) d2p = d2p.parent_path();
-            std::ifstream cfg_in(d2p / "config.json");
-            if (cfg_in) {
-              std::string jtxt((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
-              const size_t pos = jtxt.find("\"block_size\"");
-              if (pos != std::string::npos) {
-                const size_t col = jtxt.find(':', pos + 12);
-                if (col != std::string::npos) {
-                  const int v = std::atoi(jtxt.c_str() + col + 1);
-                  if (v >= 2 && v <= 16) d2_bs = v;
-                }
-              }
-            }
-          }
-        }
+        const int d2_bs = d2_attached ? d2_block_hint : 8;
         if (all_vram_auto && tpep_d > 3) {
           int want_nodes = tpep_d;
           if (d2_attached) want_nodes = std::max(want_nodes, d2_bs - 1);

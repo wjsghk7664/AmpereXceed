@@ -4583,7 +4583,8 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
 
   std::vector<DmtpFreeSlotBranch> chosen_br;
-  if (s->d2_tree_mode > 0 && out_branches && max_save_branches > 0 && take > 0 && !req.has_grammar) {
+  if (s->d2_tree_mode > 0 && (!req.relaxed_now || s->d2_tree_mode == 1) &&
+      out_branches && max_save_branches > 0 && take > 0 && !req.has_grammar) {
     const int free_slots = std::min(std::max(0, bkt_rows - (1 + take)), max_save_branches);
     if (free_slots > 0) {
       const float g_br = req.prose_now ? s->gamma : s->gamma_relax;

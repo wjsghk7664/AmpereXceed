@@ -177,6 +177,24 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
+uint64_t estimate_dflash2_vram_bytes(int hidden_size, int requests, int context) {
+  const char* q4e = std::getenv("VX_DFLASH2_Q4");
+  const bool q4_on = (q4e && std::atoi(q4e) > 0);
+  const uint64_t weights_b = q4_on ? 580'000'000ull
+                                   : (hidden_size >= 2560 ? 1'150'000'000ull : 920'000'000ull);
+  const uint64_t kv_slots = static_cast<uint64_t>(std::clamp(requests > 0 ? requests : 1, 1, 16));
+  const uint64_t max_ctx = static_cast<uint64_t>(std::max(4096, context));
+  // 5 draft layers * (K + V) * max_ctx * kKVDim(256) * sizeof(fp16), matching dflash2_engine.cuh:5267.
+  const uint64_t kv_b = kv_slots * 5ull * 2ull * max_ctx * 256ull * 2ull;
+  const uint64_t ws_b = (kv_slots > 1) ? 380'000'000ull : 240'000'000ull;
+  return weights_b + kv_b + ws_b;
+}
+
+uint64_t resolve_dflash2_plan_bytes(const PlanIn& in) {
+  if (!in.prefer_tp_for_dflash2) return 0ull;
+  return in.dflash2_bytes > 0 ? in.dflash2_bytes : estimate_dflash2_vram_bytes(2048, in.requests, in.context);
+}
+
 // One stage: card c over layers [a, b). Infinite time when its dense part and state do not fit the card.
 StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* ms, std::string* why,
                      bool require_full_residency = false, double* dp_penalty_ms = nullptr,
@@ -203,6 +221,10 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     if (it == in.spec_stage_bytes.end()) fail("s7: missing S2 allocation size for device {} layers [{}, {})", cd.device, a, b);
     tree = it->second.tree;
     mtp = it->second.mtp;
+  }
+  if (in.prefer_tp_for_dflash2 && a == 0 && last) {
+    const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
+    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in);
   }
   if (last) {
     dense_ms += static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6) + 2 * in.layer_us * 1e-3;
@@ -1350,6 +1372,11 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       } else {
         st.mtp = terminal ? in.mtp_last_bytes : 0ull;
       }
+    }
+    if (in.prefer_tp_for_dflash2 && is_first && is_last) {
+      const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
+      const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+      if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in);
     }
     st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
     const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
@@ -2672,6 +2699,14 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
                                pc.base.sel.mode == kern::Mode::Default && !pc.base.sel.require_batch_invariance &&
                                !pc.base.sel.verify && !o.count("arm");
       in.prefer_tp_for_dflash2 = d2_eligible;
+      if (d2_eligible) {
+        in.dflash2_bytes = estimate_dflash2_vram_bytes(mb.hp.n_embd, in.requests, in.context);
+        if (const char* dd = std::getenv("VX_DFLASH2_DEVICE"); dd && *dd) {
+          char* end = nullptr;
+          const long v = std::strtol(dd, &end, 10);
+          if (end != dd && *end == '\0' && v >= 0 && v < 1024) in.dflash2_device = static_cast<int>(v);
+        }
+      }
     }
     configure_startup_budget(in, mf, mb, o, &pc.base);
     const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');

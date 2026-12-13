@@ -1546,6 +1546,7 @@
         dr.prose_now = pols[i].prose_now;
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
+        dr.relaxed_now = (cfgs[i] != nullptr && cfgs[i]->relaxed());
         if (has_gram) any_grammar = true;
         dreqs.push_back(dr);
         dmap.push_back(i);

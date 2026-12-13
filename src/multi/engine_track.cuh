@@ -4063,8 +4063,8 @@ inline bool tp_ll16_enabled(const Stage* s, int R) {
   }();
   if (env == 0 || !tp_ll8_enabled(s, R)) return false;
   if (s->h_tpep.host != 0u || tp_ll8_hcnorm_on()) return false;
-  // Auto default requires verified all-pairs direct NVLink + native atomic P2P (never enable 16B single-flag over PCIe P2P).
-  if (env < 0 && !s->nvlink_clique) return false;
+  // Verified all-pairs direct NVLink + native atomic P2P is strictly required (never enable 16B single-flag over PCIe P2P).
+  if (!s->nvlink_clique) return false;
   if ((s->h_tpep.H & 1) != 0 || s->h_tpep.H < 6) return false;
   if ((reinterpret_cast<uintptr_t>(s->tp_ll8) & 15u) != 0u) return false;
   for (int p = 0; p < s->h_tpep.world; ++p) {

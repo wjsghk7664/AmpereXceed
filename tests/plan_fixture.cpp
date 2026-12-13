@@ -4108,7 +4108,23 @@ int main(int argc, char** argv) {
       check(p_offload.fits && p_offload.mode == vx::multi::ParallelMode::Pipeline,
             "PASS 38.4: non-full-VRAM offload (2x 12GB on 48GB model) must stay Pipeline");
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload) verified");
+      // 38.5: DFlash2 VRAM accounting on draft rank prevents selecting full-resident TpEp when draft GPU lacks headroom
+      {
+        auto in_no_d2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, false, 470'000'000ull);
+        const auto tp_no_d2 = vx::multi::plan_tp_ep(in_no_d2, {0, 1});
+        check(tp_no_d2.fits && tp_no_d2.stages.back().resident >= 0.999,
+              "PASS 38.5: baseline 2x 12GiB TpEp without DFlash2 must fit 9.40 GB experts/rank");
+        auto in_tight_d2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_tight_d2.dflash2_bytes = 1'200'000'000ull;
+        const auto tp_tight = vx::multi::plan_tp_ep(in_tight_d2, {0, 1});
+        check(!tp_tight.fits || tp_tight.stages.back().resident < 0.999,
+              "PASS 38.5: plan_tp_ep must deduct dflash2_bytes on the draft rank so tight cards are not misclassified as 100% resident");
+        const auto auto_tight = vx::multi::select_optimal_auto_plan(in_tight_d2, {0, 1});
+        check(auto_tight.fits && auto_tight.mode == vx::multi::ParallelMode::Pipeline,
+              "PASS 38.5: select_optimal_auto_plan must fall back to Pipeline when DFlash2 breaks TpEp full residency");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

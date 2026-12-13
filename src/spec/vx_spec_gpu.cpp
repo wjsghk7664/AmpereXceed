@@ -543,6 +543,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   if (low_vram_card && !has(o, "prefill") && !has(o, "prefill-ws-mb") && c.max_context <= 2048 && !has(o, "batch"))
     c.prefill_allowed = false;
   SpecConfig& sc = s.sc;
+  sc.auto_max_rows = !has(o, "rows") && !has(o, "max-rows");
   sc.max_rows = parse_strict_int(get(o, "max-rows", fast_single_chain ? "4" : (low_vram_card ? "8" : "40")), "--max-rows");
   if (sc.max_rows < 1 || sc.max_rows > 4096) fail("--max-rows {}: expected value in [1, 4096]", sc.max_rows);
   sc.max_req = parse_strict_int(
@@ -2059,7 +2060,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       std::map<std::string, std::string> pre_o = o;
       pre_o["vx_quiet_preselect"] = "1";
       try {
-        const auto pre_pc = multi::pipeline_from_options(pre_o, s.cfg, mf, mb, nullptr);
+        const auto pre_pc = multi::pipeline_from_options(pre_o, s.cfg, mf, mb, &s.sc);
         d2_can_attach_spec = dflash2::topology_allows_attach(
             true, pre_pc.stages.size(), pre_pc.mode == multi::ParallelMode::TpEp);
       } catch (...) {
@@ -2070,6 +2071,18 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
     }
     const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
+    auto resolve_auto_drafter_spec = [&]() -> std::string {
+      if (mb.has_embedded_mtp) return "@embedded";
+      std::vector<std::string> d_cands;
+      if (!model_dir.empty()) {
+        d_cands.push_back((model_dir / "mtp.vxd").string());
+        if (is_flash_next) {
+          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
+          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        }
+      }
+      return pick_existing(d_cands);
+    };
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
@@ -2086,19 +2099,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
           }
         }
       } else if (d2_standalone_spec) {
+        s.sc.pp_fallback_drafter = resolve_auto_drafter_spec();
         std::printf("auto-drafter: skipped embedded/external MTP (standalone VX_DFLASH2_MODEL active)\n");
-      } else if (mb.has_embedded_mtp) {
-        s.sc.drafter = "@embedded";
       } else {
-        std::vector<std::string> d_cands;
-        if (!model_dir.empty()) {
-          d_cands.push_back((model_dir / "mtp.vxd").string());
-          if (is_flash_next) {
-            d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
-            d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
-          }
-        }
-        s.sc.drafter = pick_existing(d_cands);
+        s.sc.drafter = resolve_auto_drafter_spec();
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
@@ -2122,10 +2126,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());
     }
-    if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
-      const fs::path d_dir = (s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
+    auto resolve_auto_vocab_spec = [&](const std::string& drafter_ref) -> std::string {
+      const fs::path d_dir = (drafter_ref == "@embedded" || drafter_ref == "embedded")
                                  ? model_dir
-                                 : fs::path(s.sc.drafter).parent_path();
+                                 : fs::path(drafter_ref).parent_path();
       std::vector<std::string> v_cands;
       if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
@@ -2138,8 +2142,15 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         if (s.lg_mode != LangGuardMode::Off) add_asset_cands(v_cands, d_dir, {"qwen4_ko_vocab64k_ids.txt", "vocab64k_ids.txt"});
         else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
       } else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
-      s.sc.draft_vocab = pick_existing(v_cands);
-      if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      return pick_existing(v_cands);
+    };
+    if (s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
+      if (!s.sc.drafter.empty()) {
+        s.sc.draft_vocab = resolve_auto_vocab_spec(s.sc.drafter);
+        if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      } else if (!s.sc.pp_fallback_drafter.empty()) {
+        s.sc.pp_fallback_draft_vocab = resolve_auto_vocab_spec(s.sc.pp_fallback_drafter);
+      }
     }
     if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph")) {
       if (const char* epph = std::getenv("VX_DRAFT_PPH");

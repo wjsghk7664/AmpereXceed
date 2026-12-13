@@ -345,16 +345,19 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
   const uint64_t post_dense_b = (free_vram_b > fixed_b) ? (free_vram_b - fixed_b) : 0ULL;
 
   out.kv_total_bytes = calc_kv_bytes(out.slots, out.ctx);
-  const uint64_t early_base_b = full_residency_cliff ? fixed_b : dense_b;
-  if (free_vram_b == 0 || free_vram_b >= early_base_b + eff_exp_b + out.kv_total_bytes || (pin_slots && pin_ctx)) {
-    out.fv_with_budget = 1.0;
-    return out;
-  }
-
   auto eval_fv = [&](uint64_t kv_b) -> double {
     if (post_dense_b <= kv_b) return 0.0;
     return std::clamp(static_cast<double>(post_dense_b - kv_b) / static_cast<double>(eff_exp_b), 0.0, 1.0);
   };
+  const uint64_t early_base_b = full_residency_cliff ? fixed_b : dense_b;
+  if (free_vram_b == 0 || free_vram_b >= early_base_b + eff_exp_b + out.kv_total_bytes) {
+    out.fv_with_budget = 1.0;
+    return out;
+  }
+  if (pin_slots && pin_ctx) {
+    out.fv_with_budget = eval_fv(out.kv_total_bytes);
+    return out;
+  }
 
   const int min_ref_ctx = std::min(base_ctx, 512);
   const uint64_t min_kv_b = calc_kv_bytes(1, min_ref_ctx);

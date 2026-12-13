@@ -4806,16 +4806,48 @@ struct PipelineCaller {
     if (std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s2") != cfg.tracks_off.end())
       fail("spec: pipeline Tree requires the S2 track");
     auto pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+    auto classify_pc = [](const multi::PipelineConfig& p) {
+      const auto gs = multi::derive_stage_groups(p.stages);
+      bool any_tp = false;
+      for (const auto& g : gs) if (g.is_tp_ep()) any_tp = true;
+      const bool tp_ep = (gs.size() == 1 && gs[0].is_tp_ep());
+      const bool hyb = (gs.size() > 1 && any_tp);
+      return std::make_tuple(gs, tp_ep, hyb);
+    };
+    auto [groups, is_tp_ep, is_hybrid] = classify_pc(pc);
+    {
+      bool replan = false;
+      const bool s3_off = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") != cfg.tracks_off.end();
+      if (!is_tp_ep && !s3_off && sc.auto_max_rows && (cfg.max_rows > 64 || sc.max_rows > 64)) {
+        cfg.max_rows = std::min(cfg.max_rows, 64);
+        sc.max_rows = std::min(sc.max_rows, 64);
+        replan = true;
+      }
+      if (!dflash2::topology_allows_attach(true, pc.stages.size(), is_tp_ep)) {
+        if (sc.drafter.empty() && !sc.pp_fallback_drafter.empty()) {
+          sc.drafter = sc.pp_fallback_drafter;
+          if (sc.draft_vocab.empty() && !sc.pp_fallback_draft_vocab.empty()) {
+            sc.draft_vocab = sc.pp_fallback_draft_vocab;
+          }
+          std::printf("s2: final plan is %s (%zu stages; standalone DFlash2 cannot attach) -> restoring fallback MTP drafter %s\n",
+                      is_hybrid ? "hybrid" : "pp", pc.stages.size(), sc.drafter.c_str());
+          replan = true;
+        }
+        if (replan) {
+          // Monotonic convergence: once final topology fell back to PP/Hybrid, keep DFlash2 disabled for the replan.
+          sc.allow_dflash2 = false;
+        }
+      }
+      if (replan) {
+        pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+        std::tie(groups, is_tp_ep, is_hybrid) = classify_pc(pc);
+      }
+    }
     const int n_stages = static_cast<int>(pc.stages.size());
-    const auto groups = multi::derive_stage_groups(pc.stages);
     std::vector<size_t> group_of(static_cast<size_t>(n_stages), 0);
-    bool any_tp_group = false;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-      if (groups[gi].is_tp_ep()) any_tp_group = true;
       for (size_t k = groups[gi].stage_begin; k < groups[gi].stage_end; ++k) group_of[k] = gi;
     }
-    const bool is_tp_ep = (groups.size() == 1 && groups[0].is_tp_ep());
-    const bool is_hybrid = (groups.size() > 1 && any_tp_group);
     if (is_tp_ep) {
       sc.l1_pw = 0;
       sc.l1_pw_auto = false;

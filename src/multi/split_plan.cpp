@@ -19,6 +19,7 @@
 #include "plan/ledger.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
+#include "spec/dmtp_policy.h"
 #include "spec/stage_attachment.h"
 
 namespace vx::multi {
@@ -177,22 +178,14 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
-uint64_t estimate_dflash2_vram_bytes(int hidden_size, int requests, int context) {
-  const char* q4e = std::getenv("VX_DFLASH2_Q4");
-  const bool q4_on = (q4e && std::atoi(q4e) > 0);
-  const uint64_t weights_b = q4_on ? 580'000'000ull
-                                   : (hidden_size >= 2560 ? 1'150'000'000ull : 920'000'000ull);
-  const uint64_t kv_slots = static_cast<uint64_t>(std::clamp(requests > 0 ? requests : 1, 1, 16));
-  const uint64_t max_ctx = static_cast<uint64_t>(std::max(4096, context));
-  // 5 draft layers * (K + V) * max_ctx * kKVDim(256) * sizeof(fp16), matching dflash2_engine.cuh:5267.
-  const uint64_t kv_b = kv_slots * 5ull * 2ull * max_ctx * 256ull * 2ull;
-  const uint64_t ws_b = (kv_slots > 1) ? 380'000'000ull : 240'000'000ull;
-  return weights_b + kv_b + ws_b;
-}
-
 uint64_t resolve_dflash2_plan_bytes(const PlanIn& in) {
   if (!in.prefer_tp_for_dflash2) return 0ull;
-  return in.dflash2_bytes > 0 ? in.dflash2_bytes : estimate_dflash2_vram_bytes(2048, in.requests, in.context);
+  if (in.dflash2_bytes > 0) return in.dflash2_bytes;
+  const char* q4e = std::getenv("VX_DFLASH2_Q4");
+  const bool q4_on = (q4e && std::atoi(q4e) > 0);
+  spec::dflash2::CheckpointShape shape;
+  shape.hidden_size = 2048;
+  return spec::dflash2::estimate_engine_vram_bytes(shape, in.requests, in.context, q4_on);
 }
 
 // One stage: card c over layers [a, b). Infinite time when its dense part and state do not fit the card.
@@ -222,13 +215,13 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     tree = it->second.tree;
     mtp = it->second.mtp;
   }
-  if (in.prefer_tp_for_dflash2 && a == 0 && last) {
-    const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
-    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in);
-  }
   if (last) {
     dense_ms += static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6) + 2 * in.layer_us * 1e-3;
     if (mtp > 0) dense_ms += static_cast<double>(mtp) * 0.15 / (in.dense_gbs * eff_speed * 1e6);
+  }
+  if (in.prefer_tp_for_dflash2 && a == 0 && last) {
+    const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
+    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in);
   }
   if (a <= in.ple_layer && in.ple_layer < b) state += in.ple_history_bytes;
   const uint64_t base_fixed = (!in.spec_stage_bytes.empty())
@@ -1377,6 +1370,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
       const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
       if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in);
+      if (in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
+          in.dflash2_device2 != target_dev && cd.device == in.dflash2_device2) {
+        st.mtp += (in.dflash2_bytes2 > 0) ? in.dflash2_bytes2 : resolve_dflash2_plan_bytes(in);
+      }
     }
     st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
     const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
@@ -1854,7 +1851,18 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     }
   }
   if (pool.size() >= 2 && req == ParallelMode::TpEp) {
-    return plan_tp_ep(in, pool);
+    PlanOut p = plan_tp_ep(in, pool);
+    if ((!p.fits || !all_stages_full_resident(p)) && in.dflash2_device < 0) {
+      std::vector<int> tp_asc = pool;
+      std::stable_sort(tp_asc.begin(), tp_asc.end(), [&](int a, int b) {
+        return in.cards[static_cast<size_t>(a)].vram < in.cards[static_cast<size_t>(b)].vram;
+      });
+      if (tp_asc != pool) {
+        PlanOut p_asc = plan_tp_ep(in, tp_asc);
+        if (p_asc.fits && all_stages_full_resident(p_asc)) return p_asc;
+      }
+    }
+    return p;
   }
 
   // Family 0: Baseline PP plan (exact existing subset/order logic).
@@ -1904,17 +1912,30 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
 
   // Family 1: Single-Clique TP+EP (NVLink islands / valid power-of-2 sub-cliques, plus homogeneous fast PCIe K in {2,4}).
   if (req != ParallelMode::Hybrid) {
+    auto order_largest_vram_last = [&](std::vector<int>& ord) {
+      if (in.dflash2_device < 0) {
+        // Place the largest-VRAM card LAST (terminal rank = default target_device for DFlash2 & head/MTP).
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+          return in.cards[static_cast<size_t>(a)].vram < in.cards[static_cast<size_t>(b)].vram;
+        });
+      }
+    };
     for (const auto& isl : islands) {
       const size_t sz = isl.size();
       for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
         if (W > sz) continue;
         if (!allow_subset && W != pool.size()) continue;
         std::vector<int> sub(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
+        order_largest_vram_last(sub);
         consider(plan_tp_ep(in, sub));
       }
     }
     if (!allow_subset) {
-      if (select_parallel_mode(in, pool) == ParallelMode::TpEp) {
+      std::vector<int> tp_ord = pool;
+      order_largest_vram_last(tp_ord);
+      if (select_parallel_mode(in, tp_ord) == ParallelMode::TpEp) {
+        consider(plan_tp_ep(in, tp_ord));
+      } else if (tp_ord != pool && select_parallel_mode(in, pool) == ParallelMode::TpEp) {
         consider(plan_tp_ep(in, pool));
       }
     } else {
@@ -1931,6 +1952,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       for (size_t K : {size_t{4}, size_t{2}}) {
         if (by_perf.size() < K) continue;
         std::vector<int> sub(by_perf.begin(), by_perf.begin() + static_cast<std::ptrdiff_t>(K));
+        order_largest_vram_last(sub);
         if (select_parallel_mode(in, sub) == ParallelMode::TpEp) {
           consider(plan_tp_ep(in, sub));
         }
@@ -2140,7 +2162,9 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
     const double last_ms = p.stages.back().dense_ms + p.stages.back().miss_ms;
     settle_stall_ms = std::max(0.0, prefix_max_ms - last_ms);
   }
-  const double rank_ms = fin ? (p.token_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
+  const double d2_mult =
+      (in.prefer_tp_for_dflash2 && full && (p.stages.size() == 1 || p.mode == ParallelMode::TpEp)) ? 0.70 : 1.0;
+  const double rank_ms = fin ? ((p.token_ms + 0.65 * settle_stall_ms) * d2_mult) : std::numeric_limits<double>::max();
   const double off_rank_st_ms = fin ? (max_st_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
   const int64_t ms_bucket = !fin ? std::numeric_limits<int64_t>::max()
                                  : llround_clamped(rank_ms * 4.0);
@@ -2695,16 +2719,39 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.parallel_mode = req_pm;
     {
       const char* d2m = std::getenv("VX_DFLASH2_MODEL");
-      const bool d2_eligible = d2m && *d2m && !o.count("no-drafter") && get("draft", "auto") != "0" &&
+      const bool caller_allows_d2 = !spec_cfg || spec_cfg->allow_dflash2;
+      const bool d2_eligible = caller_allows_d2 && d2m && *d2m && !o.count("no-drafter") &&
+                               get("draft", "auto") != "0" && get("policies", "") != "none" &&
                                pc.base.sel.mode == kern::Mode::Default && !pc.base.sel.require_batch_invariance &&
                                !pc.base.sel.verify && !o.count("arm");
       in.prefer_tp_for_dflash2 = d2_eligible;
       if (d2_eligible) {
-        in.dflash2_bytes = estimate_dflash2_vram_bytes(mb.hp.n_embd, in.requests, in.context);
+        const char* q4e = std::getenv("VX_DFLASH2_Q4");
+        const bool q4_on = (q4e && std::atoi(q4e) > 0);
+        const auto d2_shape = spec::dflash2::read_checkpoint_shape(d2m, mb.hp.n_embd);
+        in.dflash2_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape, in.requests, in.context, q4_on);
         if (const char* dd = std::getenv("VX_DFLASH2_DEVICE"); dd && *dd) {
           char* end = nullptr;
           const long v = std::strtol(dd, &end, 10);
           if (end != dd && *end == '\0' && v >= 0 && v < 1024) in.dflash2_device = static_cast<int>(v);
+        }
+        // Match dflash2_cuda.cu:1955,2124,2163: engine2 spawns on VX_DFLASH2_DEVICE2 (kv_slots=1)
+        // when worker_on && async_prefetch && tap_dir.empty().
+        const char* tap_dir = std::getenv("VX_DFLASH2_TAP_DIR");
+        const char* wk_env = std::getenv("VX_DFLASH2_WORKER");
+        const char* ap_env = std::getenv("VX_DFLASH2_ASYNC");
+        const bool worker_on = (!wk_env || !*wk_env) ? true : (std::atoi(wk_env) != 0);
+        const bool async_on = (!ap_env || !*ap_env) ? true : (std::atoi(ap_env) != 0);
+        const bool tap_off = (!tap_dir || !*tap_dir);
+        if (worker_on && async_on && tap_off) {
+          if (const char* d2 = std::getenv("VX_DFLASH2_DEVICE2"); d2 && *d2) {
+            char* end = nullptr;
+            const long v2 = std::strtol(d2, &end, 10);
+            if (end != d2 && *end == '\0' && v2 >= 0 && v2 < 1024) {
+              in.dflash2_device2 = static_cast<int>(v2);
+              in.dflash2_bytes2 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, 1, in.context, q4_on);
+            }
+          }
         }
       }
     }
@@ -2755,7 +2802,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
     } else if ((req_pm == ParallelMode::TpEp || (opt_plan.fits && opt_plan.mode == ParallelMode::TpEp)) &&
                (req_pm == ParallelMode::TpEp ? full_pool.size() : opt_plan.stages.size()) >= 2) {
-      PlanOut tp_p = (req_pm == ParallelMode::TpEp) ? plan_tp_ep(in, full_pool) : std::move(opt_plan);
+      PlanOut tp_p = (req_pm == ParallelMode::TpEp)
+                         ? ((opt_plan.fits && opt_plan.mode == ParallelMode::TpEp) ? std::move(opt_plan) : plan_tp_ep(in, full_pool))
+                         : std::move(opt_plan);
       if (!tp_p.fits) fail("--parallel tp_ep: {}", tp_p.why);
       const char* env_allow_part_tp = std::getenv("VX_ALLOW_PARTIAL_TP_EP");
       const bool allow_part_tp = env_allow_part_tp && *env_allow_part_tp && std::atoi(env_allow_part_tp) != 0;

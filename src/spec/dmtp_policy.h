@@ -2,14 +2,257 @@
 // Pure host-side DFlash2 / DMTP tap configuration and discrete bucket-aware cutoff policy.
 // Compiled into vxspec (host library) so both the CUDA runtime (`src/spec/dflash2_cuda.cu`)
 // and host-only CI / ASan unit tests exercise the exact same policy math.
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "platform/platform.h"
 
 namespace vx::spec::dflash2 {
 
 inline constexpr int kNumTapLayers = 5;
+
+// Shared topology eligibility check for standalone DFlash2 / DMTP attachment
+// (all tap layers must reside on one rank: single-card or single-clique TP+EP).
+inline bool topology_allows_attach(bool has_multi_stages, size_t n_planned_stages, bool planned_tp_ep) {
+  return !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
+}
+
+// Host-side checkpoint geometry (CUDA-free, shared by planner, serving, and dflash2_engine.cuh).
+struct CheckpointShape {
+  int layers = 5;
+  int hidden_size = 2560;
+  int intermediate_size = 7680;
+  int q_heads = 32;
+  int kv_heads = 8;
+  int head_dim = 128;
+  int block_size = 8;
+  bool has_block_size = false;
+  bool loaded_from_file = false;
+};
+
+// Exact per-slot fp16 KV cache footprint of a DFlash2 / DMTP draft engine.
+// Shared directly between split_plan.cpp and dflash2_engine.cuh so planner and allocator never drift.
+inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int max_ctx) {
+  const uint64_t l = static_cast<uint64_t>(std::max(1, layers));
+  const uint64_t kv_dim = static_cast<uint64_t>(std::max(1, kv_heads)) *
+                          static_cast<uint64_t>(std::max(1, head_dim));
+  const uint64_t ctx = static_cast<uint64_t>(std::max(1, max_ctx));
+  return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * max_ctx * kv_dim * sizeof(fp16)
+}
+
+inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, int max_req_slots,
+                                           int max_ctx, bool q4_on) {
+  const uint64_t weights_b = q4_on ? 580'000'000ull
+                                   : (shape.hidden_size >= 2560 ? 1'150'000'000ull : 920'000'000ull);
+  const uint64_t kv_slots = static_cast<uint64_t>(std::clamp(max_req_slots > 0 ? max_req_slots : 1, 1, 16));
+  const int eff_ctx = std::max(4096, max_ctx);
+  const uint64_t kv_b = kv_slots * kv_bytes_per_slot(shape.layers, shape.kv_heads, shape.head_dim, eff_ctx);
+  const uint64_t ws_b = (kv_slots > 1) ? 380'000'000ull : 240'000'000ull;
+  return weights_b + kv_b + ws_b;
+}
+
+inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& out) {
+  const size_t n = text.size();
+  size_t i = 0;
+  auto skip_ws = [&]() {
+    while (i < n && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+  };
+  auto read_string = [&](std::string& dst) -> bool {
+    dst.clear();
+    if (i >= n || text[i] != '"') return false;
+    ++i;
+    while (i < n) {
+      const char ch = text[i++];
+      if (ch == '"') return true;
+      if (ch == '\\') {
+        if (i >= n) return false;
+        const char esc = text[i++];
+        if (esc == 'u') {
+          if (i + 4 > n) return false;
+          i += 4;
+          dst.push_back('?');
+        } else {
+          dst.push_back(esc);
+        }
+      } else {
+        dst.push_back(ch);
+      }
+    }
+    return false;
+  };
+  auto parse_pos_int = [](std::string_view tok, int lo, int hi, int& val) -> bool {
+    if (tok.empty()) return false;
+    uint64_t acc = 0;
+    for (char ch : tok) {
+      if (ch < '0' || ch > '9') return false;
+      acc = acc * 10ull + static_cast<uint64_t>(ch - '0');
+      if (acc > static_cast<uint64_t>(hi)) return false;
+    }
+    if (acc < static_cast<uint64_t>(lo)) return false;
+    val = static_cast<int>(acc);
+    return true;
+  };
+
+  skip_ws();
+  if (i >= n || text[i] != '{') return false;
+
+  int best_prio[7] = {99, 99, 99, 99, 99, 99, 99};
+  auto record_field = [&](std::string_view key, std::string_view tok, int prio) {
+    int idx = -1, lo = 1, hi = 1;
+    if (key == "num_hidden_layers") { idx = 0; lo = 1; hi = 64; }
+    else if (key == "hidden_size") { idx = 1; lo = 16; hi = 65536; }
+    else if (key == "intermediate_size") { idx = 2; lo = 16; hi = 262144; }
+    else if (key == "num_attention_heads") { idx = 3; lo = 1; hi = 512; }
+    else if (key == "num_key_value_heads") { idx = 4; lo = 1; hi = 512; }
+    else if (key == "head_dim") { idx = 5; lo = 16; hi = 1024; }
+    else if (key == "block_size") { idx = 6; lo = 2; hi = 16; }
+    else return;
+    if (prio >= best_prio[idx]) return;
+    int v = 0;
+    if (!parse_pos_int(tok, lo, hi, v)) return;
+    best_prio[idx] = prio;
+    switch (idx) {
+      case 0: out.layers = v; break;
+      case 1: out.hidden_size = v; break;
+      case 2: out.intermediate_size = v; break;
+      case 3: out.q_heads = v; break;
+      case 4: out.kv_heads = v; break;
+      case 5: out.head_dim = v; break;
+      case 6: out.block_size = v; out.has_block_size = true; break;
+      default: break;
+    }
+  };
+
+  struct Frame {
+    bool is_obj = true;
+    bool expect_key = true;
+    bool after_colon = false;
+  };
+  std::vector<Frame> stk;
+  int obj_depth = 0;
+  int arr_depth = 0;
+  int cfg_obj_depth = -1;
+  std::string cur_key;
+  std::string tmp_str;
+
+  auto finish_value = [&]() {
+    if (!stk.empty() && stk.back().is_obj) {
+      stk.back().after_colon = false;
+      stk.back().expect_key = true;
+    }
+    cur_key.clear();
+  };
+
+  while (i < n) {
+    skip_ws();
+    if (i >= n) break;
+    const char ch = text[i];
+    if (ch == '{') {
+      const bool enter_cfg = (obj_depth == 1 && arr_depth == 0 && !stk.empty() &&
+                              stk.back().is_obj && stk.back().after_colon &&
+                              (cur_key == "dflash_config" || cur_key == "draft_config"));
+      if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        stk.back().after_colon = false;
+        stk.back().expect_key = true;
+      }
+      cur_key.clear();
+      ++i;
+      ++obj_depth;
+      if (enter_cfg) cfg_obj_depth = obj_depth;
+      stk.push_back(Frame{true, true, false});
+    } else if (ch == '}') {
+      ++i;
+      if (stk.empty() || !stk.back().is_obj) return false;
+      if (obj_depth == cfg_obj_depth) cfg_obj_depth = -1;
+      --obj_depth;
+      stk.pop_back();
+      if (stk.empty()) break;
+    } else if (ch == '[') {
+      if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        stk.back().after_colon = false;
+        stk.back().expect_key = true;
+      }
+      cur_key.clear();
+      ++i;
+      ++arr_depth;
+      stk.push_back(Frame{false, false, false});
+    } else if (ch == ']') {
+      ++i;
+      if (stk.empty() || stk.back().is_obj) return false;
+      --arr_depth;
+      stk.pop_back();
+    } else if (ch == ',') {
+      ++i;
+      if (!stk.empty() && stk.back().is_obj) {
+        stk.back().expect_key = true;
+        stk.back().after_colon = false;
+      }
+      cur_key.clear();
+    } else if (ch == ':') {
+      ++i;
+      if (!stk.empty() && stk.back().is_obj) {
+        stk.back().expect_key = false;
+        stk.back().after_colon = true;
+      }
+    } else if (ch == '"') {
+      if (!stk.empty() && stk.back().is_obj && stk.back().expect_key) {
+        if (!read_string(cur_key)) return false;
+        stk.back().expect_key = false;
+      } else {
+        if (!read_string(tmp_str)) return false;
+        finish_value();
+      }
+    } else {
+      const size_t start = i;
+      while (i < n && text[i] != ',' && text[i] != '}' && text[i] != ']' &&
+             text[i] != ' ' && text[i] != '\t' && text[i] != '\r' && text[i] != '\n') {
+        ++i;
+      }
+      const std::string_view tok = text.substr(start, i - start);
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, tok, prio);
+      }
+      finish_value();
+    }
+  }
+  out.loaded_from_file = true;
+  return true;
+}
+
+inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int fallback_hidden = 0) {
+  CheckpointShape out;
+  if (fallback_hidden > 0) out.hidden_size = fallback_hidden;
+  if (model_dir.empty()) return out;
+  std::error_code ec;
+  std::filesystem::path p = vx::platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(p, ec)) {
+    p = p.parent_path() / "config.json";
+  } else {
+    const auto sl = model_dir.size();
+    constexpr std::string_view kSuf = ".safetensors";
+    if (sl >= kSuf.size() && model_dir.compare(sl - kSuf.size(), kSuf.size(), kSuf) == 0) {
+      p = p.parent_path() / "config.json";
+    } else {
+      p = p / "config.json";
+    }
+  }
+  std::ifstream f(p);
+  if (!f) return out;
+  std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (text.empty()) return out;
+  CheckpointShape parsed;
+  if (fallback_hidden > 0) parsed.hidden_size = fallback_hidden;
+  if (parse_checkpoint_shape_json(text, parsed)) return parsed;
+  return out;
+}
 
 struct TapConfig {
   std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};

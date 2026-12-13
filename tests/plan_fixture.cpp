@@ -25,6 +25,7 @@
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/spec_engine.h"
@@ -4124,7 +4125,97 @@ int main(int argc, char** argv) {
               "PASS 38.5: select_optimal_auto_plan must fall back to Pipeline when DFlash2 breaks TpEp full residency");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram) verified");
+      // 38.6: Shared CheckpointShape / kv_bytes_per_slot / estimate_engine_vram_bytes (8-KV-head vs 2-KV-head)
+      {
+        vx::spec::dflash2::CheckpointShape s8;
+        const bool ok8 = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_hidden_layers":5,"hidden_size":2048,"num_key_value_heads":8,"head_dim":128,"block_size":16})", s8);
+        check(ok8 && s8.layers == 5 && s8.hidden_size == 2048 && s8.kv_heads == 8 && s8.head_dim == 128 && s8.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must parse 8-KV-head B=16 checkpoint");
+        vx::spec::dflash2::CheckpointShape s2;
+        const bool ok2 = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":null,"text_config":{"num_key_value_heads":4},"dflash_config":{"num_hidden_layers":5,"hidden_size":2048,"num_key_value_heads":2,"head_dim":128,"block_size":8}})", s2);
+        check(ok2 && s2.kv_heads == 2 && s2.head_dim == 128 && s2.block_size == 8,
+              "PASS 38.6: parse_checkpoint_shape_json must skip outer null and prefer dflash_config over text_config");
+        const uint64_t kv8_1 = vx::spec::dflash2::kv_bytes_per_slot(s8.layers, s8.kv_heads, s8.head_dim, 16384);
+        const uint64_t kv2_1 = vx::spec::dflash2::kv_bytes_per_slot(s2.layers, s2.kv_heads, s2.head_dim, 16384);
+        check(kv8_1 == (320ULL << 20) && kv8_1 * 8ULL == (2560ULL << 20),
+              "PASS 38.6: 8-KV-head 8x16384 KV must be exact 2560 MiB");
+        check(kv2_1 == (80ULL << 20) && kv2_1 * 8ULL == (640ULL << 20),
+              "PASS 38.6: 2-KV-head 8x16384 KV must be exact 640 MiB");
+        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, 8, 16384, false);
+        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, 8, 16384, false);
+        check(vram8 - vram2 == (1920ULL << 20),
+              "PASS 38.6: 8-KV-head vs 2-KV-head total VRAM delta at 8x16384 must be exact 1920 MiB");
+      }
+
+      // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
+      {
+        auto in_dev2 = make_qwen4_pcie_in(2, 12ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_dev2.dflash2_device = 2;     // primary engine off-rank on GPU 2
+        in_dev2.dflash2_bytes = 1'200'000'000ull;
+        const auto tp_off = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(tp_off.fits && tp_off.stages[0].resident >= 0.999 && tp_off.stages[1].resident >= 0.999,
+              "PASS 38.7: off-rank primary DFlash2 (dev 2) leaves ranks 0 & 1 100% resident");
+        in_dev2.dflash2_device2 = 0;    // secondary engine on TP rank 0!
+        in_dev2.dflash2_bytes2 = 1'200'000'000ull;
+        const auto tp_dev2 = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(!tp_dev2.fits || tp_dev2.stages[0].resident < 0.999,
+              "PASS 38.7: dflash2_device2 on TP rank 0 must deduct engine2 VRAM from rank 0");
+        // Disabled prefer_tp_for_dflash2 (e.g. --policies none) must deduct 0 bytes on both ranks
+        in_dev2.prefer_tp_for_dflash2 = false;
+        const auto tp_none = vx::multi::plan_tp_ep(in_dev2, {0, 1});
+        check(tp_none.fits && tp_none.stages[0].resident >= 0.999 && tp_none.stages[1].resident >= 0.999,
+              "PASS 38.7: prefer_tp_for_dflash2=false (--policies none) must deduct 0 DFlash2 bytes");
+      }
+
+      // 38.8: optimal_serve_kv_budget with both pin_slots & pin_ctx computes real fv (not bogus 1.0)
+      {
+        const auto bgt = vx::plan::optimal_serve_kv_budget(
+            /*free_vram_b=*/12ULL << 30, /*dense_b=*/1'500'000'000ULL, /*routed_exp_b=*/9'000'000'000ULL,
+            /*kv_b_per_tok=*/20'480ULL, /*state_b_per_slot=*/100'000'000ULL,
+            /*link_gbs=*/24.0, /*cpu_lane_gbs=*/20.0,
+            /*req_slots_hint=*/16, /*ctx_hint=*/8192, /*hbm_gbs=*/900.0,
+            /*pin_slots=*/true, /*pin_ctx=*/true,
+            /*extra_fixed_b=*/1'680'000'000ULL, /*phys_vram_b=*/12ULL << 30, /*full_residency_cliff=*/true);
+        check(bgt.slots == 16 && bgt.ctx == 8192 && bgt.fv_with_budget < 0.99,
+              "PASS 38.8: pinned slots+ctx exceeding VRAM must report real fv_with_budget < 1.0");
+      }
+
+      // 38.9: Hetero [12G slow (3060), 24G fast (3090)] and Narrow 2x24G (x4) keep 1x24G + DFlash2 instead of 2-card PP
+      {
+        auto in_h1224 = make_qwen4_pcie_in(2, 12ULL << 30, 24ULL << 30, 24.0, true, 380'000'000ull);
+        in_h1224.cards[0].speed = 0.40;
+        in_h1224.cards[0].vram_bw_gbs = 360.0;
+        in_h1224.dflash2_bytes = 1'300'000'000ull;
+        const auto p_h1224 = vx::multi::select_optimal_auto_plan(in_h1224, {0, 1}, true, true);
+        check(p_h1224.fits && p_h1224.stages.size() == 1 && p_h1224.stages[0].card == 1 &&
+                  p_h1224.stages[0].resident >= 0.999,
+              "PASS 38.9: Hetero [12G 3060, 24G 3090] fitting 100% on 24G with DFlash2 must pick 1x24G instead of 2-card PP");
+        auto in_narrow2 = make_qwen4_pcie_in(2, 24ULL << 30, 24ULL << 30, 3.2, true, 380'000'000ull);
+        in_narrow2.dflash2_bytes = 1'300'000'000ull;
+        const auto p_nar = vx::multi::select_optimal_auto_plan(in_narrow2, {0, 1}, true, true);
+        check(p_nar.fits && p_nar.stages.size() == 1 && p_nar.stages[0].resident >= 0.999,
+              "PASS 38.9: Narrow PCIe x4 2x24G fitting 100% on 1x24G with DFlash2 must pick 1x24G");
+      }
+
+      // 38.10: Hetero [24G (dev 0), 12G (dev 1)] puts largest VRAM LAST (terminal DFlash2 rank) and unlocks TpEp
+      {
+        auto in_rev = make_qwen4_pcie_in(2, 24ULL << 30, 12ULL << 30, 24.0, true, 470'000'000ull);
+        in_rev.dflash2_bytes = 1'400'000'000ull;
+        // Without reordering, card 1 (12 GiB) is terminal and fails 100% residency (9.4G + 1.4G + dense + fixed > 12 GiB).
+        // With VRAM-ascending TP ordering, card 0 (24 GiB) is placed last and absorbs DFlash2 cleanly!
+        const auto p_rev_sub = vx::multi::select_optimal_auto_plan(in_rev, {0, 1}, /*allow_subset=*/true, true);
+        check(p_rev_sub.fits && p_rev_sub.mode == vx::multi::ParallelMode::TpEp &&
+                  p_rev_sub.stages.size() == 2 && p_rev_sub.stages.back().card == 0,
+              "PASS 38.10: Hetero [24G, 12G] auto-subset must place 24G last as terminal rank and unlock TpEp");
+        const auto p_rev_exp = vx::multi::select_optimal_auto_plan(in_rev, {0, 1}, /*allow_subset=*/false, true);
+        check(p_rev_exp.fits && p_rev_exp.mode == vx::multi::ParallelMode::TpEp &&
+                  p_rev_exp.stages.size() == 2 && p_rev_exp.stages.back().card == 0,
+              "PASS 38.10: Hetero [24G, 12G] explicit --stages 0,1 must place 24G last and unlock TpEp");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

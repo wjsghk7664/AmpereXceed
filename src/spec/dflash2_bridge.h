@@ -106,12 +106,6 @@ struct DraftReq {
   bool relaxed_now = false;
 };
 
-// Shared topology eligibility check for standalone DFlash2 / DMTP attachment
-// (all tap layers must reside on one rank: single-card or single-clique TP+EP).
-inline bool topology_allows_attach(bool has_multi_stages, size_t n_planned_stages, bool planned_tp_ep) {
-  return !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
-}
-
 // Propose draft chain for one request (tokens AFTER root_token, length 0..burst_max_draft).
 // Returns true if DFlash2 handled this draft call, false to fall back to MTP/root-only.
 bool propose_chain(Session* s, const DraftReq& req,

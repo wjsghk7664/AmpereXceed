@@ -43,6 +43,7 @@
 #include "gpu/arch_policy.cuh"
 #include "platform/platform.h"
 #include "quant/dequant.h"
+#include "spec/dmtp_policy.h"
 
 namespace vx::spec::dflash2 {
 
@@ -5264,7 +5265,7 @@ class DFlash2Engine {
     if (max_kv_slots > 1) {
       size_t free_b = 0, tot_b = 0;
       (void)cudaMemGetInfo(&free_b, &tot_b);
-      const size_t per_slot_kv = static_cast<size_t>(kLayers) * 2 * static_cast<size_t>(max_ctx) * kKVDim * sizeof(__half);
+      const size_t per_slot_kv = static_cast<size_t>(kv_bytes_per_slot(kLayers, kKVHeads, kHeadDim, max_ctx));
       const size_t safe_free = (free_b > (1024ULL << 20)) ? (free_b - (1024ULL << 20))
                                                           : ((free_b > (768ULL << 20)) ? (free_b / 3) : 0);
       const size_t budget_b = std::min<size_t>(4ULL << 30, std::max(free_b > (1ULL << 30) ? (free_b / 3) : 0, safe_free));

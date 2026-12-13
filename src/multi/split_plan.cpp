@@ -2779,9 +2779,11 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
         const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
         const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+        const uint64_t emb_rows = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;
         const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
                           : (mf.tensor("output") ? mf.tensor("output") : emb_t);
         const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+        const uint64_t out_rows = (out_t && out_t->shape.size() >= 2) ? out_t->shape[1] : 0ULL;
         if (da.dev1 >= 0) {
           for (const auto& g : pr.gpus) {
             if (g.index == da.dev1 && g.error.empty()) {
@@ -2804,10 +2806,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         // the execution card's compute capability (matching dflash2_engine.cuh:4889 and dflash2_cuda.cu:1969,2165).
         const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
-            16ULL << 30, {}, out_type, 8);
+            16ULL << 30, {}, out_type, 8, emb_rows, out_rows);
         const auto vp1_64k = spec::dflash2::make_env_engine_vram_params(
             *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
-            8ULL << 30, {}, out_type, 8);
+            8ULL << 30, {}, out_type, 8, emb_rows, out_rows);
         auto vp1_128k_noq4 = vp1_128k;
         vp1_128k_noq4.cc_major = 6;
         vp1_128k_noq4.q4_mode = 0;

@@ -551,9 +551,11 @@ class GpuBackend final : public Backend {
     const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
     const auto* emb_t_d2 = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
     const int emb_type_d2 = emb_t_d2 ? static_cast<int>(emb_t_d2->type) : 8;
+    const uint64_t emb_rows_d2 = (emb_t_d2 && emb_t_d2->shape.size() >= 2) ? emb_t_d2->shape[1] : 0ULL;
     const auto* out_t_d2 = mf.tensor("output.weight") ? mf.tensor("output.weight")
                          : (mf.tensor("output") ? mf.tensor("output") : emb_t_d2);
     const int out_type_d2 = out_t_d2 ? static_cast<int>(out_t_d2->type) : emb_type_d2;
+    const uint64_t out_rows_d2 = (out_t_d2 && out_t_d2->shape.size() >= 2) ? out_t_d2->shape[1] : 0ULL;
     const std::filesystem::path gguf_dir_d2 =
         mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     auto cc_major_for_dev = [&](int dev_idx, int fallback = 8) -> int {
@@ -582,7 +584,7 @@ class GpuBackend final : public Backend {
       const int cc1 = cc_major_for_dev(primary_dev >= 0 ? primary_dev : d1_phys_dev, c.card.cc_major);
       const auto vp1 = spec::dflash2::make_env_engine_vram_params(
           *d2_env, d2_shape_bgt, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, cur_slots, cur_ctx,
-          d1_phys_vram, {}, out_type_d2, cc1);
+          d1_phys_vram, {}, out_type_d2, cc1, emb_rows_d2, out_rows_d2);
       const uint64_t kv_1tok = spec::dflash2::kv_bytes_per_slot(
           d2_shape_bgt.layers, d2_shape_bgt.kv_heads, d2_shape_bgt.head_dim, 1);
       auto make_curve_for_rank = [&](int dev_idx, const spec::dflash2::EngineVramParams& vp,
@@ -1380,7 +1382,7 @@ class GpuBackend final : public Backend {
       const int eff_slots = on_secondary ? 1 : target_slots;
       const auto vp_res = spec::dflash2::make_env_engine_vram_params(
           *d2_env, d2_shape_res, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, eff_slots, target_ctx,
-          dev_phys, {}, out_type_d2, cc_maj);
+          dev_phys, {}, out_type_d2, cc_maj, emb_rows_d2, out_rows_d2);
       target_c.dflash2_reserve_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape_res, vp_res);
     };
     if (!has_multi_stages) {

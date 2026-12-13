@@ -4608,7 +4608,7 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
-  const int vc = D.vocab > 0 ? D.vocab : 248320;
+  const int vc = target_valid_vocab > 0 ? target_valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers);

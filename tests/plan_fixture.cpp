@@ -4466,26 +4466,70 @@ int main(int argc, char** argv) {
           std::ofstream vf(v128, std::ios::binary);
           vf << "0\n1\n248077\n248128\n";  // contains ID 248128 (>= 248128, valid only for 248320!)
         }
+        const auto v128_bin = td.dir / "qwen4_enko_vocab128k_ids.bin";
+        {
+          const int32_t ids[4] = {0, 1, 248077, 248128};
+          std::ofstream bf(v128_bin, std::ios::binary);
+          bf.write(reinterpret_cast<const char*>(ids), sizeof(ids));
+        }
         const std::string td_utf8 = vx::platform::path_to_utf8(td.dir);
         const std::string v128_utf8 = vx::platform::path_to_utf8(v128);
+        const std::string v128_bin_utf8 = vx::platform::path_to_utf8(v128_bin);
         ScopedEnv unset_v("VX_DFLASH2_VOCAB", nullptr);
+        // Forward case: drafter vocab 248128 < target & tensor rows 248320
         const auto shape_small = vx::spec::dflash2::read_checkpoint_shape(td_utf8, 2048, 248320);
         check(shape_small.vocab == 248128, "PASS 38.15: checkpoint vocab_size must parse as 248128");
-        const int eff_v = std::min(shape_small.vocab, 248320);
-        check(eff_v == 248128, "PASS 38.15: effective active_vocab(248128, 248320) must be 248128");
+        const int eff_v = vx::spec::dflash2::resolve_active_vocab(shape_small.vocab, 248320, 248320, 248320);
+        check(eff_v == 248128, "PASS 38.15: resolve_active_vocab(248128, 248320, 248320, 248320) must be 248128");
         const std::string auto_small = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_v, true, td.dir);
         const std::string auto_full = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
         check(auto_small.empty() && !auto_full.empty(),
               "PASS 38.15: auto-vocab must skip bundled 248320 vocab files for active_vocab=248128 while selecting them for 248320");
         const auto vp_small = vx::spec::dflash2::make_env_engine_vram_params(
-            td_utf8, shape_small, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8);
+            td_utf8, shape_small, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248320);
         check(vp_small.head_vocab_rows == 248128,
               "PASS 38.15: planner head_vocab_rows must stay full active vocab 248128 matching runtime");
+        // Reverse case (R9-P1-1): drafter vocab 248320, physical tensor rows 248320, target tokenizer vocab 248128
+        vx::spec::dflash2::CheckpointShape shape_248320 = shape_small;
+        shape_248320.vocab = 248320;
+        const int eff_rev = vx::spec::dflash2::resolve_active_vocab(shape_248320.vocab, 248128, 248320, 248320);
+        check(eff_rev == 248128, "PASS 38.15: reverse case resolve_active_vocab(248320, 248128, 248320, 248320) must be 248128");
+        const std::string auto_rev = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_rev, true, td.dir);
+        check(auto_rev.empty(),
+              "PASS 38.15: reverse case (target tokenizer 248128 < physical rows 248320) must also skip bundled 248320 vocab files");
+        const auto vp_rev = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_248320, td.dir, 8, 248128, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248320);
+        check(vp_rev.head_vocab_rows == 248128,
+              "PASS 38.15: reverse case planner head_vocab_rows must be 248128 matching runtime");
+        // Tensor-row-bound case: drafter 248320, target 248320, out_rows 248128
+        const auto vp_out = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_248320, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8, 248320, 248128);
+        check(vp_out.head_vocab_rows == 248128,
+              "PASS 38.15: physical out_rows=248128 must bound planner head_vocab_rows to 248128");
+        // Explicit VX_DFLASH2_VOCAB override path + strict [0, active_vocab) token ID validation (text & binary)
         {
           ScopedEnv explicit_v("VX_DFLASH2_VOCAB", v128_utf8.c_str());
-          const std::string exp_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_v, true, td.dir);
+          const std::string exp_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_rev, true, td.dir);
           check(exp_path == v128_utf8,
                 "PASS 38.15: explicit VX_DFLASH2_VOCAB override must still be returned for runtime range validation");
+          bool rej_txt = false;
+          try {
+            (void)vx::spec::dflash2::load_compact_vocab_ids(exp_path, eff_rev, 262144);
+          } catch (const std::runtime_error&) {
+            rej_txt = true;
+          }
+          check(rej_txt, "PASS 38.15: explicit text vocab containing ID 248128 must be rejected for active_vocab=248128");
+          bool rej_bin = false;
+          try {
+            (void)vx::spec::dflash2::load_compact_vocab_ids(v128_bin_utf8, eff_rev, 262144);
+          } catch (const std::runtime_error&) {
+            rej_bin = true;
+          }
+          check(rej_bin, "PASS 38.15: explicit binary vocab containing ID 248128 must be rejected for active_vocab=248128");
+          const auto ok_txt = vx::spec::dflash2::load_compact_vocab_ids(exp_path, 248320, 262144);
+          const auto ok_bin = vx::spec::dflash2::load_compact_vocab_ids(v128_bin_utf8, 248320, 262144);
+          check(ok_txt.size() == 4 && ok_txt[3] == 248128 && ok_bin == ok_txt,
+                "PASS 38.15: valid text and binary vocab containing ID 248128 must load cleanly for active_vocab=248320");
         }
         {
           ScopedEnv off_v("VX_DFLASH2_VOCAB", "none");
@@ -4494,7 +4538,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r8) verified");
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r9) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

@@ -5011,7 +5011,7 @@ class DFlash2Engine {
       if (eff_rows == 0 || eff_rows > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("dflash2: invalid active vocabulary size between drafter and target GGUF");
       }
-      kActiveVocab = static_cast<int>(eff_rows);
+      kActiveVocab = resolve_active_vocab(kVocab, target_valid_vocab, emb_rows, out_rows);
       if (kMaskTok < 0 || kMaskTok >= kEmbdRows) {
         throw std::runtime_error("dflash2: mask_token_id " + std::to_string(kMaskTok) +
                                  " outside target physical embedding rows " + std::to_string(kEmbdRows));
@@ -5068,84 +5068,7 @@ class DFlash2Engine {
       resolved_vocab_file = eff_vocab_txt;
       std::vector<int32_t> keep_ids;
       if (!eff_vocab_txt.empty()) {
-        const auto vocab_path = vx::platform::utf8_path(eff_vocab_txt);
-        std::vector<uint8_t> seen_id(static_cast<size_t>(kActiveVocab), 0u);
-        const bool is_bin = (eff_vocab_txt.size() >= 4 &&
-                             eff_vocab_txt.compare(eff_vocab_txt.size() - 4, 4, ".bin") == 0);
-        if (is_bin) {
-          std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
-          if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-          const std::streamoff sz = vf.tellg();
-          if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + eff_vocab_txt);
-          const uint64_t raw_cnt = static_cast<uint64_t>(sz) / 4ULL;
-          if (raw_cnt > static_cast<uint64_t>(kMaxTopkVocab)) {
-            throw std::runtime_error("dflash2: binary VX_DFLASH2_VOCAB entry count " + std::to_string(raw_cnt) +
-                                     " exceeds top-k kernel limit " + std::to_string(kMaxTopkVocab));
-          }
-          vf.seekg(0, std::ios::beg);
-          std::vector<int32_t> raw_ids(static_cast<size_t>(raw_cnt));
-          vf.read(reinterpret_cast<char*>(raw_ids.data()), sz);
-          if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + eff_vocab_txt);
-          keep_ids.reserve(raw_ids.size());
-          for (int32_t id : raw_ids) {
-            if (id < 0 || id >= kActiveVocab) {
-              throw std::runtime_error("dflash2: token ID " + std::to_string(id) +
-                                       " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
-                                       ") in binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-            }
-            if (seen_id[static_cast<size_t>(id)]) {
-              throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                       " in binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-            }
-            seen_id[static_cast<size_t>(id)] = 1u;
-            keep_ids.push_back(id);
-          }
-        } else {
-          std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
-          if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-          const std::streamoff sz = vf.tellg();
-          constexpr std::streamoff kMaxTextVocabBytes = static_cast<std::streamoff>(16LL << 20);  // 16 MiB cap
-          if (sz <= 0 || sz > kMaxTextVocabBytes) {
-            throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + eff_vocab_txt);
-          }
-          vf.seekg(0, std::ios::beg);
-          std::string text(static_cast<size_t>(sz), '\0');
-          vf.read(text.data(), sz);
-          if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-          const char* p = text.c_str();
-          const char* end_all = p + text.size();
-          auto is_ws = [](char ch) {
-            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-          };
-          while (p < end_all) {
-            while (p < end_all && is_ws(*p)) ++p;
-            if (p >= end_all) break;
-            errno = 0;
-            char* end_tok = nullptr;
-            const long long raw_id = std::strtoll(p, &end_tok, 10);
-            if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
-              throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-            }
-            if (raw_id < 0 || raw_id >= static_cast<long long>(kActiveVocab)) {
-              throw std::runtime_error("dflash2: token ID " + std::to_string(raw_id) +
-                                       " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
-                                       ") in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-            }
-            const int32_t id = static_cast<int32_t>(raw_id);
-            if (seen_id[static_cast<size_t>(id)]) {
-              throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                       " in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
-            }
-            if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
-              throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
-                                       std::to_string(kMaxTopkVocab) + ": " + eff_vocab_txt);
-            }
-            seen_id[static_cast<size_t>(id)] = 1u;
-            keep_ids.push_back(id);
-            p = end_tok;
-          }
-        }
-        if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
+        keep_ids = load_compact_vocab_ids(eff_vocab_txt, kActiveVocab, kMaxTopkVocab);
       }
 
       const size_t head_n = keep_ids.empty() ? static_cast<size_t>(kActiveVocab) : keep_ids.size();

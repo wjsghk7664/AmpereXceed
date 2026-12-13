@@ -4,11 +4,14 @@
 // and host-only CI / ASan unit tests exercise the exact same policy math.
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,11 +91,25 @@ struct EngineVramParams {
   int q4_mode = 0;          // VX_DFLASH2_Q4 (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
   int emb_ggml_type = 8;    // 23=IQ4_XS (136 B / 256 elems), else Q8_0 (34 B / 32 elems) per dflash2_engine.cuh:5070
   int out_ggml_type = -1;   // target output.weight ggml type (8=Q8_0, 14=Q6_K; <0 falls back to emb_ggml_type)
-  int target_vocab = 0;     // target GGUF vocab (0 = shape.vocab)
+  int target_vocab = 0;     // target GGUF tokenizer vocab (0 = shape.vocab)
+  uint64_t emb_rows = 0;    // target token_embd physical rows (0 = unspecified)
+  uint64_t out_rows = 0;    // target output physical rows (0 = unspecified)
   int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
   bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
   int cc_major = 8;         // execution GPU compute capability major (< 7 disables Q4 matching CUDA loader)
 };
+
+// Single source of truth for effective active vocabulary shared by host planner and CUDA loader:
+// min(drafter_vocab, target_vocab, emb_rows, out_rows) over all positive bounds.
+inline int resolve_active_vocab(int ckpt_vocab, int target_vocab,
+                                uint64_t emb_rows = 0, uint64_t out_rows = 0) {
+  uint64_t eff = static_cast<uint64_t>(std::max(1, ckpt_vocab));
+  if (target_vocab > 0) eff = std::min<uint64_t>(eff, static_cast<uint64_t>(target_vocab));
+  if (emb_rows > 0) eff = std::min<uint64_t>(eff, emb_rows);
+  if (out_rows > 0) eff = std::min<uint64_t>(eff, out_rows);
+  const uint64_t imax = static_cast<uint64_t>(std::numeric_limits<int>::max());
+  return static_cast<int>(std::max<uint64_t>(1, std::min<uint64_t>(eff, imax)));
+}
 
 inline uint64_t mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool allow_q4) {
   const uint64_t elems = static_cast<uint64_t>(std::max(0, N)) * static_cast<uint64_t>(std::max(0, K));
@@ -121,7 +138,7 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   const int conv_proj = 4 * std::max(1, H / std::max(1, shape.conv_group_size));
   const int sel_rank = std::max(16, shape.sel_rank);
   const int ckpt_vocab = std::max(1, shape.vocab);
-  const int active_vocab = (p.target_vocab > 0) ? std::min(ckpt_vocab, p.target_vocab) : ckpt_vocab;
+  const int active_vocab = resolve_active_vocab(ckpt_vocab, p.target_vocab, p.emb_rows, p.out_rows);
   const int head_vocab = (p.head_vocab_rows > 0) ? std::min(active_vocab, p.head_vocab_rows) : active_vocab;
 
   const int eff_q4_mode = resolve_q4_mode(p.q4_mode, p.cc_major);
@@ -149,10 +166,11 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
 
   // Target GGUF input embedding (`d_emb_raw`: IQ4_XS kept native, all other types stored as Q8_0).
+  const int emb_vocab = (p.emb_rows > 0) ? resolve_active_vocab(ckpt_vocab, 0, p.emb_rows, 0) : active_vocab;
   const uint64_t emb_row_b = (p.emb_ggml_type == 23)
                                  ? (static_cast<uint64_t>(H / 256) * 136ull)
                                  : (static_cast<uint64_t>(H / 32) * 34ull);
-  weights_b += static_cast<uint64_t>(active_vocab) * emb_row_b;
+  weights_b += static_cast<uint64_t>(emb_vocab) * emb_row_b;
 
   // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
   const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
@@ -376,6 +394,95 @@ inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
   return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
 }
 
+// Parses and validates a compact output-vocab file (.txt or .bin) against [0, active_vocab).
+// Shared by CUDA loader (`dflash2_engine.cuh`) and host regression tests.
+inline std::vector<int32_t> load_compact_vocab_ids(const std::string& vocab_file, int active_vocab,
+                                                   int max_topk_vocab) {
+  if (active_vocab <= 0 || max_topk_vocab <= 0) {
+    throw std::runtime_error("dflash2: invalid active_vocab/max_topk_vocab for VX_DFLASH2_VOCAB");
+  }
+  const auto vocab_path = vx::platform::utf8_path(vocab_file);
+  std::vector<int32_t> keep_ids;
+  std::vector<uint8_t> seen_id(static_cast<size_t>(active_vocab), 0u);
+  const bool is_bin = (vocab_file.size() >= 4 &&
+                       vocab_file.compare(vocab_file.size() - 4, 4, ".bin") == 0);
+  if (is_bin) {
+    std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
+    if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + vocab_file);
+    const std::streamoff sz = vf.tellg();
+    if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + vocab_file);
+    const uint64_t raw_cnt = static_cast<uint64_t>(sz) / 4ULL;
+    if (raw_cnt > static_cast<uint64_t>(max_topk_vocab)) {
+      throw std::runtime_error("dflash2: binary VX_DFLASH2_VOCAB entry count " + std::to_string(raw_cnt) +
+                               " exceeds top-k kernel limit " + std::to_string(max_topk_vocab));
+    }
+    vf.seekg(0, std::ios::beg);
+    std::vector<int32_t> raw_ids(static_cast<size_t>(raw_cnt));
+    vf.read(reinterpret_cast<char*>(raw_ids.data()), sz);
+    if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + vocab_file);
+    keep_ids.reserve(raw_ids.size());
+    for (int32_t id : raw_ids) {
+      if (id < 0 || id >= active_vocab) {
+        throw std::runtime_error("dflash2: token ID " + std::to_string(id) +
+                                 " outside active vocabulary [0, " + std::to_string(active_vocab) +
+                                 ") in binary VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (seen_id[static_cast<size_t>(id)]) {
+        throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                 " in binary VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      seen_id[static_cast<size_t>(id)] = 1u;
+      keep_ids.push_back(id);
+    }
+  } else {
+    std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
+    if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + vocab_file);
+    const std::streamoff sz = vf.tellg();
+    constexpr std::streamoff kMaxTextVocabBytes = static_cast<std::streamoff>(16LL << 20);  // 16 MiB cap
+    if (sz <= 0 || sz > kMaxTextVocabBytes) {
+      throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + vocab_file);
+    }
+    vf.seekg(0, std::ios::beg);
+    std::string text(static_cast<size_t>(sz), '\0');
+    vf.read(text.data(), sz);
+    if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + vocab_file);
+    const char* p = text.c_str();
+    const char* end_all = p + text.size();
+    auto is_ws = [](char ch) {
+      return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+    };
+    while (p < end_all) {
+      while (p < end_all && is_ws(*p)) ++p;
+      if (p >= end_all) break;
+      errno = 0;
+      char* end_tok = nullptr;
+      const long long raw_id = std::strtoll(p, &end_tok, 10);
+      if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
+        throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (raw_id < 0 || raw_id >= static_cast<long long>(active_vocab)) {
+        throw std::runtime_error("dflash2: token ID " + std::to_string(raw_id) +
+                                 " outside active vocabulary [0, " + std::to_string(active_vocab) +
+                                 ") in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      const int32_t id = static_cast<int32_t>(raw_id);
+      if (seen_id[static_cast<size_t>(id)]) {
+        throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                 " in VX_DFLASH2_VOCAB file: " + vocab_file);
+      }
+      if (keep_ids.size() >= static_cast<size_t>(max_topk_vocab)) {
+        throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
+                                 std::to_string(max_topk_vocab) + ": " + vocab_file);
+      }
+      seen_id[static_cast<size_t>(id)] = 1u;
+      keep_ids.push_back(id);
+      p = end_tok;
+    }
+  }
+  if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + vocab_file);
+  return keep_ids;
+}
+
 inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir,
                                                     const CheckpointShape& shape,
                                                     const std::filesystem::path& gguf_dir,
@@ -386,7 +493,9 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
                                                     uint64_t draft_vram_bytes = 0,
                                                     const std::filesystem::path& exe_dir = {},
                                                     int out_ggml_type = -1,
-                                                    int cc_major = 8) {
+                                                    int cc_major = 8,
+                                                    uint64_t emb_rows = 0,
+                                                    uint64_t out_rows = 0) {
   EngineVramParams p;
   p.max_req_slots = max_req_slots;
   p.max_ctx = max_ctx;
@@ -397,7 +506,9 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
   p.emb_ggml_type = emb_ggml_type;
   p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
   p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
-  const int active_v = std::min(std::max(1, shape.vocab), std::max(1, p.target_vocab));
+  p.emb_rows = emb_rows;
+  p.out_rows = out_rows;
+  const int active_v = resolve_active_vocab(shape.vocab, p.target_vocab, emb_rows, out_rows);
   const bool prefer_128k = (draft_vram_bytes == 0 || draft_vram_bytes >= (10ULL << 30));
   p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);

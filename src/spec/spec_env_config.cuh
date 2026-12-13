@@ -1352,9 +1352,11 @@ struct SpecEngine::Impl {
             const auto d2_shape = dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab);
             const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
             const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+            const uint64_t emb_rows = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;
             const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
                               : (mf.tensor("output") ? mf.tensor("output") : emb_t);
             const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+            const uint64_t out_rows = (out_t && out_t->shape.size() >= 2) ? out_t->shape[1] : 0ULL;
             const std::filesystem::path gguf_dir =
                 mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
             auto query_dev_vram = [&](int d, uint64_t fallback) -> uint64_t {
@@ -1384,7 +1386,7 @@ struct SpecEngine::Impl {
             const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
             const auto vp = dflash2::make_env_engine_vram_params(
                 *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
-                d1_phys, {}, out_type, cc_maj);
+                d1_phys, {}, out_type, cc_maj, emb_rows, out_rows);
             cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
           }
         }
@@ -1900,6 +1902,7 @@ struct SpecEngine::Impl {
     if (!out) out = mf.tensor("output");
     if (!out || out->shape.empty() || out->shape[0] == 0) fail("spec: no valid output tensor");
     D.vocab = static_cast<int>(out->n_elems / out->shape.at(0));
+    target_valid_vocab = (hp.n_vocab > 0) ? std::min(D.vocab, hp.n_vocab) : D.vocab;
     special_token_floor = sc.special_token_start;
     if (special_token_floor < 0) {
       if (const auto* tt = mf.kv("tokenizer.ggml.token_type");
@@ -1993,6 +1996,7 @@ struct SpecEngine::Impl {
   }
   int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0, t320_stride = 640;
   int32_t special_token_floor = 0;
+  int target_valid_vocab = 0;
   bool gdn_state_fp16 = false, gdn_ckpt_fp16 = false;
   float* gdn_gx_bounce = nullptr;
   float* gdn_gkv_bounce = nullptr;

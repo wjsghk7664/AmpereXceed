@@ -515,7 +515,7 @@ class GpuBackend final : public Backend {
     const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
-      if (d2m && !d2m->empty()) {
+      if (spec::dflash2::live_enabled() && d2m && !d2m->empty()) {
         if (req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
           return std::min(cap, std::max(32, req_slots * 8));
         }
@@ -540,6 +540,82 @@ class GpuBackend final : public Backend {
       if (sb.kv_per_token > 0) kv_b_per_tok = sb.kv_per_token;
       state_b_per_slot = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
     }
+    const bool d2_build_live = spec::dflash2::live_enabled();
+    const bool allow_d2_env =
+        d2_build_live && !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
+        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
+    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto* emb_t_d2 = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
+    const int emb_type_d2 = emb_t_d2 ? static_cast<int>(emb_t_d2->type) : 8;
+    const auto* out_t_d2 = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                         : (mf.tensor("output") ? mf.tensor("output") : emb_t_d2);
+    const int out_type_d2 = out_t_d2 ? static_cast<int>(out_t_d2->type) : emb_type_d2;
+    const std::filesystem::path gguf_dir_d2 =
+        mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+    auto make_dflash2_kv_curve_for_devs = [&](const std::vector<int>& stage_devs, uint64_t bottleneck_vram,
+                                              int cur_slots, int cur_ctx,
+                                              bool requires_auto_mtp = false) -> plan::ExtraKvCurve {
+      plan::ExtraKvCurve curve{};
+      if (!allow_d2_env || !d2_env || d2_env->empty() || stage_devs.empty()) return curve;
+      const auto da = spec::dflash2::resolve_env_device_assignment();
+      const int target_dev = stage_devs.back();
+      int primary_dev = -1;
+      int secondary_dev = -1;
+      for (int d : stage_devs) {
+        if (da.primary_on(d, target_dev)) primary_dev = d;
+        if (da.secondary_on(d, target_dev)) secondary_dev = d;
+      }
+      if (primary_dev < 0 && secondary_dev < 0) return curve;
+      const auto d2_shape_bgt = spec::dflash2::read_checkpoint_shape(*d2_env, mb.hp.n_embd, mb.hp.n_vocab);
+      const int d1_phys_dev = da.resolved_dev1(target_dev);
+      const auto itp = phys_vram_by_dev.find(d1_phys_dev);
+      const uint64_t d1_phys_vram = (itp != phys_vram_by_dev.end()) ? itp->second : 0ULL;
+      const auto vp1 = spec::dflash2::make_env_engine_vram_params(
+          *d2_env, d2_shape_bgt, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, cur_slots, cur_ctx,
+          d1_phys_vram, {}, out_type_d2);
+      const uint64_t kv_1tok = spec::dflash2::kv_bytes_per_slot(
+          d2_shape_bgt.layers, d2_shape_bgt.kv_heads, d2_shape_bgt.head_dim, 1);
+      auto make_curve_for_rank = [&](int dev_idx, const spec::dflash2::EngineVramParams& vp,
+                                     int fixed_sl) -> plan::ExtraKvCurve {
+        plan::ExtraKvCurve cv{};
+        uint64_t kv_b = 0, init_peak_b = 0, steady_fixed_b = 0;
+        (void)spec::dflash2::estimate_engine_vram_bytes(
+            d2_shape_bgt, vp, &kv_b, &init_peak_b, &steady_fixed_b);
+        const auto itv = stage_eff_vram_by_dev.find(dev_idx);
+        const uint64_t dev_vram = (itv != stage_eff_vram_by_dev.end() && itv->second > 0) ? itv->second : bottleneck_vram;
+        cv.kv_per_tok = kv_1tok;
+        cv.min_ctx = 4096;
+        cv.max_slots = spec::dflash2::kMaxBatchReqs;
+        cv.cap_bytes = spec::dflash2::kMaxKvCacheBudgetBytes;
+        cv.fixed_b = steady_fixed_b;
+        cv.min_total_b = init_peak_b;
+        cv.surplus_b = (dev_vram > bottleneck_vram) ? (dev_vram - bottleneck_vram) : 0ULL;
+        cv.fixed_slots = fixed_sl;
+        cv.requires_auto_mtp = requires_auto_mtp;
+        return cv;
+      };
+      if (primary_dev >= 0 && secondary_dev < 0) {
+        return make_curve_for_rank(primary_dev, vp1, 0);
+      }
+      if (secondary_dev >= 0 && primary_dev < 0) {
+        auto vp2 = vp1;
+        vp2.max_req_slots = 1;
+        return make_curve_for_rank(secondary_dev, vp2, 1);
+      }
+      auto vp2 = vp1;
+      vp2.max_req_slots = 1;
+      const auto c1 = make_curve_for_rank(primary_dev, vp1, 0);
+      const auto c2 = make_curve_for_rank(secondary_dev, vp2, 1);
+      const uint64_t req1 = spec::dflash2::estimate_engine_vram_bytes(d2_shape_bgt, vp1);
+      const uint64_t net1 = req1 > c1.surplus_b ? (req1 - c1.surplus_b) : 0ULL;
+      const uint64_t req2 = spec::dflash2::estimate_engine_vram_bytes(d2_shape_bgt, vp2);
+      const uint64_t net2 = req2 > c2.surplus_b ? (req2 - c2.surplus_b) : 0ULL;
+      curve = (net2 > net1) ? c2 : c1;
+      if (net2 <= net1 && net2 > 0) {
+        curve.min_total_b = std::max(curve.min_total_b, c1.surplus_b + net2);
+      }
+      return curve;
+    };
     {
       probe::Result pr;
       probe::Options po;
@@ -621,9 +697,7 @@ class GpuBackend final : public Backend {
           Opt pre_opts = eff_opts;
           pre_opts["vx_quiet_preselect"] = "1";
           spec::SpecConfig sc_pre;
-          sc_pre.allow_dflash2 = !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
-                                 c_pre.sel.mode == kern::Mode::Default && !c_pre.sel.require_batch_invariance &&
-                                 !c_pre.sel.verify && !o.count("arm");
+          sc_pre.allow_dflash2 = allow_d2_env;
           sc_pre.max_rows = std::max(40, c_pre.max_rows);
           sc_pre.max_req = pre_slots;
           sc_pre.max_save = parse_strict_int(get(o, "max-save", "24"), "--max-save");
@@ -711,9 +785,7 @@ class GpuBackend final : public Backend {
             c_pre_exp.max_rows = align_bucket(explicit_rows ? parsed_engine_rows
                                                             : default_engine_max_rows(true, min_stage_tier_vram, slots));
             spec::SpecConfig sc_pre_exp;
-            sc_pre_exp.allow_dflash2 = !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
-                                       c_pre_exp.sel.mode == kern::Mode::Default && !c_pre_exp.sel.require_batch_invariance &&
-                                       !c_pre_exp.sel.verify && !o.count("arm");
+            sc_pre_exp.allow_dflash2 = allow_d2_env;
             sc_pre_exp.max_rows = std::max(40, c_pre_exp.max_rows);
             sc_pre_exp.max_req = slots;
             sc_pre_exp.max_save = parse_strict_int(get(o, "max-save", "24"), "--max-save");
@@ -914,73 +986,10 @@ class GpuBackend final : public Backend {
                              sb.ple_per_request + sb.ring_per_request;
             // TP+EP per-rank fixed beyond kPreCtxMargin: S2 Tree+MTP (~0.78 GB) + graphs/buffers/allocator margin (~0.90 GB).
             bgt_extra_fixed = std::min<uint64_t>(bgt_vram / 4, 1'680'000'000ULL);
-            const auto d2m_bgt = platform::env_utf8("VX_DFLASH2_MODEL");
-            const bool d2_bgt_active =
-                d2m_bgt && !d2m_bgt->empty() && !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
-                c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
-            if (d2_bgt_active && !planned_stage_devs.empty()) {
-              const auto da = spec::dflash2::resolve_env_device_assignment();
-              const int target_dev = planned_stage_devs.back();
-              int primary_dev = -1;
-              int secondary_dev = -1;
-              for (int d : planned_stage_devs) {
-                if (da.primary_on(d, target_dev)) primary_dev = d;
-                if (da.secondary_on(d, target_dev)) secondary_dev = d;
-              }
-              if (primary_dev >= 0 || secondary_dev >= 0) {
-                const auto d2_shape_bgt = spec::dflash2::read_checkpoint_shape(*d2m_bgt, mb.hp.n_embd, mb.hp.n_vocab);
-                const std::filesystem::path gguf_dir =
-                    mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
-                const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
-                const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
-                const int d1_phys_dev = da.resolved_dev1(target_dev);
-                const auto itp = phys_vram_by_dev.find(d1_phys_dev);
-                const uint64_t d1_phys_vram = (itp != phys_vram_by_dev.end()) ? itp->second : 0ULL;
-                const auto vp1 = spec::dflash2::make_env_engine_vram_params(
-                    *d2m_bgt, d2_shape_bgt, gguf_dir, emb_type, mb.hp.n_vocab, slots, c.max_context,
-                    d1_phys_vram);
-                const uint64_t kv_1tok = spec::dflash2::kv_bytes_per_slot(
-                    d2_shape_bgt.layers, d2_shape_bgt.kv_heads, d2_shape_bgt.head_dim, 1);
-                auto make_curve_for_rank = [&](int dev_idx, const spec::dflash2::EngineVramParams& vp,
-                                               int fixed_sl) -> plan::ExtraKvCurve {
-                  plan::ExtraKvCurve cv{};
-                  uint64_t kv_b = 0, init_peak_b = 0, steady_fixed_b = 0;
-                  (void)spec::dflash2::estimate_engine_vram_bytes(
-                      d2_shape_bgt, vp, &kv_b, &init_peak_b, &steady_fixed_b);
-                  const auto itv = stage_eff_vram_by_dev.find(dev_idx);
-                  const uint64_t dev_vram = (itv != stage_eff_vram_by_dev.end() && itv->second > 0) ? itv->second : bgt_vram;
-                  cv.kv_per_tok = kv_1tok;
-                  cv.min_ctx = 4096;
-                  cv.max_slots = spec::dflash2::kMaxBatchReqs;
-                  cv.cap_bytes = spec::dflash2::kMaxKvCacheBudgetBytes;
-                  cv.fixed_b = steady_fixed_b;
-                  cv.min_total_b = init_peak_b;
-                  cv.surplus_b = (dev_vram > bgt_vram) ? (dev_vram - bgt_vram) : 0ULL;
-                  cv.fixed_slots = fixed_sl;
-                  return cv;
-                };
-                if (primary_dev >= 0 && secondary_dev < 0) {
-                  d2_kv_curve = make_curve_for_rank(primary_dev, vp1, 0);
-                } else if (secondary_dev >= 0 && primary_dev < 0) {
-                  auto vp2 = vp1;
-                  vp2.max_req_slots = 1;
-                  d2_kv_curve = make_curve_for_rank(secondary_dev, vp2, 1);
-                } else {
-                  auto vp2 = vp1;
-                  vp2.max_req_slots = 1;
-                  const auto c1 = make_curve_for_rank(primary_dev, vp1, 0);
-                  const auto c2 = make_curve_for_rank(secondary_dev, vp2, 1);
-                  const uint64_t req1 = spec::dflash2::estimate_engine_vram_bytes(d2_shape_bgt, vp1);
-                  const uint64_t net1 = req1 > c1.surplus_b ? (req1 - c1.surplus_b) : 0ULL;
-                  const uint64_t req2 = spec::dflash2::estimate_engine_vram_bytes(d2_shape_bgt, vp2);
-                  const uint64_t net2 = req2 > c2.surplus_b ? (req2 - c2.surplus_b) : 0ULL;
-                  d2_kv_curve = (net2 > net1) ? c2 : c1;
-                  if (net2 <= net1 && net2 > 0) {
-                    d2_kv_curve.min_total_b = std::max(d2_kv_curve.min_total_b, c1.surplus_b + net2);
-                  }
-                }
-              }
-            }
+            d2_kv_curve = make_dflash2_kv_curve_for_devs(planned_stage_devs, bgt_vram, slots, c.max_context);
+          } else if (!has_multi_stages) {
+            stage_eff_vram_by_dev[c.device] = eff_vram;
+            d2_kv_curve = make_dflash2_kv_curve_for_devs({c.device}, bgt_vram, slots, c.max_context);
           }
           const int prev_slots = slots;
           const int prev_ctx = c.max_context;
@@ -1026,12 +1035,8 @@ class GpuBackend final : public Backend {
     }
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
-    const bool allow_d2_env =
-        !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
-        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     sc.allow_dflash2 = allow_d2_env;
     sc.auto_max_rows = !explicit_rows;
-    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
     const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
     const bool d2_hybrid_mtp = [&] {
@@ -1188,6 +1193,10 @@ class GpuBackend final : public Backend {
           // Standalone DFlash2 replaces the embedded MTP drafter; skip loading ~0.8 GB of unused MTP weights,
           // while recording the fallback candidate in case the final multi-GPU plan drops to PP/Hybrid.
           sc.pp_fallback_drafter = resolve_auto_mtp();
+          if (!sc.pp_fallback_drafter.empty() && !sc.draft_vocab.empty()) {
+            sc.pp_fallback_draft_vocab = std::move(sc.draft_vocab);
+            sc.draft_vocab.clear();
+          }
           std::fprintf(stderr,
                        "[vx serve] note: standalone VX_DFLASH2_MODEL active; skipping auto-load of unused embedded MTP drafter (saves ~0.8 GB VRAM; set VX_DFLASH2_HYBRID_MTP=1 to keep MTP)\n");
         } else {
@@ -1251,7 +1260,7 @@ class GpuBackend final : public Backend {
       if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.draft_with_main_head) {
         if (!sc.drafter.empty()) {
           sc.draft_vocab = resolve_auto_vocab(sc.drafter);
-        } else if (!sc.pp_fallback_drafter.empty()) {
+        } else if (!sc.pp_fallback_drafter.empty() && sc.pp_fallback_draft_vocab.empty()) {
           sc.pp_fallback_draft_vocab = resolve_auto_vocab(sc.pp_fallback_drafter);
         }
       }
@@ -1288,9 +1297,19 @@ class GpuBackend final : public Backend {
             has_multi_stages ? 900'000'000ULL : (c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL);
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
+        plan::ExtraKvCurve fit_d2_curve{};
+        if (d2_model_on && sc.allow_dflash2 && d2_can_attach_topology && (!d2_is_dmtp_dir || !sc.drafter.empty())) {
+          const bool d2_req_auto_mtp = d2_is_dmtp_dir && drafter_was_auto;
+          if (!has_multi_stages) {
+            stage_eff_vram_by_dev[c.device] = eff_vram;
+            fit_d2_curve = make_dflash2_kv_curve_for_devs({c.device}, fit_vram, slots, c.max_context, d2_req_auto_mtp);
+          } else if (planned_tp_ep && !planned_stage_devs.empty()) {
+            fit_d2_curve = make_dflash2_kv_curve_for_devs(planned_stage_devs, fit_vram, slots, c.max_context, d2_req_auto_mtp);
+          }
+        }
         const auto fit = plan::resolve_kv_budget(fit_vram, stg_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
                                                  kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill || has_multi_stages);
+                                                 pin_slots, pin_ctx, pin_prefill || has_multi_stages, fit_d2_curve);
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           std::fprintf(stderr,
                        "[vx serve] note: disabling auto-discovered MTP drafter on %.2f GB VRAM budget to fit model dense + prefill workspace (pass --drafter <path.vxd> to force)\n",
@@ -1326,55 +1345,18 @@ class GpuBackend final : public Backend {
     }
     auto apply_single_gpu_dflash2_s3_reserve = [&](gpu::Config& target_c, const spec::SpecConfig& target_sc,
                                                    int target_slots, int target_ctx) {
+      target_c.dflash2_reserve_bytes = 0ULL;
       if (!d2_model_on || !target_sc.allow_dflash2 || (d2_is_dmtp_dir && target_sc.drafter.empty()) ||
-          !spec::dflash2::live_enabled() || s3_disabled || o.count("expert-vram-gb")) return;
+          !d2_build_live || s3_disabled || o.count("expert-vram-gb")) return;
       const auto da_single = spec::dflash2::resolve_env_device_assignment();
       if (!da_single.primary_on(target_c.device, target_c.device)) return;
-      const auto env_s3 = platform::env_utf8("VX_S3");
-      const bool env_has_res_ex = (env_s3 && env_s3->find("reserve_extra_mb=") != std::string::npos);
-      const bool env_has_res_gb = (env_s3 && env_s3->find("reserve_gb=") != std::string::npos);
-      const char* q4e = std::getenv("VX_DFLASH2_Q4");
-      const bool q4_res_on = (q4e && std::atoi(q4e) > 0);
       const auto d2_shape_res = spec::dflash2::read_checkpoint_shape(*d2_env, mb.hp.n_embd, mb.hp.n_vocab);
-      const std::filesystem::path gguf_dir =
-          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
-      const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
-      const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
       const auto itp_s = phys_vram_by_dev.find(target_c.device);
       const uint64_t dev_phys = (itp_s != phys_vram_by_dev.end()) ? itp_s->second : target_c.card.vram;
       const auto vp_res = spec::dflash2::make_env_engine_vram_params(
-          *d2_env, d2_shape_res, gguf_dir, emb_type, mb.hp.n_vocab, target_slots, target_ctx, dev_phys);
-      const uint64_t est_d2_mb =
-          (spec::dflash2::estimate_engine_vram_bytes(d2_shape_res, vp_res) + 999'999ULL) / 1'000'000ULL;
-      const int d2_res_mb = static_cast<int>(std::max<uint64_t>(q4_res_on ? 1500ULL : 1800ULL, est_d2_mb));
-      auto append_s3 = [&](const std::string& kv) {
-        auto it = target_c.track_opts.find("s3");
-        if (it == target_c.track_opts.end()) {
-          target_c.track_opts["s3"] = "+" + kv;
-        } else {
-          std::string& s3_opt = it->second;
-          if (!s3_opt.empty() && s3_opt != "+") s3_opt.push_back(';');
-          s3_opt += kv;
-        }
-      };
-      auto has_s3_key = [&](const char* key, bool in_env) -> bool {
-        auto it = target_c.track_opts.find("s3");
-        if (it == target_c.track_opts.end()) return in_env;
-        const std::string& s3_opt = it->second;
-        return (s3_opt.find(key) != std::string::npos) || (!s3_opt.empty() && s3_opt[0] == '+' && in_env);
-      };
-      // Always place DFlash2's required reservation (max of steady state and load-time head packing peak) into
-      // s3:reserve_gb (which S3 honors even with --no-prefill when base prefill reserve is 0, and avoids double subtraction).
-      if (!has_s3_key("reserve_gb=", env_has_res_gb)) {
-        const double s4_base_gb =
-            target_c.prefill_allowed
-                ? (target_c.prefill_workspace_bytes >= 0 ? static_cast<double>(target_c.prefill_workspace_bytes) / 1e9 : 2.60)
-                : 0.0;
-        const double d2_res_gb = static_cast<double>(d2_res_mb) / 1000.0;
-        append_s3(std::format("reserve_gb={:.3f}", s4_base_gb + d2_res_gb));
-      } else if (!has_s3_key("reserve_extra_mb=", env_has_res_ex)) {
-        append_s3(std::format("reserve_extra_mb={}", d2_res_mb));
-      }
+          *d2_env, d2_shape_res, gguf_dir_d2, emb_type_d2, mb.hp.n_vocab, target_slots, target_ctx,
+          dev_phys, {}, out_type_d2);
+      target_c.dflash2_reserve_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape_res, vp_res);
     };
     if (!has_multi_stages) {
       apply_single_gpu_dflash2_s3_reserve(c, sc, slots, c.max_context);
@@ -1524,6 +1506,18 @@ class GpuBackend final : public Backend {
           sc.staging_slots = 96;
         }
       }
+      if (d2_model_on && sc.allow_dflash2 && !d2_hybrid_mtp && drafter_was_auto && !sc.drafter.empty()) {
+        // Multi-GPU previously loaded auto-MTP because PP could not attach standalone DFlash2; on single-GPU fallback
+        // standalone DFlash2 attaches directly, so drop the unused auto-MTP to reclaim ~0.8 GB VRAM.
+        sc.pp_fallback_drafter = std::move(sc.drafter);
+        sc.drafter.clear();
+        if (!sc.draft_vocab.empty()) {
+          sc.pp_fallback_draft_vocab = std::move(sc.draft_vocab);
+          sc.draft_vocab.clear();
+        }
+        sc.draft_pph.clear();
+        drafter_was_auto = false;
+      }
       if (fb_eff_vram > 0) {
         const uint64_t s4_min_b =
             c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
@@ -1538,9 +1532,15 @@ class GpuBackend final : public Backend {
         const uint64_t base_rt_b = c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL;
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
+        plan::ExtraKvCurve fb_d2_curve{};
+        if (d2_model_on && sc.allow_dflash2 && (!d2_is_dmtp_dir || !sc.drafter.empty())) {
+          stage_eff_vram_by_dev[c.device] = fb_eff_vram;
+          fb_d2_curve = make_dflash2_kv_curve_for_devs(
+              {c.device}, fb_eff_vram, slots, c.max_context, d2_is_dmtp_dir && drafter_was_auto);
+        }
         const auto fit = plan::resolve_kv_budget(fb_eff_vram, mb.bytes.dense, s4_min_b, rt_fixed_b, auto_mtp_b,
                                                  kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill);
+                                                 pin_slots, pin_ctx, pin_prefill, fb_d2_curve);
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           sc.drafter.clear();
           sc.draft_vocab.clear();

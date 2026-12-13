@@ -75,6 +75,7 @@ struct EngineVramParams {
   bool use_q8 = true;       // matches dflash2_cuda.cu:376 (default true; overridden by VX_DFLASH2_Q8)
   int q4_mode = 0;          // VX_DFLASH2_Q4 (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
   int emb_ggml_type = 8;    // 23=IQ4_XS (136 B / 256 elems), else Q8_0 (34 B / 32 elems) per dflash2_engine.cuh:5070
+  int out_ggml_type = -1;   // target output.weight ggml type (8=Q8_0, 14=Q6_K; <0 falls back to emb_ggml_type)
   int target_vocab = 0;     // target GGUF vocab (0 = shape.vocab)
   int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
   bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
@@ -142,13 +143,24 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
   const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
   const bool quantizes_head = head_aligned && (q4_head || p.use_q8);
-  weights_b += mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+  const uint64_t head_final_b = mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+  const uint64_t head_fp16_b = static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull;
+  const int eff_out_type = (p.out_ggml_type >= 0) ? p.out_ggml_type : p.emb_ggml_type;
+  uint64_t raw_q_b = 0ull;
+  if (eff_out_type == 8) {
+    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 32ull) * 34ull;
+  } else if (eff_out_type == 14) {
+    raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 256ull) * 210ull;
+  }
+  const uint64_t pre_head_weights_b = weights_b;
+  weights_b += head_final_b;
 
-  // Peak VRAM during output head quantization (`dflash2_engine.cuh:5204,5254-5258`):
-  // `d_head_tmp` (FP16 [head_vocab, H]) stays allocated while `head_f16` (Q8/Q4) is allocated and packed.
-  const uint64_t head_tmp_b =
-      quantizes_head ? (static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull) : 0ull;
-  const uint64_t init_peak_b = weights_b + head_tmp_b + 64'000'000ull;
+  // Peak VRAM during output head loading (`dflash2_engine.cuh:5203-5261`):
+  // Phase 1 (GPU dequant): `d_head_tmp` (FP16) + `d_tmp_q` (raw Q8_0 or Q6_K) live concurrently.
+  // Phase 2 (Q4/Q8 pack):  `d_head_tmp` (FP16) + `head_f16` (packed Q4/Q8) live concurrently.
+  const uint64_t dequant_peak_b = pre_head_weights_b + head_fp16_b + raw_q_b;
+  const uint64_t pack_peak_b = pre_head_weights_b + head_fp16_b + (quantizes_head ? head_final_b : 0ull);
+  const uint64_t init_peak_b = std::max(dequant_peak_b, pack_peak_b) + 64'000'000ull;
 
   // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
   const int eff_ctx = std::max(4096, p.max_ctx);
@@ -358,7 +370,8 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
                                                     int max_req_slots,
                                                     int max_ctx,
                                                     uint64_t draft_vram_bytes = 0,
-                                                    const std::filesystem::path& exe_dir = {}) {
+                                                    const std::filesystem::path& exe_dir = {},
+                                                    int out_ggml_type = -1) {
   EngineVramParams p;
   p.max_req_slots = max_req_slots;
   p.max_ctx = max_ctx;
@@ -367,12 +380,155 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
   p.q4_mode = 0;
   if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) p.q4_mode = std::atoi(q4);
   p.emb_ggml_type = emb_ggml_type;
+  p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
   p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
   const int active_v = std::min(std::max(1, shape.vocab), std::max(1, p.target_vocab));
   const bool prefer_128k = (draft_vram_bytes == 0 || draft_vram_bytes >= (10ULL << 30));
   p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
   p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
   return p;
+}
+
+// Exact decimal-integer check on raw JSON number tokens (shared by host planner and CUDA loader).
+// Rejects float rounding like 10.0000000000000001 and underflow like 1e-400 while accepting 2.0, 2e0, 1.6e1.
+inline bool is_exact_decimal_int_token(std::string_view raw) {
+  size_t i = 0;
+  const size_t n = raw.size();
+  if (i < n && (raw[i] == '-' || raw[i] == '+')) ++i;
+  int64_t int_trail_zero = 0;
+  bool any_nonzero = false;
+  bool any_digit = false;
+  while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+    any_digit = true;
+    if (raw[i] != '0') {
+      any_nonzero = true;
+      int_trail_zero = 0;
+    } else if (any_nonzero) {
+      ++int_trail_zero;
+    }
+    ++i;
+  }
+  int64_t frac_nz_len = 0;
+  int64_t frac_cur = 0;
+  if (i < n && raw[i] == '.') {
+    ++i;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+      any_digit = true;
+      ++frac_cur;
+      if (raw[i] != '0') {
+        any_nonzero = true;
+        frac_nz_len = frac_cur;
+      }
+      ++i;
+    }
+  }
+  if (!any_digit) return false;
+  int64_t exp_val = 0;
+  if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+    ++i;
+    int sign = 1;
+    if (i < n && (raw[i] == '-' || raw[i] == '+')) {
+      if (raw[i] == '-') sign = -1;
+      ++i;
+    }
+    if (i >= n || raw[i] < '0' || raw[i] > '9') return false;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+      if (exp_val < 1'000'000) exp_val = exp_val * 10 + (raw[i] - '0');
+      ++i;
+    }
+    exp_val *= sign;
+  }
+  if (i != n) return false;
+  if (!any_nonzero) return true;
+  if (frac_nz_len > 0) return exp_val >= frac_nz_len;
+  return exp_val + int_trail_zero >= 0;
+}
+
+// Parses a strict RFC 8259 JSON number token that represents an exact integer in [lo, hi]
+// (accepts decimal/exponent forms like 2.0, 2e0, 1.6e1 without float rounding error).
+inline bool parse_exact_json_int(std::string_view tok, int lo, int hi, int& val) {
+  const size_t n = tok.size();
+  if (n == 0) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (tok[i] == '-') {
+    neg = true;
+    ++i;
+    if (i >= n) return false;
+  }
+  const size_t int_start = i;
+  if (tok[i] == '0') {
+    ++i;
+    if (i < n && tok[i] >= '0' && tok[i] <= '9') return false;  // RFC 8259 forbids leading zeros
+  } else if (tok[i] >= '1' && tok[i] <= '9') {
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') ++i;
+  } else {
+    return false;
+  }
+  const std::string_view int_part = tok.substr(int_start, i - int_start);
+  std::string_view frac_part;
+  if (i < n && tok[i] == '.') {
+    ++i;
+    const size_t frac_start = i;
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') ++i;
+    if (i == frac_start) return false;  // RFC 8259 requires >= 1 digit after '.'
+    frac_part = tok.substr(frac_start, i - frac_start);
+  }
+  int64_t exp_val = 0;
+  if (i < n && (tok[i] == 'e' || tok[i] == 'E')) {
+    ++i;
+    int esign = 1;
+    if (i < n && (tok[i] == '-' || tok[i] == '+')) {
+      if (tok[i] == '-') esign = -1;
+      ++i;
+    }
+    if (i >= n || tok[i] < '0' || tok[i] > '9') return false;
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') {
+      if (exp_val < 1'000'000) exp_val = exp_val * 10 + (tok[i] - '0');
+      ++i;
+    }
+    exp_val *= esign;
+  }
+  if (i != n) return false;
+  if (!is_exact_decimal_int_token(tok)) return false;
+
+  std::string digits;
+  digits.reserve(int_part.size() + frac_part.size());
+  digits.append(int_part);
+  digits.append(frac_part);
+  size_t first_nz = 0;
+  while (first_nz < digits.size() && digits[first_nz] == '0') ++first_nz;
+  if (first_nz == digits.size()) {
+    if (0 < lo || 0 > hi) return false;
+    val = 0;
+    return true;
+  }
+  digits.erase(0, first_nz);
+  int64_t shift = exp_val - static_cast<int64_t>(frac_part.size());
+  if (shift < 0) {
+    const size_t trim = static_cast<size_t>(-shift);
+    if (trim >= digits.size()) return false;
+    for (size_t k = digits.size() - trim; k < digits.size(); ++k) {
+      if (digits[k] != '0') return false;
+    }
+    digits.resize(digits.size() - trim);
+    shift = 0;
+  }
+  const uint64_t max_mag = neg ? (lo < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(lo)) : 0ull)
+                               : (hi > 0 ? static_cast<uint64_t>(hi) : 0ull);
+  uint64_t acc = 0;
+  for (char ch : digits) {
+    acc = acc * 10ull + static_cast<uint64_t>(ch - '0');
+    if (acc > max_mag) return false;
+  }
+  for (int64_t k = 0; k < shift; ++k) {
+    if (acc > max_mag / 10ull) return false;
+    acc *= 10ull;
+  }
+  const int64_t signed_v = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+  if (signed_v < static_cast<int64_t>(lo) || signed_v > static_cast<int64_t>(hi)) return false;
+  val = static_cast<int>(signed_v);
+  return true;
 }
 
 inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& out) {
@@ -405,16 +561,7 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
     return false;
   };
   auto parse_pos_int = [](std::string_view tok, int lo, int hi, int& val) -> bool {
-    if (tok.empty()) return false;
-    uint64_t acc = 0;
-    for (char ch : tok) {
-      if (ch < '0' || ch > '9') return false;
-      acc = acc * 10ull + static_cast<uint64_t>(ch - '0');
-      if (acc > static_cast<uint64_t>(hi)) return false;
-    }
-    if (acc < static_cast<uint64_t>(lo)) return false;
-    val = static_cast<int>(acc);
-    return true;
+    return parse_exact_json_int(tok, lo, hi, val);
   };
 
   skip_ws();

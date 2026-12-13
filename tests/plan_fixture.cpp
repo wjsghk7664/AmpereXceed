@@ -4137,6 +4137,17 @@ int main(int argc, char** argv) {
             R"({"num_key_value_heads":null,"text_config":{"num_key_value_heads":4},"dflash_config":{"num_hidden_layers":5,"hidden_size":2048,"num_key_value_heads":2,"head_dim":128,"block_size":8}})", s2);
         check(ok2 && s2.kv_heads == 2 && s2.head_dim == 128 && s2.block_size == 8,
               "PASS 38.6: parse_checkpoint_shape_json must skip outer null and prefer dflash_config over text_config");
+        // P1-6: decimal/exponent exact-integer JSON numbers (2.0, 2e0, 1.6e1) must match CUDA loader, rejecting fractional/inexact floats.
+        vx::spec::dflash2::CheckpointShape sf;
+        const bool okf = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_hidden_layers":5.0,"hidden_size":2.048e3,"num_key_value_heads":2.0,"head_dim":1.28e2,"block_size":1.6e1,"dflash_config":{"num_key_value_heads":8}})", sf);
+        check(okf && sf.layers == 5 && sf.hidden_size == 2048 && sf.kv_heads == 2 && sf.head_dim == 128 && sf.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must accept exact-int floats/exponents (2.0, 1.6e1) with top-level priority");
+        vx::spec::dflash2::CheckpointShape sbad;
+        const bool okbad = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":2.5,"block_size":10.0000000000000001,"head_dim":1e-400,"dflash_config":{"num_key_value_heads":2e0}})", sbad);
+        check(okbad && sbad.kv_heads == 2 && sbad.block_size == 8 && sbad.head_dim == 128,
+              "PASS 38.6: parse_checkpoint_shape_json must reject non-integer floats and fall through to exact 2e0 in dflash_config");
         const uint64_t kv8_1 = vx::spec::dflash2::kv_bytes_per_slot(s8.layers, s8.kv_heads, s8.head_dim, 16384);
         const uint64_t kv2_1 = vx::spec::dflash2::kv_bytes_per_slot(s2.layers, s2.kv_heads, s2.head_dim, 16384);
         check(kv8_1 == (320ULL << 20) && kv8_1 * 8ULL == (2560ULL << 20),
@@ -4318,7 +4329,74 @@ int main(int argc, char** argv) {
               "PASS 38.13: ExtraKvCurve at --slots 16 --ctx 32768 must cap at exact 3840 MiB (6 slots), not 10 GiB");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak) verified");
+      // 38.14: P1-1 output head dequant peak (Q8_0 raw buffer + FP16 tmp > Q4 pack peak, and FP16 head includes Q8_0 raw),
+      //        P1-2 per-candidate prefer_128k selection from resolved_dev1(order.back()),
+      //        P1-3 single-GPU resolve_kv_budget ExtraKvCurve clamping (2 slots -> 1 slot on 8.45 GB VRAM).
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        // Q8_0 output.weight + Q4 head: raw Q8_0 (644.14 MiB) > Q4 head (378.91 MiB), delta = +265.23 MiB!
+        vx::spec::dflash2::EngineVramParams vp_q4_q8;
+        vp_q4_q8.max_req_slots = 1; vp_q4_q8.max_ctx = 4096;
+        vp_q4_q8.use_q8 = true; vp_q4_q8.q4_mode = 1;
+        vp_q4_q8.emb_ggml_type = 8; vp_q4_q8.out_ggml_type = 8;
+        vp_q4_q8.target_vocab = 248320; vp_q4_q8.head_vocab_rows = 248320;
+        vx::spec::dflash2::EngineVramParams vp_q4_f16 = vp_q4_q8;
+        vp_q4_f16.out_ggml_type = 1;  // F16 (no GPU d_tmp_q buffer)
+        uint64_t pk_q8 = 0, pk_f16 = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_q8, nullptr, &pk_q8);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_q4_f16, nullptr, &pk_f16);
+        const uint64_t raw_q8_b = 248320ULL * (2560ULL / 32ULL) * 34ULL;
+        const uint64_t q4_head_b = (248320ULL * 2560ULL / 2ULL) + (248320ULL * 2560ULL / 32ULL) * 4ULL;
+        check(pk_q8 > pk_f16 && (pk_q8 - pk_f16) == (raw_q8_b - q4_head_b),
+              "PASS 38.14: Q8_0 output head dequant peak must exceed Q4 pack peak by exact (raw_q8 - q4_head) = 265.23 MiB");
+        // Unquantized FP16 head with Q8_0 output.weight must still include raw_q8_b in init_peak!
+        vx::spec::dflash2::EngineVramParams vp_fp16_q8 = vp_q4_q8;
+        vp_fp16_q8.use_q8 = false; vp_fp16_q8.q4_mode = 0;
+        vx::spec::dflash2::EngineVramParams vp_fp16_f16 = vp_fp16_q8;
+        vp_fp16_f16.out_ggml_type = 1;
+        uint64_t pk_fp16_q8 = 0, pk_fp16_f16 = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_q8, nullptr, &pk_fp16_q8);
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16_f16, nullptr, &pk_fp16_f16);
+        check(pk_fp16_q8 > pk_fp16_f16 && (pk_fp16_q8 - pk_fp16_f16) == raw_q8_b,
+              "PASS 38.14: FP16 head path with Q8_0 output.weight must include exact raw_q8_b in init_peak");
+
+        // P1-2: Hetero [16 GiB (dev 0), 8 GiB (dev 1)] with cached 128K vs 64K(full) estimates:
+        // order {0, 1} puts 8 GiB dev 1 last -> prefer_128k=false -> charges dflash2_bytes_64k;
+        // order {1, 0} puts 16 GiB dev 0 last -> prefer_128k=true -> charges dflash2_bytes_128k!
+        auto in_p12 = make_qwen4_pcie_in(2, 16ULL << 30, 8ULL << 30, 24.0, true, 180'000'000ull);
+        in_p12.cards[0].phys_vram = 16ULL << 30;
+        in_p12.cards[1].phys_vram = 8ULL << 30;
+        in_p12.dflash2_bytes_128k = 2'000'000'000ull;
+        in_p12.dflash2_bytes_64k  = 2'920'000'000ull;  // +920 MB larger when <10 GiB skips 128K vocab
+        const auto tp_01 = vx::multi::plan_tp_ep(in_p12, {0, 1});
+        const auto tp_10 = vx::multi::plan_tp_ep(in_p12, {1, 0});
+        check(tp_01.fits && tp_10.fits &&
+                  tp_01.stages.back().mtp >= 2'920'000'000ull &&
+                  tp_10.stages.back().mtp < 2'500'000'000ull,
+              "PASS 38.14: plan_tp_ep must pick 64k/full vs 128k DFlash2 estimate from order.back() physical VRAM");
+
+        // P1-3: Single-GPU resolve_kv_budget with ExtraKvCurve clamps 2x4096 -> 1x4096 on 8.45 GB VRAM
+        // when DFlash2 (~3.447 GB) pushes 2 slots to 8.573 GB (> 8.45 GB) while 1 slot fits at 8.348 GB.
+        vx::plan::ExtraKvCurve cv_s{};
+        cv_s.kv_per_tok = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 1);
+        cv_s.min_ctx = 4096; cv_s.max_slots = 16; cv_s.cap_bytes = 4ULL << 30;
+        cv_s.fixed_b = 2'200'000'000ULL;
+        cv_s.min_total_b = 3'447'000'000ULL;  // init peak dominates at 1-2 slots
+        const auto fit_no_d2 = vx::plan::resolve_kv_budget(
+            8'450'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 0ULL,
+            26112ULL, 118'100'000ULL, 2, 4096, false, false, true);
+        const auto fit_with_d2 = vx::plan::resolve_kv_budget(
+            8'450'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 0ULL,
+            26112ULL, 118'100'000ULL, 2, 4096, false, false, true, cv_s);
+        check(fit_no_d2.slots == 2 && fit_with_d2.slots == 1 && fit_with_d2.clamped &&
+                  fit_with_d2.fixed_no_kv_bytes + fit_with_d2.kv_total_bytes <= 8'450'000'000ULL,
+              "PASS 38.14: single-GPU resolve_kv_budget must include ExtraKvCurve and clamp 2->1 slot on 8.45 GB VRAM");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r6) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

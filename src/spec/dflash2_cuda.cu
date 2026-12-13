@@ -998,7 +998,9 @@ struct Session {
     early_copied_seq.store(lseq, std::memory_order_release);
 
     // Immediately launch A1 pre-ingest + speculative lookahead in parallel with 01 pre-ingest!
-    if (em.is_chain && engine2 && !w2_dead.load(std::memory_order_acquire)) {
+    // Secondary engine2 is single-slot (dedicated to req 0 in multi-slot mode).
+    const bool multi_slot_e = (engine && engine->kv_slots > 1);
+    if (em.is_chain && engine2 && (!multi_slot_e || em.req == 0) && !w2_dead.load(std::memory_order_acquire)) {
       W2Cmd cmd{};
       cmd.kind = 1;
       cmd.early_seq = lseq;
@@ -1020,19 +1022,21 @@ struct Session {
     // For tree windows (!em.is_chain): skip pre-ingest to avoid conflicting sibling positions; on_commit gathers the exact
     // accepted path from h_stage_early/d_stage_early at zero PCIe cost!
     if (em.is_chain) {
-      if (is_dmtp && engine->kv_slots > 1) {
-        // Slot 0 is dedicated to req 0 in multi-slot DMTP; never wipe it mid-request on active_live_req change.
+      const int kv_slot = (multi_slot_e && em.req >= 0 && em.req < engine->kv_slots) ? em.req : 0;
+      if (multi_slot_e) {
+        // Each request owns its dedicated KV slot in multi-slot mode (both standalone DFlash2 and DMTP);
+        // never call full engine->reset() which wipes every slot's length.
         active_live_req = em.req;
       } else if (active_live_req != em.req) {
         engine->reset();
         active_live_req = em.req;
       }
-      engine->ctx_len = em.base_pos;
-      engine->slot_ctx_len[0] = em.base_pos;
+      engine->slot_ctx_len[kv_slot] = em.base_pos;
+      if (kv_slot == 0) engine->ctx_len = em.base_pos;
       if (d2d_same_dev && d_stage_early[eslot]) {
-        engine->ingest_context_device(d_stage_early[eslot], em.positions, em.n_rows, 0);
+        engine->ingest_context_device(d_stage_early[eslot], em.positions, em.n_rows, kv_slot);
       } else {
-        engine->ingest_context_host(h_stage_early[eslot], em.positions, em.n_rows, 0);
+        engine->ingest_context_host(h_stage_early[eslot], em.positions, em.n_rows, kv_slot);
       }
       d2_ck(cudaStreamSynchronize(engine->st), "do_early_l45_w0 cudaStreamSynchronize(engine)");
       // A short verify bucket can leave a predicted next root unused. On
@@ -1108,6 +1112,7 @@ struct Session {
         try {
           if (cmd.kind == 1) {
             engine2->ctx_len = cmd.base_pos;
+            engine2->slot_ctx_len[0] = cmd.base_pos;
             engine2->ingest_context_host(h_stage_early[cmd.slot], cmd.positions, cmd.count);
             if (cmd.do_spec && cmd.spec_root >= 0 && cmd.spec_pos > 0 &&
                 cmd.spec_pos + 1 < max_ctx && cmd.spec_B >= 2) {
@@ -1136,6 +1141,7 @@ struct Session {
             }
           } else if (cmd.kind == 2) {
             engine2->ctx_len = cmd.base_pos;
+            engine2->slot_ctx_len[0] = cmd.base_pos;
             engine2->ingest_context_host(h_stage_dec[cmd.slot], cmd.positions, cmd.count);
             d2_ck(cudaStreamSynchronize(engine2->st), "worker2 dec ingest cudaStreamSynchronize");
           }
@@ -1213,7 +1219,11 @@ struct Session {
           early_spec[cur_l45 & 1ULL].has_spec = false;
           early_failed_seq.store(cur_l45, std::memory_order_release);
           w0_kv_invalidated.store(true, std::memory_order_release);
-          engine->reset();
+          if (engine && engine->kv_slots > 1) {
+            engine->reset_slot(0);
+          } else if (engine) {
+            engine->reset();
+          }
           active_live_req = -1;
           w0_pred_valid = false;
           early_copied_seq.store(cur_l45, std::memory_order_release);
@@ -1223,7 +1233,11 @@ struct Session {
           early_spec[cur_l45 & 1ULL].has_spec = false;
           early_failed_seq.store(cur_l45, std::memory_order_release);
           w0_kv_invalidated.store(true, std::memory_order_release);
-          engine->reset();
+          if (engine && engine->kv_slots > 1) {
+            engine->reset_slot(0);
+          } else if (engine) {
+            engine->reset();
+          }
           active_live_req = -1;
           w0_pred_valid = false;
           early_copied_seq.store(cur_l45, std::memory_order_release);
@@ -1281,7 +1295,7 @@ struct Session {
               engine->reset();
               active_live_req = j.req;
             }
-            if (engine2) {
+            if (engine2 && (!multi_slot_w || j.req == 0) && !w2_dead.load(std::memory_order_acquire)) {
               W2Cmd cmd{};
               cmd.kind = 2;
               cmd.slot = slot;
@@ -2975,6 +2989,14 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
         }
         s->draft_inflight = false;
         s->engine->reset_slot(kv_slot);
+        if (kv_slot == 0 && s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+          if (cudaSetDevice(s->draft_device2) != cudaSuccess || cudaStreamSynchronize(s->engine2->st) != cudaSuccess) {
+            s->w2_dead.store(true, std::memory_order_release);
+            (void)cudaGetLastError();
+          } else {
+            s->engine2->reset();
+          }
+        }
       }
       if (kv_slot >= 0 && kv_slot < kMaxBatchReqs) s->engine->slot_ctx_len[kv_slot] = positions[0];
       if (kv_slot == 0) s->engine->ctx_len = positions[0];
@@ -3050,8 +3072,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
       }
       s->ingest_inflight = true;
     }
-    if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+    if (s->engine2 && (!multi_slot || kv_slot == 0) && !s->w2_dead.load(std::memory_order_acquire)) {
       try {
+        s->engine2->ctx_len = positions[0];
+        s->engine2->slot_ctx_len[0] = positions[0];
         s->engine2->ingest_context_host(ingest_ptr, positions, count, 0);
         eng2_launched = true;
         if (s->ingest_done_ev2) {

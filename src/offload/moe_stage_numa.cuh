@@ -1123,7 +1123,8 @@ struct MoeStage::Impl {
       eff_margin_b = std::max(eff_margin_b, wddm_keep_b);
     }
 #endif
-    const uint64_t keep = prepared.deferred_reserve_bytes + static_cast<uint64_t>(eff_margin_b);
+    const uint64_t total_reserve_b = prepared.deferred_reserve_bytes + prepared.dflash2_reserve_bytes;
+    const uint64_t keep = total_reserve_b + static_cast<uint64_t>(eff_margin_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;
     std::vector<char> planned(p_use.size(), 0);
@@ -1218,7 +1219,7 @@ struct MoeStage::Impl {
     VX_CK(cudaMemGetInfo(&f1, &total_b));
     return std::format("s3 grow after capture: +{} slots ({:.3f} GB) in {} classes, filled from the RAM pool in value order; "
                        "free VRAM {:.3f} -> {:.3f} GB (keep: deferred reserve {:.3f} GB + {:.0f} MB)\n",
-                       added, bytes / 1e9, classes, raw_f0 / 1e9, f1 / 1e9, prepared.deferred_reserve_bytes / 1e9, eff_margin_b / 1e6);
+                       added, bytes / 1e9, classes, raw_f0 / 1e9, f1 / 1e9, total_reserve_b / 1e9, eff_margin_b / 1e6);
   }
 
   // Load-time format check (offload/expert_accept.h): every run-time path of this stage must read every layer's expert formats, else the

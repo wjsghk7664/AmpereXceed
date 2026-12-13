@@ -86,58 +86,9 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (s.empty()) return false;
 
-  // Exact decimal-integer check on raw JSON number tokens (rejects float rounding like 10.0000000000000001 and underflow like 1e-400).
+  // Exact decimal-integer check shared with host planner (`dmtp_policy.h`).
   auto is_exact_decimal_int_token = [](const std::string& raw) -> bool {
-    size_t i = 0;
-    const size_t n = raw.size();
-    if (i < n && (raw[i] == '-' || raw[i] == '+')) ++i;
-    int64_t int_trail_zero = 0;
-    bool any_nonzero = false;
-    bool any_digit = false;
-    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
-      any_digit = true;
-      if (raw[i] != '0') {
-        any_nonzero = true;
-        int_trail_zero = 0;
-      } else if (any_nonzero) {
-        ++int_trail_zero;
-      }
-      ++i;
-    }
-    int64_t frac_nz_len = 0;
-    int64_t frac_cur = 0;
-    if (i < n && raw[i] == '.') {
-      ++i;
-      while (i < n && raw[i] >= '0' && raw[i] <= '9') {
-        any_digit = true;
-        ++frac_cur;
-        if (raw[i] != '0') {
-          any_nonzero = true;
-          frac_nz_len = frac_cur;
-        }
-        ++i;
-      }
-    }
-    if (!any_digit) return false;
-    int64_t exp_val = 0;
-    if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
-      ++i;
-      int sign = 1;
-      if (i < n && (raw[i] == '-' || raw[i] == '+')) {
-        if (raw[i] == '-') sign = -1;
-        ++i;
-      }
-      if (i >= n || raw[i] < '0' || raw[i] > '9') return false;
-      while (i < n && raw[i] >= '0' && raw[i] <= '9') {
-        if (exp_val < 1'000'000) exp_val = exp_val * 10 + (raw[i] - '0');
-        ++i;
-      }
-      exp_val *= sign;
-    }
-    if (i != n) return false;
-    if (!any_nonzero) return true;
-    if (frac_nz_len > 0) return exp_val >= frac_nz_len;
-    return exp_val + int_trail_zero >= 0;
+    return vx::spec::dflash2::is_exact_decimal_int_token(raw);
   };
 
   // Single-pass nlohmann::json SAX collector:

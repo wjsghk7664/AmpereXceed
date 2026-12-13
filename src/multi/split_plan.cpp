@@ -20,6 +20,9 @@
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
 #include "spec/dmtp_policy.h"
+#if !defined(VX_HOST_ONLY_STUBS)
+#include "spec/dflash2_bridge.h"
+#endif
 #include "spec/stage_attachment.h"
 
 namespace vx::multi {
@@ -178,14 +181,31 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
-uint64_t resolve_dflash2_plan_bytes(const PlanIn& in) {
+uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false) {
   if (!in.prefer_tp_for_dflash2) return 0ull;
+  const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  uint64_t d1_phys_vram = 0ull;
+  for (const auto& card : in.cards) {
+    if (card.device == d1_dev) {
+      d1_phys_vram = (card.phys_vram > 0) ? card.phys_vram : card.vram;
+      break;
+    }
+  }
+  if (d1_phys_vram == 0 && in.dflash2_device >= 0) d1_phys_vram = in.dflash2_dev1_phys_vram;
+  const bool prefer_128k = (d1_phys_vram == 0 || d1_phys_vram >= (10ULL << 30));
+  if (for_engine2) {
+    const uint64_t cached2 = prefer_128k ? in.dflash2_bytes2_128k : in.dflash2_bytes2_64k;
+    if (cached2 > 0) return cached2;
+    if (in.dflash2_bytes2 > 0) return in.dflash2_bytes2;
+  }
+  const uint64_t cached1 = prefer_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k;
+  if (cached1 > 0) return cached1;
   if (in.dflash2_bytes > 0) return in.dflash2_bytes;
   spec::dflash2::CheckpointShape shape;
   shape.hidden_size = 2048;
   shape.intermediate_size = 6144;
   spec::dflash2::EngineVramParams vp;
-  vp.max_req_slots = in.requests;
+  vp.max_req_slots = for_engine2 ? 1 : in.requests;
   vp.max_ctx = in.context;
   vp.use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) vp.use_q8 = (std::atoi(q8) != 0);
@@ -226,7 +246,7 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   }
   if (in.prefer_tp_for_dflash2 && a == 0 && last) {
     const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : cd.device;
-    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in);
+    if (cd.device == d2_dev) mtp += resolve_dflash2_plan_bytes(in, cd.device, /*for_engine2=*/false);
   }
   if (a <= in.ple_layer && in.ple_layer < b) state += in.ple_history_bytes;
   const uint64_t base_fixed = (!in.spec_stage_bytes.empty())
@@ -1374,10 +1394,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     if (in.prefer_tp_for_dflash2 && is_first && is_last) {
       const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
       const int d2_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
-      if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in);
+      if (cd.device == d2_dev) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false);
       if (in.dflash2_device2 >= 0 && in.dflash2_device2 != d2_dev &&
           in.dflash2_device2 != target_dev && cd.device == in.dflash2_device2) {
-        st.mtp += (in.dflash2_bytes2 > 0) ? in.dflash2_bytes2 : resolve_dflash2_plan_bytes(in);
+        st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
     }
     st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
@@ -2594,6 +2614,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (g.index == d) {
           c.label = g.name;
           c.vram = card_vram_by_idx[static_cast<size_t>(idx)];
+          c.phys_vram = g.vram_total;
           c.numa_node = g.numa_node;
           c.socket_id = pkg_of_node(g.numa_node);
           c.arch_cc = g.cc_major * 10 + g.cc_minor;
@@ -2726,11 +2747,17 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       const auto d2m_opt = platform::env_utf8("VX_DFLASH2_MODEL");
       // Only S2 callers (spec_cfg != nullptr with allow_dflash2) ever attach a DFlash2 session;
       // plain MultiEngine callers (`vx run`, `vx prefill`) pass spec_cfg == nullptr and must not reserve DFlash2 VRAM.
+      // Check runtime/build eligibility via spec::dflash2::live_enabled() so -DCX_ENABLE_DFLASH2=OFF never reserves.
       const bool caller_allows_d2 = (spec_cfg != nullptr) && spec_cfg->allow_dflash2;
-      const bool d2_eligible = caller_allows_d2 && d2m_opt && !d2m_opt->empty() && !o.count("no-drafter") &&
-                               get("draft", "auto") != "0" && get("policies", "") != "none" &&
-                               pc.base.sel.mode == kern::Mode::Default && !pc.base.sel.require_batch_invariance &&
-                               !pc.base.sel.verify && !o.count("arm");
+#if !defined(VX_HOST_ONLY_STUBS)
+      const bool d2_build_live = spec::dflash2::live_enabled();
+#else
+      const bool d2_build_live = (d2m_opt && !d2m_opt->empty());
+#endif
+      const bool d2_eligible = caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
+                               !o.count("no-drafter") && get("draft", "auto") != "0" &&
+                               get("policies", "") != "none" && pc.base.sel.mode == kern::Mode::Default &&
+                               !pc.base.sel.require_batch_invariance && !pc.base.sel.verify;
       in.prefer_tp_for_dflash2 = d2_eligible;
       if (d2_eligible) {
         const auto da = spec::dflash2::resolve_env_device_assignment();
@@ -2741,30 +2768,37 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
         const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
         const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
-        // Match dflash2_cuda.cu:1969: resolve compact vocab once from the primary draft device's physical VRAM,
-        // and reuse that exact head vocabulary for engine2 (dflash2_cuda.cu:2165 passes s->vocab_file to both).
-        uint64_t draft_phys_vram = 0;
+        const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                          : (mf.tensor("output") ? mf.tensor("output") : emb_t);
+        const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
         if (da.dev1 >= 0) {
           for (const auto& g : pr.gpus) {
-            if (g.index == da.dev1 && g.error.empty()) { draft_phys_vram = g.vram_total; break; }
-          }
-        } else if (!cards.empty()) {
-          int max_dev = cards.front().device;
-          uint64_t max_eff = 0;
-          for (const auto& c_card : cards) {
-            if (c_card.vram >= max_eff) { max_eff = c_card.vram; max_dev = c_card.device; }
-          }
-          for (const auto& g : pr.gpus) {
-            if (g.index == max_dev && g.error.empty()) { draft_phys_vram = g.vram_total; break; }
+            if (g.index == da.dev1 && g.error.empty()) { in.dflash2_dev1_phys_vram = g.vram_total; break; }
           }
         }
-        const auto vp1 = spec::dflash2::make_env_engine_vram_params(
-            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context, draft_phys_vram);
-        in.dflash2_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1);
+        // Cache BOTH prefer_128k=true (>= 10 GiB) and prefer_128k=false (< 10 GiB) estimates so each candidate
+        // order evaluates exact head vocabulary for its own resolved_dev1(order.back()) physical VRAM, and
+        // engine2 inherits that exact head vocabulary (matching dflash2_cuda.cu:1969,2165).
+        const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
+            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            16ULL << 30, {}, out_type);
+        const auto vp1_64k = spec::dflash2::make_env_engine_vram_params(
+            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            8ULL << 30, {}, out_type);
+        in.dflash2_bytes_128k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_128k);
+        in.dflash2_bytes_64k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1_64k);
+        const uint64_t dflt_phys = (da.dev1 >= 0) ? in.dflash2_dev1_phys_vram
+                                                  : (cards.empty() ? 0ULL : cards.back().phys_vram);
+        const bool dflt_128k = (dflt_phys == 0 || dflt_phys >= (10ULL << 30));
+        in.dflash2_bytes = dflt_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k;
         if (da.dev2 >= 0) {
-          auto vp2 = vp1;
-          vp2.max_req_slots = 1;
-          in.dflash2_bytes2 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2);
+          auto vp2_128k = vp1_128k;
+          vp2_128k.max_req_slots = 1;
+          auto vp2_64k = vp1_64k;
+          vp2_64k.max_req_slots = 1;
+          in.dflash2_bytes2_128k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2_128k);
+          in.dflash2_bytes2_64k = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2_64k);
+          in.dflash2_bytes2 = dflt_128k ? in.dflash2_bytes2_128k : in.dflash2_bytes2_64k;
         }
       }
     }

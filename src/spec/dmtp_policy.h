@@ -658,6 +658,9 @@ inline bool parse_exact_json_int(std::string_view tok, int lo, int hi, int& val)
 }
 
 inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& out) {
+  if (text.size() >= 3 && text.substr(0, 3) == std::string_view("\xEF\xBB\xBF", 3)) {
+    text.remove_prefix(3);
+  }
   const size_t n = text.size();
   size_t i = 0;
   auto skip_ws = [&]() {
@@ -761,6 +764,10 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       const bool enter_cfg = (obj_depth == 1 && arr_depth == 0 && !stk.empty() &&
                               stk.back().is_obj && stk.back().after_colon &&
                               (cur_key == "dflash_config" || cur_key == "draft_config"));
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, "", prio, true);
+      }
       if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
         stk.back().after_colon = false;
         stk.back().expect_key = true;
@@ -778,6 +785,10 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       stk.pop_back();
       if (stk.empty()) break;
     } else if (ch == '[') {
+      if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+        const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+        record_field(cur_key, "", prio, true);
+      }
       if (!stk.empty() && stk.back().is_obj && stk.back().after_colon) {
         stk.back().after_colon = false;
         stk.back().expect_key = true;
@@ -830,6 +841,8 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       finish_value();
     }
   }
+  skip_ws();
+  if (!stk.empty() || i != n) return false;
   for (bool inv : best_invalid) {
     if (inv) return false;
   }
@@ -860,7 +873,7 @@ inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int f
       p = p / "config.json";
     }
   }
-  std::ifstream f(p);
+  std::ifstream f(p, std::ios::binary);
   if (!f) return out;
   std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (text.empty()) return out;

@@ -4459,7 +4459,7 @@ int main(int argc, char** argv) {
         ScopedTempDir td("d2_vocab_248128");
         {
           std::ofstream cfg_f(td.dir / "config.json", std::ios::binary);
-          cfg_f << R"({"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
+          cfg_f << R"({"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
         }
         const auto v128 = td.dir / "qwen4_enko_vocab128k_ids.txt";
         {
@@ -4536,9 +4536,37 @@ int main(int argc, char** argv) {
           const std::string off_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
           check(off_path.empty(), "PASS 38.15: VX_DFLASH2_VOCAB=none must disable compact vocab");
         }
+        // R10-P1-1: UTF-8 BOM in config.json must parse identically to nlohmann::json (preventing fallback_vocab 248320 -> 128K head under-sizing)
+        {
+          ScopedTempDir td_bom("d2_vocab_bom");
+          {
+            std::ofstream cfg_f(td_bom.dir / "config.json", std::ios::binary);
+            cfg_f.write("\xEF\xBB\xBF", 3);
+            cfg_f << R"({"hidden_size":2560,"intermediate_size":7680,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
+          }
+          {
+            std::ofstream vf(td_bom.dir / "qwen38fn_enko_vocab128k_ids.txt", std::ios::binary);
+            vf << "0\n1\n248077\n248128\n";
+          }
+          const std::string bom_utf8 = vx::platform::path_to_utf8(td_bom.dir);
+          const auto shape_bom = vx::spec::dflash2::read_checkpoint_shape(bom_utf8, 2560, 248320);
+          check(shape_bom.loaded_from_file && shape_bom.vocab == 248128 && shape_bom.hidden_size == 2560,
+                "PASS 38.15: UTF-8 BOM config.json must parse vocab_size=248128 without falling back to 248320");
+          const auto vp_bom = vx::spec::dflash2::make_env_engine_vram_params(
+              bom_utf8, shape_bom, td_bom.dir, 8, 248320, 1, 4096, 16ULL << 30, td_bom.dir, 8, 8, 248320, 248320);
+          check(vp_bom.head_vocab_rows == 248128,
+                "PASS 38.15: UTF-8 BOM config.json must keep full active head_vocab_rows=248128 (not bundled 128K)");
+          vx::spec::dflash2::CheckpointShape s_inv;
+          check(!vx::spec::dflash2::parse_checkpoint_shape_json(
+                    R"({"vocab_size":{},"dflash_config":{"vocab_size":248128}})", s_inv),
+                "PASS 38.15: invalid object value for vocab_size must fail without falling through");
+          check(!vx::spec::dflash2::parse_checkpoint_shape_json(
+                    R"({"vocab_size":248128} trailing)", s_inv),
+                "PASS 38.15: trailing non-whitespace after root JSON object must fail");
+        }
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r9) verified");
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r10) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

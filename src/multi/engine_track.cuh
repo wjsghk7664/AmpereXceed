@@ -176,15 +176,35 @@ __device__ __forceinline__ uint2 s7_ld_u2_vol(const uint2* p) {
   asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ void s7_st_u4_vol(uint4* p, uint4 v) {
-  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+// Release/acquire LL16 packet helpers (PTX ISA §8.2.4 / §8.4.2 / §8.9):
+// Write the 3 FP32 payload words first, then publish sequence tag (.w) with system-scope release;
+// receivers spin on .w with system-scope acquire before reading payload words.
+__device__ __forceinline__ void s7_st_ll16_pkt(uint4* p, uint4 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.v2.u32 [%0], {%1,%2};" ::"l"(u), "r"(v.x), "r"(v.y) : "memory");
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#endif
 }
-__device__ __forceinline__ uint4 s7_ld_u4_vol(const uint4* p) {
-  uint4 v;
-  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-  return v;
+__device__ __forceinline__ uint32_t s7_ld_ll16_seq_acq(const uint4* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint32_t seq;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(seq) : "l"(u + 3) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(seq) : "l"(u + 3) : "memory");
+#endif
+  return seq;
+}
+__device__ __forceinline__ uint3 s7_ld_ll16_payload(const uint4* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint3 out;
+  asm volatile("ld.global.cv.v2.u32 {%0,%1}, [%2];" : "=r"(out.x), "=r"(out.y) : "l"(u) : "memory");
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(out.z) : "l"(u + 2) : "memory");
+  return out;
 }
 __device__ __forceinline__ float4 s7_round_h4(float4 v) {
   const __half2 lo = __floats2half2_rn(v.x, v.y);
@@ -1851,7 +1871,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_hc_down_kernel(
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
+      s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
     }
     const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                            static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
@@ -1862,14 +1882,14 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_hc_down_kernel(
         a0 += v[0]; a1 += v[1]; a2 += v[2];
       } else {
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+        while (s7_ld_ll16_seq_acq(mp) != seq) {
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
           }
         }
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -1925,7 +1945,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_hc_mix_kernel(
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
+      s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
     }
     const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                            static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
@@ -1936,14 +1956,14 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_hc_mix_kernel(
         a0 += v[0]; a1 += v[1]; a2 += v[2];
       } else {
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+        while (s7_ld_ll16_seq_acq(mp) != seq) {
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
           }
         }
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -1985,7 +2005,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_kernel(
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
+      s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
     }
     const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                            static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
@@ -1996,14 +2016,14 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_kernel(
         a0 += v[0]; a1 += v[1]; a2 += v[2];
       } else {
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+        while (s7_ld_ll16_seq_acq(mp) != seq) {
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
           }
         }
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -2063,7 +2083,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
+      s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
     }
     const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                            static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
@@ -2074,14 +2094,14 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
         a0 += v[0]; a1 += v[1]; a2 += v[2];
       } else {
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+        while (s7_ld_ll16_seq_acq(mp) != seq) {
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
           }
         }
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -2165,20 +2185,20 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
       const float v2 = sh_v[3 * tid + 2];
       const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
       const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
-      if (rank != 0) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[0]) + off_s, pkt);
-      if (rank != 1) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[1]) + off_s, pkt);
+      if (rank != 0) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[0]) + off_s, pkt);
+      if (rank != 1) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[1]) + off_s, pkt);
       if constexpr (WORLD > 2) {
-        if (rank != 2) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[2]) + off_s, pkt);
-        if (rank != 3) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[3]) + off_s, pkt);
+        if (rank != 2) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[2]) + off_s, pkt);
+        if (rank != 3) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[3]) + off_s, pkt);
       }
       const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                              static_cast<size_t>(slot) * WORLD * stride_u4 + pkt_idx;
-      // EAGER: issue peer volatile loads concurrently, validate every seq, then reduce in exact rank order.
-      uint4 first[WORLD];
+      // EAGER: issue acquire seq loads concurrently across peers, then read payload strictly after acquire.
+      uint32_t first_seq[WORLD];
       if constexpr (EAGER) {
 #pragma unroll
         for (int p = 0; p < WORLD; ++p) {
-          if (p != rank) first[p] = s7_ld_u4_vol(my_base + static_cast<size_t>(p) * stride_u4);
+          if (p != rank) first_seq[p] = s7_ld_ll16_seq_acq(my_base + static_cast<size_t>(p) * stride_u4);
         }
       }
       float a0 = 0.f, a1 = 0.f, a2 = 0.f;
@@ -2190,16 +2210,17 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
           continue;
         }
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv = EAGER ? first[p] : s7_ld_u4_vol(mp);
+        uint32_t got_seq = EAGER ? first_seq[p] : s7_ld_ll16_seq_acq(mp);
         uint32_t spins = 0;
-        while (rv.w != seq) {
-          rv = s7_ld_u4_vol(mp);
+        while (got_seq != seq) {
+          got_seq = s7_ld_ll16_seq_acq(mp);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
           }
         }
         if (timed_out) break;
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -2324,19 +2345,19 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
       const float v2 = sh_v[3 * tid + 2];
       const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
       const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
-      if (rank != 0) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[0]) + off_s, pkt);
-      if (rank != 1) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[1]) + off_s, pkt);
+      if (rank != 0) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[0]) + off_s, pkt);
+      if (rank != 1) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[1]) + off_s, pkt);
       if constexpr (WORLD > 2) {
-        if (rank != 2) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[2]) + off_s, pkt);
-        if (rank != 3) s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[3]) + off_s, pkt);
+        if (rank != 2) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[2]) + off_s, pkt);
+        if (rank != 3) s7_st_ll16_pkt(reinterpret_cast<uint4*>(tv->peer_ll8[3]) + off_s, pkt);
       }
       const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
                              static_cast<size_t>(slot) * WORLD * stride_u4 + pkt_idx;
-      uint4 first[WORLD];
+      uint32_t first_seq[WORLD];
       if constexpr (EAGER) {
 #pragma unroll
         for (int p = 0; p < WORLD; ++p) {
-          if (p != rank) first[p] = s7_ld_u4_vol(my_base + static_cast<size_t>(p) * stride_u4);
+          if (p != rank) first_seq[p] = s7_ld_ll16_seq_acq(my_base + static_cast<size_t>(p) * stride_u4);
         }
       }
       float a0 = 0.f, a1 = 0.f, a2 = 0.f;
@@ -2348,16 +2369,17 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
           continue;
         }
         const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv = EAGER ? first[p] : s7_ld_u4_vol(mp);
+        uint32_t got_seq = EAGER ? first_seq[p] : s7_ld_ll16_seq_acq(mp);
         uint32_t spins = 0;
-        while (rv.w != seq) {
-          rv = s7_ld_u4_vol(mp);
+        while (got_seq != seq) {
+          got_seq = s7_ld_ll16_seq_acq(mp);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
             else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
           }
         }
         if (timed_out) break;
+        const uint3 rv = s7_ld_ll16_payload(mp);
         a0 += __uint_as_float(rv.x);
         a1 += __uint_as_float(rv.y);
         a2 += __uint_as_float(rv.z);
@@ -4059,7 +4081,7 @@ inline bool tp_ll16_eager() {
 inline bool tp_ll16_enabled(const Stage* s, int R) {
   static const int env = [] {
     const char* v = std::getenv("VX_TP_LL16");
-    return (!v || !*v) ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+    return (!v || !*v) ? 0 : (std::atoi(v) != 0 ? 1 : 0);
   }();
   if (env == 0 || !tp_ll8_enabled(s, R)) return false;
   if (s->h_tpep.host != 0u || tp_ll8_hcnorm_on()) return false;

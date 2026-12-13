@@ -454,6 +454,9 @@ class MoeStage {
   void load();
   // Expand dynamic VRAM slots into remaining free HBM once after all CUDA Graphs are captured ("" = off)
   std::string grow_after_capture();
+  // Mark co-resident DFlash2/DMTP engine already allocated on this device so grow_after_capture() does not subtract
+  // dflash2_reserve_bytes a second time from post-allocation cudaMemGetInfo().
+  void note_dflash2_allocated();
 
   // Load-time admission only, serialized with place/unload by the engine owner.
   // Borrowed immutable masks/identity and device views live with this MoeStage;

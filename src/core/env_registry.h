@@ -28,7 +28,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_PP_LANES", "1", "parallel", "Async 2-lane pipeline-parallel concurrent serving (0 disables; OFF in exact/reproducible)."},
     {"VX_L1_PW", "auto", "parallel", "Multi-GPU L1 pipeline wavefront overlap (0 serialized, 1 overlapped)."},
     {"VX_TP_HOST_FP16", "0", "parallel", "Pure-PCIe Host-L3 AllReduce wire precision (0=FP32, 2=FP16 D2H/FP32 H2D, 1=FP16)."},
-    {"VX_TP_LL16", "auto", "parallel", "128-bit NVLink LL16 AllReduce packing 3 FP32 values + seq tag (auto on verified NVLink cliques; 0 disables)."},
+    {"VX_TP_LL16", "0", "parallel", "Opt-in release/acquire NVLink LL16 AllReduce packing 3 FP32 values + seq tag (1 enables on verified NVLink cliques; 0 disables)."},
     {"VX_TP_LL16_EAGER", "1", "parallel", "Concurrent peer prefetch in NVLink WORLD=4 LL16 SS4 AllReduce (0 disables)."},
     {"VX_L2_PERSIST", "0", "ampere", "Opt-in L2 cache persistence window on sm_80+ GPUs (0 disables)."},
     {"VX_L2_PERSIST_MB", "", "ampere", "Optional cap in MiB on sm_80+ L2 cache persistence window."},

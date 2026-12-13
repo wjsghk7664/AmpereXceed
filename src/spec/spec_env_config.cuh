@@ -1341,6 +1341,55 @@ struct SpecEngine::Impl {
       if (sc.device_sampler) alloc_dsampler();
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
       cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
+      if (cfg.dflash2_reserve_bytes == 0 && sc.allow_dflash2 && dflash2::live_enabled() &&
+          cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify &&
+          std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end()) {
+        const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+        if (d2m && !d2m->empty() && (!dflash2::checkpoint_is_dmtp(*d2m) || !sc.drafter.empty())) {
+          const auto da = dflash2::resolve_env_device_assignment();
+          const bool on_primary = da.primary_on(cfg.device, cfg.device);
+          const bool on_secondary = !on_primary && da.secondary_on(cfg.device, cfg.device);
+          if (on_primary || on_secondary) {
+            const auto d2_shape = dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab);
+            const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
+            const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+            const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                              : (mf.tensor("output") ? mf.tensor("output") : emb_t);
+            const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+            const std::filesystem::path gguf_dir =
+                mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+            auto query_dev_vram = [&](int d, uint64_t fallback) -> uint64_t {
+              uint64_t out_v = fallback;
+              if (d == cfg.device) {
+                size_t f_tmp = 0, t_tmp = 0;
+                if (cudaMemGetInfo(&f_tmp, &t_tmp) == cudaSuccess && t_tmp > 0) out_v = static_cast<uint64_t>(t_tmp);
+                else (void)cudaGetLastError();
+              } else if (d >= 0) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.totalGlobalMem > 0)
+                  out_v = static_cast<uint64_t>(prop.totalGlobalMem);
+                else (void)cudaGetLastError();
+              }
+              return out_v;
+            };
+            const int d1_dev = da.resolved_dev1(cfg.device);
+            const uint64_t d1_phys = query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL);
+            int cc_maj = cfg.card.cc_major > 0 ? cfg.card.cc_major : 8;
+            int cc_attr = 0;
+            if (cudaDeviceGetAttribute(&cc_attr, cudaDevAttrComputeCapabilityMajor, cfg.device) == cudaSuccess && cc_attr > 0) {
+              cc_maj = cc_attr;
+            } else {
+              (void)cudaGetLastError();
+            }
+            const int eff_slots = on_secondary ? 1 : std::max(1, max_req_slots);
+            const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
+            const auto vp = dflash2::make_env_engine_vram_params(
+                *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
+                d1_phys, {}, out_type, cc_maj);
+            cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
+          }
+        }
+      }
       eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
       E = &eng->impl();
       st = E->st;
@@ -1406,6 +1455,7 @@ struct SpecEngine::Impl {
       dflash2_alloc_tap();
       dflash2_init_session(mf);
       capture();
+      if (s3 && dflash2_sess) s3->note_dflash2_allocated();
       E->after_capture();  // s3:grow: every graph exists now
       upload_graphs();
       // Last potentially throwing initialization: registered callbacks borrow this.

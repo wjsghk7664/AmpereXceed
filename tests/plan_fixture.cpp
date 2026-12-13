@@ -4146,8 +4146,13 @@ int main(int argc, char** argv) {
         vx::spec::dflash2::CheckpointShape sbad;
         const bool okbad = vx::spec::dflash2::parse_checkpoint_shape_json(
             R"({"num_key_value_heads":2.5,"block_size":10.0000000000000001,"head_dim":1e-400,"dflash_config":{"num_key_value_heads":2e0}})", sbad);
-        check(okbad && sbad.kv_heads == 2 && sbad.block_size == 8 && sbad.head_dim == 128,
-              "PASS 38.6: parse_checkpoint_shape_json must reject non-integer floats and fall through to exact 2e0 in dflash_config");
+        check(!okbad && sbad.kv_heads == 8 && sbad.block_size == 8 && sbad.head_dim == 128,
+              "PASS 38.6: parse_checkpoint_shape_json must reject invalid top-level non-int floats without falling through to nested dflash_config");
+        vx::spec::dflash2::CheckpointShape snull;
+        const bool oknull = vx::spec::dflash2::parse_checkpoint_shape_json(
+            R"({"num_key_value_heads":null,"dflash_config":{"num_key_value_heads":2e0,"block_size":1.6e1}})", snull);
+        check(oknull && snull.kv_heads == 2 && snull.block_size == 16,
+              "PASS 38.6: parse_checkpoint_shape_json must skip outer null and accept nested exact exponent ints");
         const uint64_t kv8_1 = vx::spec::dflash2::kv_bytes_per_slot(s8.layers, s8.kv_heads, s8.head_dim, 16384);
         const uint64_t kv2_1 = vx::spec::dflash2::kv_bytes_per_slot(s2.layers, s2.kv_heads, s2.head_dim, 16384);
         check(kv8_1 == (320ULL << 20) && kv8_1 * 8ULL == (2560ULL << 20),
@@ -4394,9 +4399,45 @@ int main(int argc, char** argv) {
         check(fit_no_d2.slots == 2 && fit_with_d2.slots == 1 && fit_with_d2.clamped &&
                   fit_with_d2.fixed_no_kv_bytes + fit_with_d2.kv_total_bytes <= 8'450'000'000ULL,
               "PASS 38.14: single-GPU resolve_kv_budget must include ExtraKvCurve and clamp 2->1 slot on 8.45 GB VRAM");
+
+        // R6-P1-3: Inactive S4 (--track-off s4 -> s4_min_ws_b=0) must NOT disable auto-MTP/DMTP on 10.0 GB VRAM!
+        vx::plan::ExtraKvCurve cv_dmtp = cv_s;
+        cv_dmtp.requires_auto_mtp = true;
+        const auto fit_s4_off = vx::plan::resolve_kv_budget(
+            10'000'000'000ULL, 4'176'000'000ULL, 0ULL, 500'000'000ULL, 1'210'000'000ULL,
+            26112ULL, 118'100'000ULL, 1, 4096, true, true, true, cv_dmtp);
+        const auto fit_s4_on = vx::plan::resolve_kv_budget(
+            10'000'000'000ULL, 4'176'000'000ULL, 1'570'000'000ULL, 500'000'000ULL, 1'210'000'000ULL,
+            26112ULL, 118'100'000ULL, 1, 4096, true, true, true, cv_dmtp);
+        check(!fit_s4_off.disable_auto_mtp && fit_s4_on.disable_auto_mtp,
+              "PASS 38.14: s4_min_ws_b=0 (--track-off s4) must keep DMTP auto-MTP enabled on 10 GB VRAM");
+
+        // R6-P1-6: Pascal cc_major=6 disables Q4 matching CUDA loader (same VRAM as q4_mode=0, +191.41 MiB vs Volta+ Q4=2)
+        vx::spec::dflash2::EngineVramParams vp_v_q4 = vp_q4_q8;
+        vp_v_q4.q4_mode = 2; vp_v_q4.cc_major = 8;
+        vx::spec::dflash2::EngineVramParams vp_p_q4 = vp_v_q4;
+        vp_p_q4.cc_major = 6;
+        vx::spec::dflash2::EngineVramParams vp_v_q8 = vp_v_q4;
+        vp_v_q8.q4_mode = 0;
+        const uint64_t vr_v_q4 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_v_q4);
+        const uint64_t vr_p_q4 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_p_q4);
+        const uint64_t vr_v_q8 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_v_q8);
+        check(vr_p_q4 == vr_v_q8 && vr_p_q4 > vr_v_q4 + (190ULL << 20),
+              "PASS 38.14: Pascal cc_major=6 with Q4=2 must match Q8 estimate (+191 MiB over Volta+ Q4)");
+        auto in_pas = make_qwen4_pcie_in(2, 16ULL << 30, 16ULL << 30, 24.0, true, 180'000'000ull);
+        in_pas.cards[0].arch_cc = 86;
+        in_pas.cards[1].arch_cc = 61;
+        in_pas.dflash2_bytes_128k = vr_v_q4;
+        in_pas.dflash2_bytes_128k_noq4 = vr_p_q4;
+        const auto tp_pas = vx::multi::plan_tp_ep(in_pas, {0, 1});
+        const auto tp_amp = vx::multi::plan_tp_ep(in_pas, {1, 0});
+        check(tp_pas.fits && tp_amp.fits &&
+                  tp_pas.stages.back().mtp >= vr_p_q4 &&
+                  tp_amp.stages.back().mtp < vr_p_q4,
+              "PASS 38.14: plan_tp_ep must select noq4 DFlash2 VRAM when order.back() is Pascal sm_61");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r6) verified");
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r7) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

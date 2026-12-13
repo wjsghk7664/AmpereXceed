@@ -69,6 +69,18 @@ inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_
   return std::clamp(requested_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
 }
 
+// Shared Q4 activation gate between host planner and CUDA loader (`dflash2_engine.cuh`):
+// Q4 requires Volta+ (`cc_major >= 7`); Pascal `sm_61` (`cc_major < 7`) falls back to Q8/FP16.
+inline int resolve_q4_mode(int req_q4_mode, int cc_major) {
+  return (cc_major > 0 && cc_major < 7) ? 0 : req_q4_mode;
+}
+
+inline int env_q4_mode(int cc_major = 8) {
+  int q4_mode = 0;
+  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) q4_mode = std::atoi(q4);
+  return resolve_q4_mode(q4_mode, cc_major);
+}
+
 struct EngineVramParams {
   int max_req_slots = 1;
   int max_ctx = 4096;
@@ -79,6 +91,7 @@ struct EngineVramParams {
   int target_vocab = 0;     // target GGUF vocab (0 = shape.vocab)
   int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
   bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
+  int cc_major = 8;         // execution GPU compute capability major (< 7 disables Q4 matching CUDA loader)
 };
 
 inline uint64_t mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool allow_q4) {
@@ -111,9 +124,10 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   const int active_vocab = (p.target_vocab > 0) ? std::min(ckpt_vocab, p.target_vocab) : ckpt_vocab;
   const int head_vocab = (p.head_vocab_rows > 0) ? std::min(active_vocab, p.head_vocab_rows) : active_vocab;
 
-  const bool q4_head = (p.q4_mode == 1 || p.q4_mode == 2 || p.q4_mode == 3);
-  const bool q4_mlp  = (p.q4_mode == 2 || p.q4_mode == 3 || p.q4_mode == 4 || p.q4_mode == 5);
-  const bool q4_all  = (p.q4_mode == 2 || p.q4_mode == 5);
+  const int eff_q4_mode = resolve_q4_mode(p.q4_mode, p.cc_major);
+  const bool q4_head = (eff_q4_mode == 1 || eff_q4_mode == 2 || eff_q4_mode == 3);
+  const bool q4_mlp  = (eff_q4_mode == 2 || eff_q4_mode == 3 || eff_q4_mode == 4 || eff_q4_mode == 5);
+  const bool q4_all  = (eff_q4_mode == 2 || eff_q4_mode == 5);
 
   uint64_t weights_b = 0;
   weights_b += mat_vram_bytes(H, 5 * H, p.use_q8, true, q4_all);  // fc.weight
@@ -371,14 +385,15 @@ inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir
                                                     int max_ctx,
                                                     uint64_t draft_vram_bytes = 0,
                                                     const std::filesystem::path& exe_dir = {},
-                                                    int out_ggml_type = -1) {
+                                                    int out_ggml_type = -1,
+                                                    int cc_major = 8) {
   EngineVramParams p;
   p.max_req_slots = max_req_slots;
   p.max_ctx = max_ctx;
   p.use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) p.use_q8 = (std::atoi(q8) != 0);
-  p.q4_mode = 0;
-  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) p.q4_mode = std::atoi(q4);
+  p.cc_major = cc_major > 0 ? cc_major : 8;
+  p.q4_mode = env_q4_mode(p.cc_major);
   p.emb_ggml_type = emb_ggml_type;
   p.out_ggml_type = (out_ggml_type >= 0) ? out_ggml_type : emb_ggml_type;
   p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
@@ -567,8 +582,10 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
   skip_ws();
   if (i >= n || text[i] != '{') return false;
 
+  CheckpointShape tmp = out;
   int best_prio[10] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
-  auto record_field = [&](std::string_view key, std::string_view tok, int prio) {
+  bool best_invalid[10] = {};
+  auto record_field = [&](std::string_view key, std::string_view tok, int prio, bool is_str = false) {
     int idx = -1, lo = 1, hi = 1;
     if (key == "num_hidden_layers") { idx = 0; lo = 1; hi = 64; }
     else if (key == "hidden_size") { idx = 1; lo = 16; hi = 65536; }
@@ -581,21 +598,26 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
     else if (key == "selector_rank") { idx = 8; lo = 16; hi = 1024; }
     else if (key == "vocab_size") { idx = 9; lo = 1; hi = 262144; }
     else return;
+    if (!is_str && tok == "null") return;
     if (prio >= best_prio[idx]) return;
-    int v = 0;
-    if (!parse_pos_int(tok, lo, hi, v)) return;
     best_prio[idx] = prio;
+    int v = 0;
+    if (is_str || !parse_pos_int(tok, lo, hi, v)) {
+      best_invalid[idx] = true;
+      return;
+    }
+    best_invalid[idx] = false;
     switch (idx) {
-      case 0: out.layers = v; break;
-      case 1: out.hidden_size = v; break;
-      case 2: out.intermediate_size = v; break;
-      case 3: out.q_heads = v; break;
-      case 4: out.kv_heads = v; break;
-      case 5: out.head_dim = v; break;
-      case 6: out.block_size = v; out.has_block_size = true; break;
-      case 7: out.conv_group_size = v; break;
-      case 8: out.sel_rank = v; break;
-      case 9: out.vocab = v; break;
+      case 0: tmp.layers = v; break;
+      case 1: tmp.hidden_size = v; break;
+      case 2: tmp.intermediate_size = v; break;
+      case 3: tmp.q_heads = v; break;
+      case 4: tmp.kv_heads = v; break;
+      case 5: tmp.head_dim = v; break;
+      case 6: tmp.block_size = v; tmp.has_block_size = true; break;
+      case 7: tmp.conv_group_size = v; break;
+      case 8: tmp.sel_rank = v; break;
+      case 9: tmp.vocab = v; break;
       default: break;
     }
   };
@@ -677,6 +699,10 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
         stk.back().expect_key = false;
       } else {
         if (!read_string(tmp_str)) return false;
+        if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
+          const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
+          record_field(cur_key, tmp_str, prio, true);
+        }
         finish_value();
       }
     } else {
@@ -688,12 +714,16 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       const std::string_view tok = text.substr(start, i - start);
       if (arr_depth == 0 && !stk.empty() && stk.back().is_obj && stk.back().after_colon) {
         const int prio = (obj_depth == 1) ? 0 : ((obj_depth == 2 && cfg_obj_depth == 2) ? 1 : 2);
-        record_field(cur_key, tok, prio);
+        record_field(cur_key, tok, prio, false);
       }
       finish_value();
     }
   }
-  out.loaded_from_file = true;
+  for (bool inv : best_invalid) {
+    if (inv) return false;
+  }
+  tmp.loaded_from_file = true;
+  out = tmp;
   return true;
 }
 

@@ -4886,10 +4886,7 @@ class DFlash2Engine {
     D2_CK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev));
     use_zfull = false;
     if (const char* zf = std::getenv("VX_DFLASH2_ZFULL"); zf && *zf) use_zfull = (std::atoi(zf) != 0);
-    quant_q4_mode = 0;
-    if (cc_major >= 7) {
-      if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) quant_q4_mode = std::atoi(q4);
-    }
+    quant_q4_mode = vx::spec::dflash2::env_q4_mode(cc_major);
     const bool q4_head = (quant_q4_mode == 1 || quant_q4_mode == 2 || quant_q4_mode == 3);
     const bool q4_mlp  = (quant_q4_mode == 2 || quant_q4_mode == 3 || quant_q4_mode == 4 || quant_q4_mode == 5);
     const bool q4_all  = (quant_q4_mode == 2 || quant_q4_mode == 5);

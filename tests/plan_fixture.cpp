@@ -4143,10 +4143,13 @@ int main(int argc, char** argv) {
               "PASS 38.6: 8-KV-head 8x16384 KV must be exact 2560 MiB");
         check(kv2_1 == (80ULL << 20) && kv2_1 * 8ULL == (640ULL << 20),
               "PASS 38.6: 2-KV-head 8x16384 KV must be exact 640 MiB");
-        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, 8, 16384, false);
-        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, 8, 16384, false);
-        check(vram8 - vram2 == (1920ULL << 20),
-              "PASS 38.6: 8-KV-head vs 2-KV-head total VRAM delta at 8x16384 must be exact 1920 MiB");
+        vx::spec::dflash2::EngineVramParams vp8;
+        vp8.max_req_slots = 8; vp8.max_ctx = 16384; vp8.use_q8 = true;
+        uint64_t kv8_tot = 0, kv2_tot = 0;
+        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot);
+        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot);
+        check(kv8_tot - kv2_tot == (1920ULL << 20) && vram8 - vram2 > (1920ULL << 20),
+              "PASS 38.6: 8-KV-head vs 2-KV-head KV delta at 8x16384 must be exact 1920 MiB (plus k_proj/v_proj weight delta)");
       }
 
       // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
@@ -4215,7 +4218,62 @@ int main(int argc, char** argv) {
               "PASS 38.10: Hetero [24G, 12G] explicit --stages 0,1 must place 24G last and unlock TpEp");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape) verified");
+      // 38.11: Exact DFlash2 tensor-by-tensor VRAM sizing (FP16 full-vocab H=2560 > 3 GB, NOT 1.39 GB)
+      //        and shared 4 GiB KV budget cap (effective_kv_slots: 16x32768 8-head = 6 slots / 3.75 GiB, NOT 10 GiB)
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        vx::spec::dflash2::EngineVramParams vp_fp16;
+        vp_fp16.max_req_slots = 1; vp_fp16.max_ctx = 4096;
+        vp_fp16.use_q8 = false; vp_fp16.q4_mode = 0;
+        vp_fp16.emb_ggml_type = 8;  // Q8_0
+        vp_fp16.target_vocab = 248320; vp_fp16.head_vocab_rows = 248320;
+        uint64_t kv_fp16 = 0;
+        const uint64_t tot_fp16 = vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_fp16, &kv_fp16);
+        // Codebooks (254.3 MB) + Q8_0 emb (675.4 MB) + FP16 full head (1271.4 MB) = 2.201 GB alone, plus 5 FP16 layers!
+        check(tot_fp16 > 3'000'000'000ULL && (tot_fp16 - kv_fp16) > 2'900'000'000ULL,
+              "PASS 38.11: H=2560 FP16 full-vocab DFlash2 estimate must exceed 3.0 GB (accounting for emb+head+codebooks+5 layers)");
+
+        // Long context 16 slots x 32768 ctx, 8 KV heads: 640 MiB/slot -> capped at 6 slots = 3840 MiB (3.75 GiB)
+        const uint64_t per_sl_32k = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 32768);
+        check(per_sl_32k == (640ULL << 20), "PASS 38.11: 8-head 32K per-slot KV must be 640 MiB");
+        const int eff_sl = vx::spec::dflash2::effective_kv_slots(16, per_sl_32k, 0);
+        check(eff_sl == 6, "PASS 38.11: 16x32768 8-head effective_kv_slots must cap at 6 under 4 GiB KV budget");
+        vx::spec::dflash2::EngineVramParams vp_32k = vp_fp16;
+        vp_32k.max_req_slots = 16; vp_32k.max_ctx = 32768; vp_32k.use_q8 = true;
+        uint64_t kv_32k = 0;
+        (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k);
+        check(kv_32k == (3840ULL << 20),
+              "PASS 38.11: 16x32768 8-head KV VRAM must cap at 3840 MiB (3.75 GiB), not 10 GiB");
+      }
+
+      // 38.12: DeviceAssignment off-rank vs on-rank check + pinned single-card optimal_serve_kv_budget real fv
+      {
+        vx::spec::dflash2::DeviceAssignment da;
+        da.dev1 = 2; da.dev2 = -1;
+        check(!da.primary_on(0, 1) && !da.primary_on(1, 1) && da.primary_on(2, 1),
+              "PASS 38.12: VX_DFLASH2_DEVICE=2 must not report primary on target ranks 0 or 1");
+        check(!da.primary_on(0, 0),
+              "PASS 38.12: VX_DFLASH2_DEVICE=2 must not report primary on single-GPU target 0");
+        da.dev2 = 0;
+        check(da.secondary_on(0, 1) && !da.secondary_on(1, 1) && !da.secondary_on(2, 1),
+              "PASS 38.12: VX_DFLASH2_DEVICE2=0 with DEVICE=2, target=1 must report secondary only on dev 0");
+
+        // P2 fix: pinned slots+ctx on single-GPU/PP (full_residency_cliff=false) must include runtime_reserve_b in fv
+        const auto bgt_single = vx::plan::optimal_serve_kv_budget(
+            /*free_vram_b=*/12ULL << 30, /*dense_b=*/1'500'000'000ULL, /*routed_exp_b=*/8'000'000'000ULL,
+            /*kv_b_per_tok=*/20'480ULL, /*state_b_per_slot=*/100'000'000ULL,
+            /*link_gbs=*/24.0, /*cpu_lane_gbs=*/20.0,
+            /*req_slots_hint=*/8, /*ctx_hint=*/8192, /*hbm_gbs=*/360.0,
+            /*pin_slots=*/true, /*pin_ctx=*/true,
+            /*extra_fixed_b=*/0ULL, /*phys_vram_b=*/12ULL << 30, /*full_residency_cliff=*/false);
+        check(bgt_single.fv_with_budget < 0.99,
+              "PASS 38.12: pinned slots+ctx on single-GPU/PP must compute real fv including runtime reserve");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

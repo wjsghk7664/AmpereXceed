@@ -5108,12 +5108,23 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
   }
   return *impl_->eng;
 }
+bool SpecEngine::has_dflash2() const {
+  impl_->require_open();
+  return impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
+         impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
+         !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
+}
+int SpecEngine::effective_max_rows() const {
+  impl_->require_open();
+  return impl_->Rm;
+}
+std::string SpecEngine::effective_drafter_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.drafter : std::string{};
+}
 bool SpecEngine::has_drafter() const {
   impl_->require_open();
-  const bool d2_ok = impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
-                     impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
-                     !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
-  return impl_->mtp || d2_ok;
+  return impl_->mtp || has_dflash2();
 }
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;

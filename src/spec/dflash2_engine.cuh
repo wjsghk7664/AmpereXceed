@@ -1054,7 +1054,7 @@ struct D2DraftCtrl {
   int32_t guard_on; // 0 = off, 1 = mask banned tokens in top-k stage 1
 };
 
-static constexpr int kMaxBatchReqs = 16;
+// kMaxBatchReqs is defined in spec/dmtp_policy.h (= 16).
 static constexpr int kMaxBatchRows = 128;
 
 struct D2BatchCtrl {
@@ -5266,16 +5266,12 @@ class DFlash2Engine {
       size_t free_b = 0, tot_b = 0;
       (void)cudaMemGetInfo(&free_b, &tot_b);
       const size_t per_slot_kv = static_cast<size_t>(kv_bytes_per_slot(kLayers, kKVHeads, kHeadDim, max_ctx));
-      const size_t safe_free = (free_b > (1024ULL << 20)) ? (free_b - (1024ULL << 20))
-                                                          : ((free_b > (768ULL << 20)) ? (free_b / 3) : 0);
-      const size_t budget_b = std::min<size_t>(4ULL << 30, std::max(free_b > (1ULL << 30) ? (free_b / 3) : 0, safe_free));
-      const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
-      kv_slots = std::clamp(max_kv_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+      kv_slots = effective_kv_slots(max_kv_slots, static_cast<uint64_t>(per_slot_kv), static_cast<uint64_t>(free_b));
       if (kv_slots < max_kv_slots) {
         std::fprintf(stderr,
-                     "dflash2: [WARN] clamped kv_slots %d -> %d (max_ctx=%d, per_slot_kv=%.1f MB, free=%.2f GB, budget=%.2f GB)\n",
+                     "dflash2: [WARN] clamped kv_slots %d -> %d (max_ctx=%d, per_slot_kv=%.1f MB, free=%.2f GB, cap=%.2f GB)\n",
                      max_kv_slots, kv_slots, max_ctx, static_cast<double>(per_slot_kv) / 1e6,
-                     static_cast<double>(free_b) / 1e9, static_cast<double>(budget_b) / 1e9);
+                     static_cast<double>(free_b) / 1e9, static_cast<double>(kMaxKvCacheBudgetBytes) / 1e9);
       }
     }
     max_batch_rows = (kv_slots > 1) ? std::max(max_block, std::min(kMaxBatchRows, kv_slots * 8)) : max_block;

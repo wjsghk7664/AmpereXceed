@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -17,6 +18,8 @@
 namespace vx::spec::dflash2 {
 
 inline constexpr int kNumTapLayers = 5;
+inline constexpr int kMaxBatchReqs = 16;
+inline constexpr uint64_t kMaxKvCacheBudgetBytes = 4ULL << 30;  // 4 GiB KV budget cap matching dflash2_engine.cuh
 
 // Shared topology eligibility check for standalone DFlash2 / DMTP attachment
 // (all tap layers must reside on one rank: single-card or single-clique TP+EP).
@@ -32,6 +35,9 @@ struct CheckpointShape {
   int q_heads = 32;
   int kv_heads = 8;
   int head_dim = 128;
+  int conv_group_size = 16;
+  int sel_rank = 256;
+  int vocab = 248320;
   int block_size = 8;
   bool has_block_size = false;
   bool loaded_from_file = false;
@@ -47,15 +53,297 @@ inline uint64_t kv_bytes_per_slot(int layers, int kv_heads, int head_dim, int ma
   return l * 2ull * ctx * kv_dim * 2ull;  // layers * (K + V) * max_ctx * kv_dim * sizeof(fp16)
 }
 
+// Shared effective KV slot count under the loader's 4 GiB KV cache cap (and optional runtime free VRAM).
+// Used by both dflash2_engine.cuh:init and estimate_engine_vram_bytes so long-context multi-slot plans match runtime.
+inline int effective_kv_slots(int requested_slots, uint64_t per_slot_kv, uint64_t free_vram_b = 0) {
+  if (requested_slots <= 1) return 1;
+  uint64_t budget_b = kMaxKvCacheBudgetBytes;
+  if (free_vram_b > 0) {
+    const uint64_t safe_free = (free_vram_b > (1024ULL << 20))
+                                   ? (free_vram_b - (1024ULL << 20))
+                                   : ((free_vram_b > (768ULL << 20)) ? (free_vram_b / 3) : 0ULL);
+    const uint64_t third_free = (free_vram_b > (1ULL << 30)) ? (free_vram_b / 3) : 0ULL;
+    budget_b = std::min<uint64_t>(kMaxKvCacheBudgetBytes, std::max<uint64_t>(third_free, safe_free));
+  }
+  const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
+  return std::clamp(requested_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+}
+
+struct EngineVramParams {
+  int max_req_slots = 1;
+  int max_ctx = 4096;
+  bool use_q8 = true;       // matches dflash2_cuda.cu:376 (default true; overridden by VX_DFLASH2_Q8)
+  int q4_mode = 0;          // VX_DFLASH2_Q4 (0=off, 1=head, 2=all, 3=head+mlp, 4=mlp, 5=mlp+attn+fc)
+  int emb_ggml_type = 8;    // 23=IQ4_XS (136 B / 256 elems), else Q8_0 (34 B / 32 elems) per dflash2_engine.cuh:5070
+  int target_vocab = 0;     // target GGUF vocab (0 = shape.vocab)
+  int head_vocab_rows = 0;  // resolved output head vocab rows (0 = full active vocab)
+  bool is_dmtp = false;     // true when checkpoint has mtp_prefix_conditioner
+};
+
+inline uint64_t mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool allow_q4) {
+  const uint64_t elems = static_cast<uint64_t>(std::max(0, N)) * static_cast<uint64_t>(std::max(0, K));
+  const bool aligned = (N > 0 && K > 0 && (N % 16) == 0 && (K % 128) == 0);
+  if (allow_q4 && aligned) {
+    return (elems / 2ull) + (elems / 32ull) * 4ull;  // d_q4 (4-bit) + d_q4sm (__half2 per 32)
+  }
+  if (allow_q8 && use_q8 && aligned) {
+    return elems + (elems / 32ull) * 2ull;  // d_q8 (int8) + d_q8s (__half per 32)
+  }
+  return elems * 2ull;  // d_f16
+}
+
+// Exact tensor-by-tensor resident VRAM estimate matching dflash2_engine.cuh:init (weights + codebooks + emb + head + KV + workspace).
+inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const EngineVramParams& p,
+                                           uint64_t* out_kv_bytes = nullptr) {
+  const int H = std::max(16, shape.hidden_size);
+  const int I = std::max(16, shape.intermediate_size);
+  const int L = std::max(1, shape.layers);
+  const int hd = std::max(16, shape.head_dim);
+  const int Q = std::max(1, shape.q_heads) * hd;
+  const int KV = std::max(1, shape.kv_heads) * hd;
+  const int conv_proj = 4 * std::max(1, H / std::max(1, shape.conv_group_size));
+  const int sel_rank = std::max(16, shape.sel_rank);
+  const int ckpt_vocab = std::max(1, shape.vocab);
+  const int active_vocab = (p.target_vocab > 0) ? std::min(ckpt_vocab, p.target_vocab) : ckpt_vocab;
+  const int head_vocab = (p.head_vocab_rows > 0) ? std::min(active_vocab, p.head_vocab_rows) : active_vocab;
+
+  const bool q4_head = (p.q4_mode == 1 || p.q4_mode == 2 || p.q4_mode == 3);
+  const bool q4_mlp  = (p.q4_mode == 2 || p.q4_mode == 3 || p.q4_mode == 4 || p.q4_mode == 5);
+  const bool q4_all  = (p.q4_mode == 2 || p.q4_mode == 5);
+
+  uint64_t weights_b = 0;
+  weights_b += mat_vram_bytes(H, 5 * H, p.use_q8, true, q4_all);  // fc.weight
+  if (p.is_dmtp) {
+    weights_b += mat_vram_bytes(H, 2 * H, p.use_q8, true, false);  // mtp_prefix_conditioner.linear_fc.weight
+  }
+  uint64_t per_layer_b = 0;
+  per_layer_b += mat_vram_bytes(conv_proj, H, p.use_q8, true, false);      // attn_kproj
+  per_layer_b += mat_vram_bytes(conv_proj, H, p.use_q8, true, false);      // mlp_kproj
+  per_layer_b += mat_vram_bytes(Q + 2 * KV, H, p.use_q8, true, q4_all);    // qkv_proj
+  per_layer_b += mat_vram_bytes(H, Q, p.use_q8, true, q4_all);             // o_proj
+  per_layer_b += mat_vram_bytes(2 * I, H, p.use_q8, true, q4_mlp);         // gate_up_proj
+  per_layer_b += mat_vram_bytes(H, I, p.use_q8, true, q4_mlp);             // down_proj
+  per_layer_b += static_cast<uint64_t>(10 * H + 2 * hd) * 4ull;            // fp32 norms + conv base kernels
+  weights_b += static_cast<uint64_t>(L) * per_layer_b;
+
+  // Candidate selector: hidden projection (FP16 when cuBLAS loaded) + pred/succ codebooks (2 * kVocab * sel_rank fp16).
+  weights_b += mat_vram_bytes(sel_rank, H, p.use_q8, false, false);
+  weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
+
+  // Target GGUF input embedding (`d_emb_raw`: IQ4_XS kept native, all other types stored as Q8_0).
+  const uint64_t emb_row_b = (p.emb_ggml_type == 23)
+                                 ? (static_cast<uint64_t>(H / 256) * 136ull)
+                                 : (static_cast<uint64_t>(H / 32) * 34ull);
+  weights_b += static_cast<uint64_t>(active_vocab) * emb_row_b;
+
+  // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
+  weights_b += mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+
+  // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
+  const int eff_ctx = std::max(4096, p.max_ctx);
+  const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx);
+  const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, 0);
+  const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
+  if (out_kv_bytes) *out_kv_bytes = kv_b;
+
+  // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh:5289-5339`).
+  const int max_blk = std::clamp(shape.block_size, 8, 16);
+  const int alloc_rows = (kv_slots > 1) ? std::max(max_blk, std::min(128, kv_slots * 8)) : max_blk;
+  const uint64_t logits_b = static_cast<uint64_t>(alloc_rows) * static_cast<uint64_t>(head_vocab) * 2ull;
+  uint64_t sk_need = 1'500'000ull;
+  const uint64_t sk_rows = static_cast<uint64_t>(std::min(max_blk, 16));
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(Q + 2 * KV) * 2ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(2 * KV) * 4ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(conv_proj) * 8ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(H) * 8ull);
+  const uint64_t splitk_b = std::min<uint64_t>(sk_need, 32ull << 20) * 4ull;
+  const uint64_t act_ws_b = 64'000'000ull + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
+  return weights_b + kv_b + act_ws_b;
+}
+
 inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, int max_req_slots,
                                            int max_ctx, bool q4_on) {
-  const uint64_t weights_b = q4_on ? 580'000'000ull
-                                   : (shape.hidden_size >= 2560 ? 1'150'000'000ull : 920'000'000ull);
-  const uint64_t kv_slots = static_cast<uint64_t>(std::clamp(max_req_slots > 0 ? max_req_slots : 1, 1, 16));
-  const int eff_ctx = std::max(4096, max_ctx);
-  const uint64_t kv_b = kv_slots * kv_bytes_per_slot(shape.layers, shape.kv_heads, shape.head_dim, eff_ctx);
-  const uint64_t ws_b = (kv_slots > 1) ? 380'000'000ull : 240'000'000ull;
-  return weights_b + kv_b + ws_b;
+  EngineVramParams p;
+  p.max_req_slots = max_req_slots;
+  p.max_ctx = max_ctx;
+  p.q4_mode = q4_on ? 2 : 0;
+  return estimate_engine_vram_bytes(shape, p);
+}
+
+struct DeviceAssignment {
+  int dev1 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE, else -1 (= target_dev)
+  int dev2 = -1;  // >= 0 explicit VX_DFLASH2_DEVICE2 when worker && async && !tap_dir, else -1
+
+  int resolved_dev1(int target_dev) const { return (dev1 >= 0) ? dev1 : target_dev; }
+  int resolved_dev2(int target_dev) const {
+    const int d1 = resolved_dev1(target_dev);
+    return (dev2 >= 0 && dev2 != d1 && dev2 != target_dev) ? dev2 : -1;
+  }
+  bool primary_on(int dev, int target_dev) const { return dev == resolved_dev1(target_dev); }
+  bool secondary_on(int dev, int target_dev) const {
+    const int d2 = resolved_dev2(target_dev);
+    return d2 >= 0 && dev == d2;
+  }
+};
+
+// Shared device placement resolver matching dflash2_cuda.cu:1946-1960,2124,2163.
+inline DeviceAssignment resolve_env_device_assignment() {
+  DeviceAssignment out;
+  auto parse_dev = [](const char* name) -> int {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return -1;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end != s && *end == '\0' && v >= 0 && v < 1024) return static_cast<int>(v);
+    return -1;
+  };
+  out.dev1 = parse_dev("VX_DFLASH2_DEVICE");
+  const auto tap_dir = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR");
+  const char* wk_env = std::getenv("VX_DFLASH2_WORKER");
+  const char* ap_env = std::getenv("VX_DFLASH2_ASYNC");
+  const bool worker_on = (!wk_env || !*wk_env) ? true : (std::atoi(wk_env) != 0);
+  const bool async_on = (!ap_env || !*ap_env) ? true : (std::atoi(ap_env) != 0);
+  const bool tap_off = (!tap_dir || tap_dir->empty());
+  if (worker_on && async_on && tap_off) {
+    out.dev2 = parse_dev("VX_DFLASH2_DEVICE2");
+  }
+  return out;
+}
+
+inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
+  std::error_code ec;
+  if (p.empty() || !std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) return 0;
+  const std::string u8 = vx::platform::path_to_utf8(p);
+  if (u8.size() >= 4 && u8.compare(u8.size() - 4, 4, ".bin") == 0) {
+    const uint64_t sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0 || (sz % 4ull) != 0) return 0;
+    const uint64_t cnt = sz / 4ull;
+    return static_cast<int>(std::min<uint64_t>(cnt, static_cast<uint64_t>(std::max(1, max_rows))));
+  }
+  std::ifstream vf(p, std::ios::binary);
+  if (!vf) return 0;
+  std::string text((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+  int count = 0;
+  bool in_tok = false;
+  for (char ch : text) {
+    const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f');
+    if (ws) {
+      in_tok = false;
+    } else if (!in_tok) {
+      in_tok = true;
+      ++count;
+      if (count >= max_rows) return max_rows;
+    }
+  }
+  return count;
+}
+
+// Resolves output head vocabulary row count matching dflash2_cuda.cu:1816-1823,1965-2052.
+inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                                   int hidden_size, int active_vocab, bool prefer_128k,
+                                   const std::filesystem::path& exe_dir = {}) {
+  const int full_v = std::max(1, active_vocab);
+  if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
+    const std::string_view sv(*vf);
+    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return full_v;
+    const int n = count_vocab_file_rows(vx::platform::utf8_path(*vf), full_v);
+    return (n > 0) ? n : full_v;
+  }
+  if (full_v < 248320) return full_v;
+  std::error_code ec;
+  std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
+  std::vector<std::filesystem::path> dirs;
+  if (!mdir.empty()) dirs.push_back(mdir);
+  if (!gguf_dir.empty()) {
+    dirs.push_back(gguf_dir);
+    dirs.push_back(gguf_dir / "vx_assets");
+  }
+  if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
+    dirs.push_back(vx::platform::utf8_path(*ad));
+  }
+  if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
+    dirs.push_back(cdir);
+    dirs.push_back(cdir / "assets");
+  }
+  if (!exe_dir.empty()) {
+    dirs.push_back(exe_dir / "assets");
+    if (exe_dir.has_parent_path()) {
+      dirs.push_back(exe_dir.parent_path() / "assets");
+      dirs.push_back(exe_dir.parent_path() / "share" / "amperexceed" / "assets");
+      dirs.push_back(exe_dir.parent_path() / "share" / "cudaxceed" / "assets");
+      dirs.push_back(exe_dir.parent_path() / "share" / "voltaxceed" / "assets");
+    }
+  }
+  dirs.push_back(std::filesystem::path("assets"));
+  const bool is_fn = (hidden_size == 2560);
+  std::vector<std::filesystem::path> cands;
+  if (prefer_128k) {
+    for (const auto& d : dirs) {
+      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
+      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
+    }
+  }
+  for (const auto& d : dirs) {
+    if (is_fn) {
+      cands.push_back(d / "vocab64k_ko_en.txt");
+      cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
+    }
+    cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
+    cands.push_back(d / "vocab64k_ids.txt");
+  }
+  for (const auto& vp : cands) {
+    const int n = count_vocab_file_rows(vp, full_v);
+    if (n > 0) return n;
+  }
+  return full_v;
+}
+
+// Fast CUDA-free safetensors header probe for DMTP prefix conditioner weights.
+inline bool checkpoint_has_dmtp_header(const std::string& model_dir) {
+  if (model_dir.empty()) return false;
+  std::error_code ec;
+  std::filesystem::path p = vx::platform::utf8_path(model_dir);
+  if (!std::filesystem::is_regular_file(p, ec)) {
+    const auto p1 = p / "model.safetensors";
+    const auto p2 = p / "model-00001-of-00001.safetensors";
+    if (std::filesystem::is_regular_file(p1, ec)) p = p1;
+    else if (std::filesystem::is_regular_file(p2, ec)) p = p2;
+    else return false;
+  }
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  uint64_t hdr_len = 0;
+  if (!f.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len))) return false;
+  if (hdr_len == 0 || hdr_len > (16ULL << 20)) return false;
+  std::string hdr(static_cast<size_t>(hdr_len), '\0');
+  if (!f.read(hdr.data(), static_cast<std::streamsize>(hdr_len))) return false;
+  return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
+}
+
+inline EngineVramParams make_env_engine_vram_params(const std::string& model_dir,
+                                                    const CheckpointShape& shape,
+                                                    const std::filesystem::path& gguf_dir,
+                                                    int emb_ggml_type,
+                                                    int target_vocab,
+                                                    int max_req_slots,
+                                                    int max_ctx,
+                                                    uint64_t draft_vram_bytes = 0,
+                                                    const std::filesystem::path& exe_dir = {}) {
+  EngineVramParams p;
+  p.max_req_slots = max_req_slots;
+  p.max_ctx = max_ctx;
+  p.use_q8 = true;
+  if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) p.use_q8 = (std::atoi(q8) != 0);
+  p.q4_mode = 0;
+  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) p.q4_mode = std::atoi(q4);
+  p.emb_ggml_type = emb_ggml_type;
+  p.target_vocab = target_vocab > 0 ? target_vocab : shape.vocab;
+  const int active_v = std::min(std::max(1, shape.vocab), std::max(1, p.target_vocab));
+  const bool prefer_128k = (draft_vram_bytes == 0 || draft_vram_bytes >= (10ULL << 30));
+  p.head_vocab_rows = resolve_vocab_head_rows(model_dir, gguf_dir, shape.hidden_size, active_v, prefer_128k, exe_dir);
+  p.is_dmtp = checkpoint_has_dmtp_header(model_dir);
+  return p;
 }
 
 inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& out) {
@@ -103,7 +391,7 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
   skip_ws();
   if (i >= n || text[i] != '{') return false;
 
-  int best_prio[7] = {99, 99, 99, 99, 99, 99, 99};
+  int best_prio[10] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
   auto record_field = [&](std::string_view key, std::string_view tok, int prio) {
     int idx = -1, lo = 1, hi = 1;
     if (key == "num_hidden_layers") { idx = 0; lo = 1; hi = 64; }
@@ -113,6 +401,9 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
     else if (key == "num_key_value_heads") { idx = 4; lo = 1; hi = 512; }
     else if (key == "head_dim") { idx = 5; lo = 16; hi = 1024; }
     else if (key == "block_size") { idx = 6; lo = 2; hi = 16; }
+    else if (key == "conv_group_size") { idx = 7; lo = 1; hi = 256; }
+    else if (key == "selector_rank") { idx = 8; lo = 16; hi = 1024; }
+    else if (key == "vocab_size") { idx = 9; lo = 1; hi = 262144; }
     else return;
     if (prio >= best_prio[idx]) return;
     int v = 0;
@@ -126,6 +417,9 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
       case 4: out.kv_heads = v; break;
       case 5: out.head_dim = v; break;
       case 6: out.block_size = v; out.has_block_size = true; break;
+      case 7: out.conv_group_size = v; break;
+      case 8: out.sel_rank = v; break;
+      case 9: out.vocab = v; break;
       default: break;
     }
   };
@@ -227,9 +521,14 @@ inline bool parse_checkpoint_shape_json(std::string_view text, CheckpointShape& 
   return true;
 }
 
-inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int fallback_hidden = 0) {
+inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int fallback_hidden = 0,
+                                             int fallback_vocab = 0) {
   CheckpointShape out;
-  if (fallback_hidden > 0) out.hidden_size = fallback_hidden;
+  if (fallback_hidden > 0) {
+    out.hidden_size = fallback_hidden;
+    if (fallback_hidden <= 2048) out.intermediate_size = 6144;
+  }
+  if (fallback_vocab > 0) out.vocab = fallback_vocab;
   if (model_dir.empty()) return out;
   std::error_code ec;
   std::filesystem::path p = vx::platform::utf8_path(model_dir);
@@ -248,8 +547,7 @@ inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int f
   if (!f) return out;
   std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (text.empty()) return out;
-  CheckpointShape parsed;
-  if (fallback_hidden > 0) parsed.hidden_size = fallback_hidden;
+  CheckpointShape parsed = out;
   if (parse_checkpoint_shape_json(text, parsed)) return parsed;
   return out;
 }

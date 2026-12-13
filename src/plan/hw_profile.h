@@ -313,6 +313,20 @@ struct ServeKvBudget {
   bool scaled_back = false;
 };
 
+// Optional co-resident drafter (e.g. DFlash2/DMTP) memory curve on the bottleneck rank:
+// evaluates per-candidate `(slots, ctx)` with its own minimum context floor (`min_ctx = 4096`),
+// 4 GiB KV budget cap (`cap_bytes`), load-time init peak (`min_total_b`), and hetero rank headroom (`surplus_b`).
+struct ExtraKvCurve {
+  uint64_t kv_per_tok = 0;
+  int min_ctx = 4096;
+  int max_slots = 16;
+  uint64_t cap_bytes = 4ULL << 30;
+  uint64_t fixed_b = 0;      // steady weights + activations/workspace
+  uint64_t min_total_b = 0;  // load-time init peak (e.g. FP16 head packing temp buffer)
+  uint64_t surplus_b = 0;    // extra VRAM on drafter rank above bottleneck rank
+  int fixed_slots = 0;       // > 0 overrides candidate slot count (e.g. engine2 always uses 1 slot)
+};
+
 // Evaluates the marginal window time cost of reserving `slots * (ctx * kv_b_per_tok + state_b_per_slot)` vs using
 // those bytes for expert VRAM cache (`fv`), including explicit context-length attention/indexer HBM read cost.
 // Respects user-pinned `pin_slots` / `pin_ctx`. `free_vram_b` is the usable allocation budget (e.g. post-WDDM cap),
@@ -322,7 +336,8 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
                                              double cpu_lane_gbs, int req_slots_hint, int ctx_hint,
                                              double hbm_gbs = 0.0, bool pin_slots = false, bool pin_ctx = false,
                                              uint64_t extra_fixed_b = 0, uint64_t phys_vram_b = 0,
-                                             bool full_residency_cliff = false) {
+                                             bool full_residency_cliff = false,
+                                             ExtraKvCurve extra_kv = {}) {
   ServeKvBudget out{};
   const uint64_t tier_vram_b = phys_vram_b > 0 ? phys_vram_b : free_vram_b;
   const int base_slots = req_slots_hint > 0 ? req_slots_hint : recommended_serve_slots(tier_vram_b);
@@ -334,9 +349,24 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
   const uint64_t eff_state_slot = state_b_per_slot > 0 ? state_b_per_slot : 123'000'000ULL;
   const uint64_t eff_exp_b = routed_exp_b > 0 ? routed_exp_b : 50'292'326'400ULL;
 
+  auto calc_extra_bytes = [&](int s, int c) -> uint64_t {
+    if (extra_kv.kv_per_tok == 0 && extra_kv.fixed_b == 0 && extra_kv.min_total_b == 0) return 0ULL;
+    const uint64_t eff_c = static_cast<uint64_t>(std::max(extra_kv.min_ctx, std::max(512, c)));
+    const uint64_t per_sl = eff_c * extra_kv.kv_per_tok;
+    const int req_s = extra_kv.fixed_slots > 0 ? extra_kv.fixed_slots : std::max(1, s);
+    int eff_s = std::clamp(req_s, 1, std::max(1, extra_kv.max_slots));
+    if (eff_s > 1 && extra_kv.cap_bytes > 0 && per_sl > 0) {
+      const int by_cap = std::max(1, static_cast<int>(extra_kv.cap_bytes / per_sl));
+      eff_s = std::clamp(eff_s, 1, by_cap);
+    }
+    const uint64_t steady_tot = extra_kv.fixed_b + static_cast<uint64_t>(eff_s) * per_sl;
+    const uint64_t req_tot = std::max(steady_tot, extra_kv.min_total_b);
+    return (req_tot > extra_kv.surplus_b) ? (req_tot - extra_kv.surplus_b) : 0ULL;
+  };
   auto calc_kv_bytes = [&](int s, int c) -> uint64_t {
-    return static_cast<uint64_t>(std::max(1, s)) *
-           (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+    const uint64_t base_kv = static_cast<uint64_t>(std::max(1, s)) *
+                             (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
+    return base_kv + calc_extra_bytes(s, c);
   };
 
   const uint64_t runtime_reserve_b =

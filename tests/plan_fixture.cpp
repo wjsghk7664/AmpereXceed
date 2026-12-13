@@ -4145,11 +4145,15 @@ int main(int argc, char** argv) {
               "PASS 38.6: 2-KV-head 8x16384 KV must be exact 640 MiB");
         vx::spec::dflash2::EngineVramParams vp8;
         vp8.max_req_slots = 8; vp8.max_ctx = 16384; vp8.use_q8 = true;
-        uint64_t kv8_tot = 0, kv2_tot = 0;
-        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot);
-        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot);
-        check(kv8_tot - kv2_tot == (1920ULL << 20) && vram8 - vram2 > (1920ULL << 20),
-              "PASS 38.6: 8-KV-head vs 2-KV-head KV delta at 8x16384 must be exact 1920 MiB (plus k_proj/v_proj weight delta)");
+        uint64_t kv8_tot = 0, peak8 = 0, fixed8 = 0;
+        uint64_t kv2_tot = 0, peak2 = 0, fixed2 = 0;
+        const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot, &peak8, &fixed8);
+        const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot, &peak2, &fixed2);
+        check(kv8_tot - kv2_tot == (1920ULL << 20) &&
+                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (1920ULL << 20) &&
+                  vram8 == std::max(fixed8 + kv8_tot, peak8) &&
+                  vram2 == std::max(fixed2 + kv2_tot, peak2),
+              "PASS 38.6: 8-KV-head vs 2-KV-head steady delta at 8x16384 must exceed 1920 MiB and return max(steady, init_peak)");
       }
 
       // 38.7: VX_DFLASH2_DEVICE2 on a target TP rank deducts engine2 VRAM from that rank
@@ -4273,7 +4277,48 @@ int main(int argc, char** argv) {
               "PASS 38.12: pinned slots+ctx on single-GPU/PP must compute real fv including runtime reserve");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap) verified");
+      // 38.13: Head quantization init-peak VRAM + ExtraKvCurve short-context min_ctx(4096) & 4 GiB cap
+      {
+        vx::spec::dflash2::CheckpointShape s_fn;
+        s_fn.layers = 5; s_fn.hidden_size = 2560; s_fn.intermediate_size = 7680;
+        s_fn.q_heads = 32; s_fn.kv_heads = 8; s_fn.head_dim = 128;
+        s_fn.conv_group_size = 16; s_fn.sel_rank = 256; s_fn.vocab = 248320;
+        vx::spec::dflash2::EngineVramParams vp_q8;
+        vp_q8.max_req_slots = 1; vp_q8.max_ctx = 4096;
+        vp_q8.use_q8 = true; vp_q8.q4_mode = 0;
+        vp_q8.emb_ggml_type = 8; vp_q8.target_vocab = 248320; vp_q8.head_vocab_rows = 248320;
+        uint64_t kv_b = 0, init_peak_b = 0, steady_fixed_b = 0;
+        const uint64_t req_b = vx::spec::dflash2::estimate_engine_vram_bytes(
+            s_fn, vp_q8, &kv_b, &init_peak_b, &steady_fixed_b);
+        check(init_peak_b > steady_fixed_b + kv_b && req_b == init_peak_b,
+              "PASS 38.13: 1-slot full-vocab Q8 head packing init peak (+1212.5 MiB FP16 tmp) must dominate steady state");
+
+        // Short-context --slots 8 --ctx 512 with 8-KV-head DFlash2 must charge 8*4096 = 640 MiB, NOT 8*512 = 80 MiB!
+        vx::plan::ExtraKvCurve cv{};
+        cv.kv_per_tok = vx::spec::dflash2::kv_bytes_per_slot(5, 8, 128, 1);  // 20,480 B/tok
+        cv.min_ctx = 4096; cv.max_slots = 16; cv.cap_bytes = 4ULL << 30;
+        cv.fixed_b = 0; cv.min_total_b = 0; cv.surplus_b = 0;
+        const auto b_plain = vx::plan::optimal_serve_kv_budget(
+            12ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 8, 512, 900.0, true, true, 1'680'000'000ULL, 12ULL << 30, true);
+        const auto b_d2_short = vx::plan::optimal_serve_kv_budget(
+            12ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 8, 512, 900.0, true, true, 1'680'000'000ULL, 12ULL << 30, true, cv);
+        check(b_d2_short.kv_total_bytes - b_plain.kv_total_bytes == (640ULL << 20),
+              "PASS 38.13: ExtraKvCurve at --slots 8 --ctx 512 must charge exact 640 MiB (min_ctx=4096), not 80 MiB");
+
+        // Long-context --slots 16 --ctx 32768 with 8-KV-head DFlash2 must cap at 6 slots = 3840 MiB (3.75 GiB)!
+        const auto b_plain_32k = vx::plan::optimal_serve_kv_budget(
+            24ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 16, 32768, 900.0, true, true, 1'680'000'000ULL, 24ULL << 30, true);
+        const auto b_d2_32k = vx::plan::optimal_serve_kv_budget(
+            24ULL << 30, 1'500'000'000ULL, 9'000'000'000ULL, 26112ULL, 100'000'000ULL,
+            24.0, 20.0, 16, 32768, 900.0, true, true, 1'680'000'000ULL, 24ULL << 30, true, cv);
+        check(b_d2_32k.kv_total_bytes - b_plain_32k.kv_total_bytes == (3840ULL << 20),
+              "PASS 38.13: ExtraKvCurve at --slots 16 --ctx 32768 must cap at exact 3840 MiB (6 slots), not 10 GiB");
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

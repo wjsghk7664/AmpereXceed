@@ -92,9 +92,12 @@ inline uint64_t mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool al
   return elems * 2ull;  // d_f16
 }
 
-// Exact tensor-by-tensor resident VRAM estimate matching dflash2_engine.cuh:init (weights + codebooks + emb + head + KV + workspace).
+// Exact tensor-by-tensor resident & init-peak VRAM estimate matching dflash2_engine.cuh:init.
+// Returns max(steady_state_bytes, head_quantization_init_peak_bytes) so neither load-time head packing nor steady KV OOMs.
 inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const EngineVramParams& p,
-                                           uint64_t* out_kv_bytes = nullptr) {
+                                           uint64_t* out_kv_bytes = nullptr,
+                                           uint64_t* out_init_peak_bytes = nullptr,
+                                           uint64_t* out_steady_fixed_bytes = nullptr) {
   const int H = std::max(16, shape.hidden_size);
   const int I = std::max(16, shape.intermediate_size);
   const int L = std::max(1, shape.layers);
@@ -137,14 +140,21 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   weights_b += static_cast<uint64_t>(active_vocab) * emb_row_b;
 
   // Output head (`head_f16`: Q4 / Q8 / FP16 over `head_vocab` rows).
+  const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
+  const bool quantizes_head = head_aligned && (q4_head || p.use_q8);
   weights_b += mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+
+  // Peak VRAM during output head quantization (`dflash2_engine.cuh:5204,5254-5258`):
+  // `d_head_tmp` (FP16 [head_vocab, H]) stays allocated while `head_f16` (Q8/Q4) is allocated and packed.
+  const uint64_t head_tmp_b =
+      quantizes_head ? (static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull) : 0ull;
+  const uint64_t init_peak_b = weights_b + head_tmp_b + 64'000'000ull;
 
   // KV cache: exact loader formula capped at 4 GiB via shared effective_kv_slots().
   const int eff_ctx = std::max(4096, p.max_ctx);
   const uint64_t per_slot_kv = kv_bytes_per_slot(L, shape.kv_heads, hd, eff_ctx);
   const int kv_slots = effective_kv_slots(p.max_req_slots, per_slot_kv, 0);
   const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
-  if (out_kv_bytes) *out_kv_bytes = kv_b;
 
   // Scratch + activations + logits + split-K workspace (`dflash2_engine.cuh:5289-5339`).
   const int max_blk = std::clamp(shape.block_size, 8, 16);
@@ -158,7 +168,13 @@ inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, const E
   sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(H) * 8ull);
   const uint64_t splitk_b = std::min<uint64_t>(sk_need, 32ull << 20) * 4ull;
   const uint64_t act_ws_b = 64'000'000ull + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
-  return weights_b + kv_b + act_ws_b;
+  const uint64_t steady_fixed_b = weights_b + act_ws_b;
+  const uint64_t steady_b = steady_fixed_b + kv_b;
+
+  if (out_kv_bytes) *out_kv_bytes = kv_b;
+  if (out_init_peak_bytes) *out_init_peak_bytes = init_peak_b;
+  if (out_steady_fixed_bytes) *out_steady_fixed_bytes = steady_fixed_b;
+  return std::max(steady_b, init_peak_b);
 }
 
 inline uint64_t estimate_engine_vram_bytes(const CheckpointShape& shape, int max_req_slots,
@@ -238,18 +254,17 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
   return count;
 }
 
-// Resolves output head vocabulary row count matching dflash2_cuda.cu:1816-1823,1965-2052.
-inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
-                                   int hidden_size, int active_vocab, bool prefer_128k,
-                                   const std::filesystem::path& exe_dir = {}) {
-  const int full_v = std::max(1, active_vocab);
+// Single source of truth for compact output-vocab discovery shared by dflash2_cuda.cu, split_plan.cpp, and gpu_backend.cpp.
+// Returns UTF-8 path of the selected compact vocab file, or "" when full vocabulary is used.
+inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                                           int hidden_size, int active_vocab, bool prefer_128k,
+                                           const std::filesystem::path& exe_dir_in = {}) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
-    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return full_v;
-    const int n = count_vocab_file_rows(vx::platform::utf8_path(*vf), full_v);
-    return (n > 0) ? n : full_v;
+    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
+    return *vf;
   }
-  if (full_v < 248320) return full_v;
+  if (active_vocab < 248320) return "";
   std::error_code ec;
   std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
   if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
@@ -266,13 +281,15 @@ inline int resolve_vocab_head_rows(const std::string& model_dir, const std::file
     dirs.push_back(cdir);
     dirs.push_back(cdir / "assets");
   }
-  if (!exe_dir.empty()) {
-    dirs.push_back(exe_dir / "assets");
-    if (exe_dir.has_parent_path()) {
-      dirs.push_back(exe_dir.parent_path() / "assets");
-      dirs.push_back(exe_dir.parent_path() / "share" / "amperexceed" / "assets");
-      dirs.push_back(exe_dir.parent_path() / "share" / "cudaxceed" / "assets");
-      dirs.push_back(exe_dir.parent_path() / "share" / "voltaxceed" / "assets");
+  const std::filesystem::path edir = !exe_dir_in.empty() ? exe_dir_in : vx::platform::executable_dir();
+  if (!edir.empty()) {
+    dirs.push_back(edir / "assets");
+    if (edir.has_parent_path()) {
+      dirs.push_back(edir.parent_path() / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+      dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
     }
   }
   dirs.push_back(std::filesystem::path("assets"));
@@ -293,10 +310,22 @@ inline int resolve_vocab_head_rows(const std::string& model_dir, const std::file
     cands.push_back(d / "vocab64k_ids.txt");
   }
   for (const auto& vp : cands) {
-    const int n = count_vocab_file_rows(vp, full_v);
-    if (n > 0) return n;
+    if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
+      return vx::platform::path_to_utf8(vp);
+    }
   }
-  return full_v;
+  return "";
+}
+
+// Resolves output head vocabulary row count using the exact same file selection as dflash2_cuda.cu.
+inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                                   int hidden_size, int active_vocab, bool prefer_128k,
+                                   const std::filesystem::path& exe_dir = {}) {
+  const int full_v = std::max(1, active_vocab);
+  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  if (vp.empty()) return full_v;
+  const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
+  return (n > 0) ? n : full_v;
 }
 
 // Fast CUDA-free safetensors header probe for DMTP prefix conditioner weights.

@@ -2741,28 +2741,29 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
         const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
         const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
-        uint64_t draft_vram = 0;
+        // Match dflash2_cuda.cu:1969: resolve compact vocab once from the primary draft device's physical VRAM,
+        // and reuse that exact head vocabulary for engine2 (dflash2_cuda.cu:2165 passes s->vocab_file to both).
+        uint64_t draft_phys_vram = 0;
         if (da.dev1 >= 0) {
-          for (const auto& c_card : cards) {
-            if (c_card.device == da.dev1) { draft_vram = c_card.vram; break; }
+          for (const auto& g : pr.gpus) {
+            if (g.index == da.dev1 && g.error.empty()) { draft_phys_vram = g.vram_total; break; }
           }
         } else if (!cards.empty()) {
-          for (const auto& c_card : cards) draft_vram = std::max(draft_vram, c_card.vram);
+          int max_dev = cards.front().device;
+          uint64_t max_eff = 0;
+          for (const auto& c_card : cards) {
+            if (c_card.vram >= max_eff) { max_eff = c_card.vram; max_dev = c_card.device; }
+          }
+          for (const auto& g : pr.gpus) {
+            if (g.index == max_dev && g.error.empty()) { draft_phys_vram = g.vram_total; break; }
+          }
         }
         const auto vp1 = spec::dflash2::make_env_engine_vram_params(
-            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context, draft_vram);
+            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context, draft_phys_vram);
         in.dflash2_bytes = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp1);
         if (da.dev2 >= 0) {
-          uint64_t draft_vram2 = 0;
-          for (const auto& c_card : cards) {
-            if (c_card.device == da.dev2) { draft_vram2 = c_card.vram; break; }
-          }
           auto vp2 = vp1;
           vp2.max_req_slots = 1;
-          if (draft_vram2 > 0 && (draft_vram2 < (10ULL << 30)) != (draft_vram < (10ULL << 30))) {
-            vp2 = spec::dflash2::make_env_engine_vram_params(
-                *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context, draft_vram2);
-          }
           in.dflash2_bytes2 = spec::dflash2::estimate_engine_vram_bytes(d2_shape, vp2);
         }
       }

@@ -5114,13 +5114,21 @@ bool SpecEngine::has_dflash2() const {
          impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
          !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
 }
+bool SpecEngine::has_dflash2_session() const {
+  impl_->require_open();
+  return impl_->dflash2_sess != nullptr;
+}
 int SpecEngine::effective_max_rows() const {
   impl_->require_open();
-  return impl_->Rm;
+  return impl_->Rw;
 }
 std::string SpecEngine::effective_drafter_path() const {
   impl_->require_open();
   return impl_->mtp ? impl_->sc.drafter : std::string{};
+}
+std::string SpecEngine::effective_draft_vocab_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.draft_vocab : std::string{};
 }
 bool SpecEngine::has_drafter() const {
   impl_->require_open();

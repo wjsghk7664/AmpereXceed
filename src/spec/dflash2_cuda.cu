@@ -1963,92 +1963,15 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       s->nonblock_handoff = false;
     }
     if (s->vocab_file.empty() && !vocab_explicit_off) {
-      // Auto-discover EN+KO 128K compact vocab (>=10 GB VRAM on draft_device, zero EN OOV + 1.9x smaller than 248K)
-      // or 64K fallback. Only probe 248,320-vocab bundled assets when the target model has >= 248,320 active tokens.
+      // Auto-discover EN+KO 128K compact vocab (>=10 GB physical VRAM on draft_device) or 64K fallback,
+      // using the exact same resolver as split_plan.cpp and gpu_backend.cpp.
       cudaDeviceProp dprop{};
       const bool prefer_128k = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
                                    ? (dprop.totalGlobalMem >= (10ULL << 30))
                                    : true;
-      std::error_code ec;
-      std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
-      if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
-      const bool is_fn = (s->H == 2560);
-      const bool has_248k_vocab = (s->vocab >= 248320);
-      std::vector<std::filesystem::path> search_dirs;
-      search_dirs.push_back(mdir);
-      if (!mf.shards().empty()) {
-        const auto gdir = mf.shards().front().path.parent_path();
-        search_dirs.push_back(gdir);
-        search_dirs.push_back(gdir / "vx_assets");
-      }
-      if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
-        search_dirs.push_back(vx::platform::utf8_path(*ad));
-      }
-      if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
-        search_dirs.push_back(cdir);
-        search_dirs.push_back(cdir / "assets");
-      }
-      {
-        std::filesystem::path edir;
-#if defined(_WIN32)
-        std::wstring buf(MAX_PATH, L'\0');
-        for (;;) {
-          const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-          if (n == 0) break;
-          if (n < buf.size() - 1) {
-            buf.resize(n);
-            edir = std::filesystem::path(buf).parent_path();
-            break;
-          }
-          if (buf.size() >= 32768) break;
-          buf.resize(buf.size() * 2);
-        }
-#elif defined(__linux__)
-        char buf[4096];
-        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-        if (n > 0) {
-          buf[n] = '\0';
-          edir = vx::platform::utf8_path(std::string_view(buf, static_cast<size_t>(n))).parent_path();
-        }
-#endif
-        if (!edir.empty()) {
-          search_dirs.push_back(edir / "assets");
-          if (edir.has_parent_path()) {
-            search_dirs.push_back(edir.parent_path() / "assets");
-#ifndef CX_BRAND_SLUG
-#define CX_BRAND_SLUG "cudaxceed"
-#endif
-            search_dirs.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "assets");
-            search_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
-          }
-        }
-      }
-      search_dirs.push_back(std::filesystem::path("assets"));
-      std::vector<std::filesystem::path> vcands;
-      if (has_248k_vocab) {
-        if (prefer_128k) {
-          for (const auto& dir : search_dirs) {
-            if (dir.empty()) continue;
-            if (is_fn) vcands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
-            vcands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
-          }
-        }
-        for (const auto& dir : search_dirs) {
-          if (dir.empty()) continue;
-          if (is_fn) {
-            vcands.push_back(dir / "vocab64k_ko_en.txt");
-            vcands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
-          }
-          vcands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
-          vcands.push_back(dir / "vocab64k_ids.txt");
-        }
-      }
-      for (const auto& vp : vcands) {
-        if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
-          s->vocab_file = vx::platform::path_to_utf8(vp);
-          break;
-        }
-      }
+      const std::filesystem::path gdir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      s->vocab_file = resolve_vocab_file_path(s->model_dir, gdir, s->H, s->vocab, prefer_128k);
     }
     auto resolve_unique_gguf_tensor_name = [](const gguf::ModelFiles& f, const std::string& base) -> std::string {
       const bool has_w = f.tensor(base + ".weight") != nullptr;

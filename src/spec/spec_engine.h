@@ -181,8 +181,10 @@ class SpecEngine {
   gpu::Engine& base();
   bool has_drafter() const;
   bool has_dflash2() const;
+  bool has_dflash2_session() const;
   int effective_max_rows() const;
   std::string effective_drafter_path() const;
+  std::string effective_draft_vocab_path() const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

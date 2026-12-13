@@ -1976,16 +1976,17 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
       s->nonblock_handoff = false;
     }
-    if (s->vocab_file.empty() && !vocab_explicit_off) {
+    const bool auto_vocab_enable = s->vocab_file.empty() && !vocab_explicit_off;
+    bool prefer_128k = true;
+    std::filesystem::path gdir;
+    if (auto_vocab_enable) {
       // Auto-discover EN+KO 128K compact vocab (>=10 GB physical VRAM on draft_device) or 64K fallback,
-      // using the exact same resolver as split_plan.cpp and gpu_backend.cpp.
+      // deferred into DFlash2Engine::init() once effective kActiveVocab is finalized (matching split_plan.cpp).
       cudaDeviceProp dprop{};
-      const bool prefer_128k = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
-                                   ? (dprop.totalGlobalMem >= (10ULL << 30))
-                                   : true;
-      const std::filesystem::path gdir =
-          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
-      s->vocab_file = resolve_vocab_file_path(s->model_dir, gdir, s->H, s->vocab, prefer_128k);
+      prefer_128k = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
+                        ? (dprop.totalGlobalMem >= (10ULL << 30))
+                        : true;
+      gdir = mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     }
     auto resolve_unique_gguf_tensor_name = [](const gguf::ModelFiles& f, const std::string& base) -> std::string {
       const bool has_w = f.tensor(base + ".weight") != nullptr;
@@ -2018,7 +2019,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
 
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
-    s->engine->init(s->draft_device, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs, s->vocab);
+    s->engine->init(s->draft_device, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs,
+                    s->vocab, gdir, auto_vocab_enable, prefer_128k);
+    s->vocab_file = s->engine->resolved_vocab_file;
     bool cfg_has_bs = false;
     if (!bs_explicit) {
       D2Config cfg;

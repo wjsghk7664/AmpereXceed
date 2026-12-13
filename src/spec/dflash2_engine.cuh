@@ -4467,6 +4467,7 @@ class DFlash2Engine {
   int max_batch_rows = 16;
   size_t kv_slot_stride = 0;
   int vocab_head = 248320;
+  std::string resolved_vocab_file;
   bool quant_q8 = false;
   int quant_q4_mode = 0; // 0=Q8 all, 1=head, 2=all, 3=head+mlp, 4=Q8 head + Q4 mlp, 5=Q8 head + Q4 all body
   uint32_t* d_ban_bits = nullptr;
@@ -4627,6 +4628,7 @@ class DFlash2Engine {
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
     if (h_out_probs) { cudaFreeHost(h_out_probs); h_out_probs = nullptr; }
     cublas.unload();
+    resolved_vocab_file.clear();
     if (prev >= 0) cudaSetDevice(prev);
     dev = -1;
   }
@@ -4818,7 +4820,9 @@ class DFlash2Engine {
   void init(int device_id, const std::string& dflash2_dir,
             const GgufTensorLoc& emb_loc, const GgufTensorLoc& out_loc,
             const std::string& compact_vocab_txt = "", bool use_q8 = false, int max_context = 4096,
-            int max_kv_slots = 1, int target_valid_vocab = 0) {
+            int max_kv_slots = 1, int target_valid_vocab = 0,
+            const std::filesystem::path& auto_vocab_gguf_dir = {},
+            bool auto_vocab_enable = false, bool auto_vocab_prefer_128k = true) {
     try {
     dev = device_id;
     max_ctx = max_context;
@@ -5056,17 +5060,23 @@ class DFlash2Engine {
       const size_t row_b = static_cast<size_t>(*rb_opt);
 
       constexpr int kMaxTopkVocab = kTopParts * 256 * 32;  // 262,144: exact per-thread register capacity of d2_topk_stage1_f16_kernel
+      std::string eff_vocab_txt = compact_vocab_txt;
+      if (eff_vocab_txt.empty() && auto_vocab_enable) {
+        eff_vocab_txt = resolve_vocab_file_path(
+            dflash2_dir, auto_vocab_gguf_dir, kH, kActiveVocab, auto_vocab_prefer_128k);
+      }
+      resolved_vocab_file = eff_vocab_txt;
       std::vector<int32_t> keep_ids;
-      if (!compact_vocab_txt.empty()) {
-        const auto vocab_path = vx::platform::utf8_path(compact_vocab_txt);
+      if (!eff_vocab_txt.empty()) {
+        const auto vocab_path = vx::platform::utf8_path(eff_vocab_txt);
         std::vector<uint8_t> seen_id(static_cast<size_t>(kActiveVocab), 0u);
-        const bool is_bin = (compact_vocab_txt.size() >= 4 &&
-                             compact_vocab_txt.compare(compact_vocab_txt.size() - 4, 4, ".bin") == 0);
+        const bool is_bin = (eff_vocab_txt.size() >= 4 &&
+                             eff_vocab_txt.compare(eff_vocab_txt.size() - 4, 4, ".bin") == 0);
         if (is_bin) {
           std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
-          if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+          if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
           const std::streamoff sz = vf.tellg();
-          if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + compact_vocab_txt);
+          if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + eff_vocab_txt);
           const uint64_t raw_cnt = static_cast<uint64_t>(sz) / 4ULL;
           if (raw_cnt > static_cast<uint64_t>(kMaxTopkVocab)) {
             throw std::runtime_error("dflash2: binary VX_DFLASH2_VOCAB entry count " + std::to_string(raw_cnt) +
@@ -5075,33 +5085,33 @@ class DFlash2Engine {
           vf.seekg(0, std::ios::beg);
           std::vector<int32_t> raw_ids(static_cast<size_t>(raw_cnt));
           vf.read(reinterpret_cast<char*>(raw_ids.data()), sz);
-          if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + compact_vocab_txt);
+          if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + eff_vocab_txt);
           keep_ids.reserve(raw_ids.size());
           for (int32_t id : raw_ids) {
             if (id < 0 || id >= kActiveVocab) {
               throw std::runtime_error("dflash2: token ID " + std::to_string(id) +
                                        " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
-                                       ") in binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+                                       ") in binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
             }
             if (seen_id[static_cast<size_t>(id)]) {
               throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                       " in binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+                                       " in binary VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
             }
             seen_id[static_cast<size_t>(id)] = 1u;
             keep_ids.push_back(id);
           }
         } else {
           std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
-          if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+          if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
           const std::streamoff sz = vf.tellg();
           constexpr std::streamoff kMaxTextVocabBytes = static_cast<std::streamoff>(16LL << 20);  // 16 MiB cap
           if (sz <= 0 || sz > kMaxTextVocabBytes) {
-            throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + compact_vocab_txt);
+            throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + eff_vocab_txt);
           }
           vf.seekg(0, std::ios::beg);
           std::string text(static_cast<size_t>(sz), '\0');
           vf.read(text.data(), sz);
-          if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+          if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
           const char* p = text.c_str();
           const char* end_all = p + text.size();
           auto is_ws = [](char ch) {
@@ -5114,28 +5124,28 @@ class DFlash2Engine {
             char* end_tok = nullptr;
             const long long raw_id = std::strtoll(p, &end_tok, 10);
             if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
-              throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+              throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
             }
             if (raw_id < 0 || raw_id >= static_cast<long long>(kActiveVocab)) {
               throw std::runtime_error("dflash2: token ID " + std::to_string(raw_id) +
                                        " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
-                                       ") in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+                                       ") in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
             }
             const int32_t id = static_cast<int32_t>(raw_id);
             if (seen_id[static_cast<size_t>(id)]) {
               throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                       " in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+                                       " in VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
             }
             if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
               throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
-                                       std::to_string(kMaxTopkVocab) + ": " + compact_vocab_txt);
+                                       std::to_string(kMaxTopkVocab) + ": " + eff_vocab_txt);
             }
             seen_id[static_cast<size_t>(id)] = 1u;
             keep_ids.push_back(id);
             p = end_tok;
           }
         }
-        if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+        if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + eff_vocab_txt);
       }
 
       const size_t head_n = keep_ids.empty() ? static_cast<size_t>(kActiveVocab) : keep_ids.size();

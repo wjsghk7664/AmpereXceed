@@ -4437,7 +4437,64 @@ int main(int argc, char** argv) {
               "PASS 38.14: plan_tp_ep must select noq4 DFlash2 VRAM when order.back() is Pascal sm_61");
       }
 
-      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r7) verified");
+      // 38.15: R8-P1-1: Auto-vocab selection must use effective active_vocab = min(drafter_vocab, target_vocab, emb_rows, out_rows)
+      //        so drafter vocab 248128 + target vocab 248320 + mask 248077 skips bundled 248320 vocab files while explicit override stays enforced.
+      {
+        struct ScopedTempDir {
+          std::filesystem::path dir;
+          explicit ScopedTempDir(std::string_view tag) {
+            static std::atomic<uint64_t> seq{0};
+            const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+            dir = std::filesystem::temp_directory_path() /
+                  ("vx_plan_fixture_" + std::string(tag) + "_" + std::to_string(n));
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::create_directories(dir);
+          }
+          ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+          }
+        };
+        ScopedTempDir td("d2_vocab_248128");
+        {
+          std::ofstream cfg_f(td.dir / "config.json", std::ios::binary);
+          cfg_f << R"({"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":248128,"mask_token_id":248077})";
+        }
+        const auto v128 = td.dir / "qwen4_enko_vocab128k_ids.txt";
+        {
+          std::ofstream vf(v128, std::ios::binary);
+          vf << "0\n1\n248077\n248128\n";  // contains ID 248128 (>= 248128, valid only for 248320!)
+        }
+        const std::string td_utf8 = vx::platform::path_to_utf8(td.dir);
+        const std::string v128_utf8 = vx::platform::path_to_utf8(v128);
+        ScopedEnv unset_v("VX_DFLASH2_VOCAB", nullptr);
+        const auto shape_small = vx::spec::dflash2::read_checkpoint_shape(td_utf8, 2048, 248320);
+        check(shape_small.vocab == 248128, "PASS 38.15: checkpoint vocab_size must parse as 248128");
+        const int eff_v = std::min(shape_small.vocab, 248320);
+        check(eff_v == 248128, "PASS 38.15: effective active_vocab(248128, 248320) must be 248128");
+        const std::string auto_small = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_v, true, td.dir);
+        const std::string auto_full = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
+        check(auto_small.empty() && !auto_full.empty(),
+              "PASS 38.15: auto-vocab must skip bundled 248320 vocab files for active_vocab=248128 while selecting them for 248320");
+        const auto vp_small = vx::spec::dflash2::make_env_engine_vram_params(
+            td_utf8, shape_small, td.dir, 8, 248320, 1, 4096, 16ULL << 30, td.dir, 8, 8);
+        check(vp_small.head_vocab_rows == 248128,
+              "PASS 38.15: planner head_vocab_rows must stay full active vocab 248128 matching runtime");
+        {
+          ScopedEnv explicit_v("VX_DFLASH2_VOCAB", v128_utf8.c_str());
+          const std::string exp_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, eff_v, true, td.dir);
+          check(exp_path == v128_utf8,
+                "PASS 38.15: explicit VX_DFLASH2_VOCAB override must still be returned for runtime range validation");
+        }
+        {
+          ScopedEnv off_v("VX_DFLASH2_VOCAB", "none");
+          const std::string off_path = vx::spec::dflash2::resolve_vocab_file_path(td_utf8, td.dir, 2048, 248320, true, td.dir);
+          check(off_path.empty(), "PASS 38.15: VX_DFLASH2_VOCAB=none must disable compact vocab");
+        }
+      }
+
+      std::puts("PASS 38 Pure-PCIe auto-TP and DFlash2 auto-unlock (2x/4x/hetero/narrow/offload/d2-vram/dev2/kv-shape/cap/peak/r8) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

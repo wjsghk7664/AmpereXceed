@@ -2690,11 +2690,19 @@ struct Engine::Impl {
     const double graph_reserve = (total_b > 0 && total_b <= (18ULL << 30))
                                      ? 96e6
                                      : ((cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0 || cfg.spec_stage) ? 350e6 : 96e6);  // graph instantiation, lazily created module data
+    const uint64_t d2_reserve_b =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t total_reserve_b = prefill_reserve_bytes + d2_reserve_b;
     uint64_t budget = 0;
-    if (cfg.expert_vram_gb >= 0) budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
-    else {
+    if (cfg.expert_vram_gb >= 0) {
+      budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
+      if (d2_reserve_b > 0) {
+        const uint64_t max_bgt = (free_b > total_reserve_b + 256) ? (free_b - total_reserve_b - 256) : 0ULL;
+        if (budget > max_bgt) budget = max_bgt;
+      }
+    } else {
       const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
-                         static_cast<double>(prefill_reserve_bytes);
+                         static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }
     if (prefill_reserve_bytes > free_b || free_b - prefill_reserve_bytes < 256 ||

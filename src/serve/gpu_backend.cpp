@@ -1366,7 +1366,7 @@ class GpuBackend final : public Backend {
                                                    int target_slots, int target_ctx) {
       target_c.dflash2_reserve_bytes = 0ULL;
       if (!d2_model_on || !target_sc.allow_dflash2 || (d2_is_dmtp_dir && target_sc.drafter.empty()) ||
-          !d2_build_live || s3_disabled) return;
+          !d2_build_live) return;
       const auto da_single = spec::dflash2::resolve_env_device_assignment();
       const bool on_primary = da_single.primary_on(target_c.device, target_c.device);
       const bool on_secondary = !on_primary && da_single.secondary_on(target_c.device, target_c.device);

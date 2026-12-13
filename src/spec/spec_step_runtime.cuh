@@ -4587,6 +4587,10 @@
 inline void SpecEngine::Impl::dflash2_alloc_tap() {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
   if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int mr = std::max(max_rows_all, 64);
   const int hh = D.H > 0 ? D.H : 2560;
@@ -4598,6 +4602,10 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
 inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
   if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
   const int vc = D.vocab > 0 ? D.vocab : 248320;

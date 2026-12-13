@@ -3438,6 +3438,7 @@ int cmd_tfkl(const std::vector<std::string>& pos, const Opt& o) {
   if (prompts.empty()) fail("tfkl: no prompt files specified");
   Setup s = setup(o, longest, 4, 1);
   s.sc.max_req = 1;
+  s.sc.allow_dflash2 = false;
   SpecEngine se(mf, mb, s.cfg, s.sc);
   std::printf("%s", se.report().c_str());
   gpu::Engine& eng = se.base();

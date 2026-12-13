@@ -87,7 +87,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
-| **`VX_TP_LL16`** / **`VX_TP_LL16_EAGER`** | `auto` / `1` | 128-bit NVLink `LL16` AllReduce (packs 3 FP32 values + 32-bit seq tag per atomic transaction; auto-enabled on verified NVLink cliques) and concurrent peer prefetch on `WORLD=4` `SS4` (`0` = disable). |
+| **`VX_TP_LL16`** / **`VX_TP_LL16_EAGER`** | `0` / `1` | Opt-in release/acquire NVLink `LL16` AllReduce (packs 3 FP32 values + 32-bit seq tag; `1` enables on verified NVLink cliques; `0` = disable) and concurrent peer prefetch on `WORLD=4` `SS4` (`0` = disable). |
 | **`VX_CUBLAS_LIB`** | *(auto-detect)* | Explicit path to `libcublas.so.12` / `libcublas.so.13` (Linux) or `cublas64_12.dll` / `cublas64_13.dll` (Windows). |
 | **`VX_DRAFTER`** / **`VX_POPULARITY`** / **`VX_ASSETS_DIR`** | *(auto-detect)* | Override paths to `.vxd` / `@embedded` MTP drafter, expert popularity profile, or relocated `assets/` directory. |
 | **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Optional DFlash2/DMTP model directory, 64K-128K vocab file, and GPU device index (supports auxiliary GPU or same-GPU co-location). |

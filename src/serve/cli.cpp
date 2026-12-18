@@ -2299,6 +2299,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
   KvMode km = rkv.mode;
+  plan::validate_arch_kv_mode(m.mb->hp.arch_kind, km, "vx plan");
   const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
   const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
   const std::string track_off_s = a.get("track-off", "none");

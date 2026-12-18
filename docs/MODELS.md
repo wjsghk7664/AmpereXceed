@@ -56,7 +56,7 @@ AmpereXceed includes a dedicated native Ampere (`sm_80` + `sm_86`) execution eng
 - **Native Ampere Core Kernels**:
   - `mma.m16n8k16` FP16->FP32 Tensor Core WY Gated Delta Product (`GDP`, `H_h = 3` Householder updates) prefill, deterministic top-k (`2048`) DSA indexer + FlashAttention-2 sparse MQA (`16Q / 1KV`), smooth tanh-clamped `ReLU²` `(c·tanh(x/c))²`, and exact `F32` / default `F16` KV cache (`--kv f16|f32`).
 - **Memory & Multi-GPU Execution**:
-  - Direct contiguous VRAM upload (`0` load-time repacking), pinned host RAM or zero-copy `mmap` (`VX_M5_MMAP_OFFLOAD=1` / automatic fallback) expert offloading for single-GPU cards (`12–80 GB`), low-VRAM (`<= 14 GiB`) scratch scaling, and multi-GPU `TP+EP` (`--stages 0,1,...` / `--stages auto`, up to 8 GPUs) with `LL8` P2P AllReduce (`VX_M5_LL8=1`) and CUDA Graph decode capture (`VX_M5_GRAPH=1`).
+  - Direct contiguous VRAM upload (`0` load-time repacking), pinned host RAM or zero-copy `mmap` (`VX_M5_MMAP_OFFLOAD=1` / automatic fallback) expert offloading for single-GPU cards (`12–80 GB`), low-VRAM (`<= 14 GiB`) scratch scaling, and multi-GPU `TP+EP` (`--stages 0,1,...` / `--stages auto`, up to 8 GPUs) with `LL8` AllReduce (`VX_M5_LL8=1`; set `VX_M5_LL8=0` and `VX_M5_P2P=0` to force host-pinned FP32 AllReduce) and CUDA Graph decode capture (`VX_M5_GRAPH=1`).
 - **Native `mistral5_mtp` Speculative Decoding**:
   - Auto-discovers the sidecar GGUF listed in `mistral5.mtp.file` (or override via `--drafter <mtp.gguf>` / disable via `--no-drafter` or `--draft 0`), supporting depth `1..3` chain drafting, tree verification, relaxed acceptance with control-token protection, and OpenAI `logprobs`/`top_logprobs`.
 - **Tekken v15 Serving Dialect**:

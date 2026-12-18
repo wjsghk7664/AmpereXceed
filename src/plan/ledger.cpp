@@ -67,6 +67,8 @@ StateShape state_shape(const model::ModelBinding& mb) {
   if (hp.is_mistral5()) {
     s.ix_ratio = 1;
     s.ple_slots = 0;
+    s.ix_matches_kv_dtype = true;
+    s.has_ix_ring = false;
     s.k_heads = hp.ssm_group;
     s.v_heads = hp.ssm_dt_rank;
     s.kd = hp.ssm_state;
@@ -140,8 +142,15 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
                   (kl + vl) / 64 * static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0));
   }
   const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) * kv_per_head;
-  const uint64_t ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
-                                                           : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
+  uint64_t ix = 0;
+  if (s.ix_matches_kv_dtype) {
+    const uint64_t ix_eb =
+        ((c.kv_mode.has_value() && *c.kv_mode == KvMode::F32) || (!c.kv_mode.has_value() && c.kv_k_bytes >= 4)) ? 4ULL : 2ULL;
+    ix = q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * ix_eb;
+  } else {
+    ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
+                                              : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
+  }
   b.kv_per_token = kv + ix;
   const uint64_t pages = (ctx + kv_page - 1) / kv_page;
   b.kv_per_request = b.kv_per_token * pages * kv_page;
@@ -151,7 +160,7 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   b.conv_per_request = static_cast<uint64_t>(std::max(s.n_gdn, 0)) * static_cast<uint64_t>(std::max(s.conv_hist, 0)) *
                        static_cast<uint64_t>(std::max(s.conv_dim, 0)) * 4;
   b.ple_per_request = static_cast<uint64_t>(std::max(s.ple_slots, 0)) * static_cast<uint64_t>(std::max(s.hch, 0)) * 4;
-  b.ring_per_request = q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4;  // raw keys of the open indexer block
+  b.ring_per_request = s.has_ix_ring ? (q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4) : 0ULL;  // raw keys of the open indexer block
   b.per_request = b.kv_per_request + b.gdn_per_request + b.conv_per_request + b.ple_per_request + b.ring_per_request;
   b.frontier = static_cast<uint64_t>(std::max(c.frontier_nodes, 0)) * static_cast<uint64_t>(std::max(s.v_heads, 0)) *
                static_cast<uint64_t>(std::max(s.kd, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) *

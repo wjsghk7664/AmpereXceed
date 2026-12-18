@@ -1,11 +1,13 @@
 #pragma once
 // Memory capacity ledger and analytical per-window bandwidth floor across VRAM, host RAM, and SSD tiers.
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/error.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
 
@@ -132,11 +134,47 @@ enum class IndexerStore : uint8_t {
 struct StateShape {
   int n_qsa = 0, n_gdn = 0, kv_heads = 0, key_len = 0, value_len = 0, ix_dim = 0, ix_ratio = 4;
   int v_heads = 0, kd = 0, vd = 0, k_heads = 0, conv_dim = 0, conv_hist = 3, hch = 0, ple_slots = 9;
+  bool ix_matches_kv_dtype = false;  // Mistral 5 stores indexer keys in KV dtype (F16/F32) instead of PooledF32
+  bool has_ix_ring = true;           // false on Mistral 5 (unpooled per-token indexer, zero ring scratch)
   // activations of one window row (the engine's per-row buffers: HC streams, GDN / QSA / MoE scratch, routed cells)
   uint64_t act_floats_per_row = 0;
   int vocab = 0;             // logits per row
 };
 StateShape state_shape(const model::ModelBinding& mb);
+
+// Shared per-architecture KV precision capability check (planner, CLI, and GPU backends).
+inline bool arch_supports_kv_mode(model::ArchKind arch, KvMode m) {
+  if (arch == model::ArchKind::Mistral5) {
+    return m == KvMode::F16 || m == KvMode::F32;
+  }
+  return true;
+}
+
+inline void validate_arch_kv_mode(model::ArchKind arch, KvMode m, const char* where = "plan") {
+  if (!arch_supports_kv_mode(arch, m)) {
+    fail("{}: --kv {} is not supported on mistral5 models (supported: f16, f32)", where, kv_mode_name(m));
+  }
+}
+
+// Bounded tiled DSA workspace sizing shared between Mistral5Engine pre-allocation and VRAM budget planner.
+struct Mistral5DsaWsShape {
+  int tile_rows = 0;
+  uint64_t scores_bytes = 0;
+  uint64_t topk_bytes = 0;
+  uint64_t total_bytes() const { return scores_bytes + topk_bytes; }
+};
+
+inline Mistral5DsaWsShape mistral5_dsa_ws_shape(int max_context, int buf_rows, int idx_topk) {
+  Mistral5DsaWsShape s{};
+  if (max_context <= idx_topk || buf_rows <= 0 || idx_topk <= 0) return s;
+  constexpr uint64_t kMaxScoresBytes = 64ULL << 20;  // 64 MiB cap per rank (tiled across rows)
+  const uint64_t row_bytes = static_cast<uint64_t>(max_context) * sizeof(float);
+  const int cap_rows = std::max(1, static_cast<int>(kMaxScoresBytes / std::max<uint64_t>(row_bytes, 1ULL)));
+  s.tile_rows = std::min(buf_rows, cap_rows);
+  s.scores_bytes = static_cast<uint64_t>(s.tile_rows) * row_bytes;
+  s.topk_bytes = static_cast<uint64_t>(buf_rows) * static_cast<uint64_t>(idx_topk) * sizeof(int32_t);
+  return s;
+}
 
 struct StateConfig {
   int ctx = 4096;              // positions per request

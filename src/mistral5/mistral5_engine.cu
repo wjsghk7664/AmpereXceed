@@ -30,6 +30,7 @@
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_kernels.cuh"
 #include "model/qwen4exp.h"
+#include "plan/ledger.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
@@ -431,12 +432,9 @@ struct RankCtx {
   float* d_q_ln = nullptr;          // [buf_rows, D]
   float* d_idx_q = nullptr;         // [buf_rows, 512]
   float* d_idx_w = nullptr;         // [buf_rows, 4]
-  float* d_idx_scores = nullptr;       // [buf_rows, max_ctx] (non-graph DSA scores, grown lazily)
-  size_t idx_scores_cap = 0;
-  int32_t* d_idx_topk = nullptr;       // [buf_rows, idx_topk] (non-graph DSA topk, grown lazily)
-  size_t idx_topk_cap = 0;
-  float* d_idx_scores_graph = nullptr; // [kLl8MaxRows, max_ctx] fixed-address DSA scores for captured CUDA graphs
-  int32_t* d_idx_topk_graph = nullptr; // [kLl8MaxRows, idx_topk] fixed-address DSA topk for captured CUDA graphs
+  int dsa_scores_rows_cap = 0;         // bounded tile rows for d_idx_scores (pre-allocated before expert load)
+  float* d_idx_scores = nullptr;       // [dsa_scores_rows_cap, max_ctx] fixed-address pre-allocated DSA scores
+  int32_t* d_idx_topk = nullptr;       // [buf_rows, idx_topk] fixed-address pre-allocated DSA topk
   float* d_split_attn = nullptr;    // [min(buf_rows, 64), 16, Q_l, 258]
   float* d_ff_h = nullptr;          // [buf_rows, max(F_l, SF_l)]
   float* d_router_logits = nullptr; // [buf_rows, E]
@@ -1233,11 +1231,8 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.d_idx_q));
     free_dev(reinterpret_cast<void*&>(Rk.d_idx_w));
     free_dev(reinterpret_cast<void*&>(Rk.d_idx_scores));
-    Rk.idx_scores_cap = 0;
+    Rk.dsa_scores_rows_cap = 0;
     free_dev(reinterpret_cast<void*&>(Rk.d_idx_topk));
-    Rk.idx_topk_cap = 0;
-    free_dev(reinterpret_cast<void*&>(Rk.d_idx_scores_graph));
-    free_dev(reinterpret_cast<void*&>(Rk.d_idx_topk_graph));
     free_dev(reinterpret_cast<void*&>(Rk.d_split_attn));
     free_dev(reinterpret_cast<void*&>(Rk.d_ff_h));
     free_dev(reinterpret_cast<void*&>(Rk.d_router_logits));
@@ -1585,12 +1580,18 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_q_ln, static_cast<size_t>(br) * D * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_q, static_cast<size_t>(br) * idx_H * idx_D * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_w, static_cast<size_t>(br) * idx_H * sizeof(float)));
-    // Pre-allocate fixed-address graph-only DSA scratch for kLl8MaxRows when sparse attention can trigger (P1-01).
+    // Pre-allocate bounded tiled DSA sparse scratch and WY GDP workspace BEFORE auto expert VRAM budgeting
+    // so long-context prefill/decode never fails with mid-run cudaMalloc OOM.
     if ((n_mqa > 0 || mtp_mf) && cfg.max_context > idx_topk) {
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores_graph,
-                             static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context) * sizeof(float)));
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk_graph,
-                             static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk) * sizeof(int32_t)));
+      const auto dsa_ws = plan::mistral5_dsa_ws_shape(cfg.max_context, br, idx_topk);
+      Rk.dsa_scores_rows_cap = dsa_ws.tile_rows;
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores, dsa_ws.scores_bytes));
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk, dsa_ws.topk_bytes));
+    }
+    if (n_gdp > 0 && br > 8 && !det_mode()) {
+      const size_t wy_n = kern::m5_gdp_wy_workspace_floats(br, Rk.H_l);
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_wy_ws, wy_n * sizeof(float)));
+      Rk.wy_ws_floats = wy_n;
     }
     const size_t split_attn_slots = std::max<size_t>(static_cast<size_t>(std::max(cfg.max_rows, 64)) * 16ULL,
                                                      static_cast<size_t>(br));
@@ -2017,38 +2018,24 @@ struct Mistral5Engine::Impl {
     emb_inflight = true;
   }
 
-  void ensure_dsa_graph_scratch(RankCtx& Rk) {
-    VX_CK(cudaSetDevice(Rk.dev));
-    if (!Rk.d_idx_scores_graph) {
-      const size_t n = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context);
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores_graph, n * sizeof(float)));
+  void enqueue_dsa_topk_tiled(RankCtx& Rk, int R, const void* idx_k_pool, int n_kv_layers, int eff_kv_l) {
+    if (R <= 0) return;
+    if (!Rk.d_idx_scores || !Rk.d_idx_topk || Rk.dsa_scores_rows_cap <= 0 || R > Rk.buf_rows) {
+      fail("mistral5: DSA sparse scratch not pre-allocated for R={} (buf_rows={}, max_context={})",
+           R, Rk.buf_rows, cfg.max_context);
     }
-    if (!Rk.d_idx_topk_graph) {
-      const size_t n = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk);
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk_graph, n * sizeof(int32_t)));
-    }
-  }
-
-  void ensure_dsa_scratch(RankCtx& Rk, int R) {
-    const size_t need_scores = static_cast<size_t>(R) * static_cast<size_t>(cfg.max_context);
-    const size_t need_idx = static_cast<size_t>(R) * static_cast<size_t>(idx_topk);
-    const bool grow_scores = (!Rk.d_idx_scores || Rk.idx_scores_cap < need_scores);
-    const bool grow_idx = (!Rk.d_idx_topk || Rk.idx_topk_cap < need_idx);
-    if (!grow_scores && !grow_idx) return;
-    invalidate_graph_cache();
-    VX_CK(cudaSetDevice(Rk.dev));
-    VX_CK(cudaStreamSynchronize(Rk.stream));
-    if (grow_scores) {
-      free_dev(reinterpret_cast<void*&>(Rk.d_idx_scores));
-      Rk.idx_scores_cap = 0;
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores, need_scores * sizeof(float)));
-      Rk.idx_scores_cap = need_scores;
-    }
-    if (grow_idx) {
-      free_dev(reinterpret_cast<void*&>(Rk.d_idx_topk));
-      Rk.idx_topk_cap = 0;
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk, need_idx * sizeof(int32_t)));
-      Rk.idx_topk_cap = need_idx;
+    for (int r0 = 0; r0 < R; r0 += Rk.dsa_scores_rows_cap) {
+      const int nr = std::min(Rk.dsa_scores_rows_cap, R - r0);
+      kern::launch_m5_dsa_topk(
+          Rk.d_idx_q + static_cast<size_t>(r0) * idx_H * idx_D,
+          Rk.d_idx_w + static_cast<size_t>(r0) * idx_H,
+          idx_k_pool,
+          Rk.d_slot_ids + r0, Rk.d_pos_ids + r0,
+          nr, cfg.max_context, n_kv_layers, eff_kv_l,
+          idx_H, idx_D, idx_topk, kv_is_f32,
+          Rk.d_idx_scores,
+          Rk.d_idx_topk + static_cast<size_t>(r0) * idx_topk,
+          Rk.stream);
     }
   }
 
@@ -2062,6 +2049,26 @@ struct Mistral5Engine::Impl {
     Rk.wy_ws_floats = 0;
     VX_CK_ALLOC(cudaMalloc(&Rk.d_wy_ws, need * sizeof(float)));
     Rk.wy_ws_floats = need;
+  }
+
+  bool can_use_fused_lm_argmax(int R, bool want_logits) const {
+    if (want_logits || R <= 0 || R > kLl8MaxRows || (D & 31) != 0) return false;
+    for (int r = 0; r < W; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (Rk.V_l <= 0 || Rk.lm_head.type != static_cast<uint32_t>(GgmlType::Q8_0)) return false;
+    }
+    return true;
+  }
+
+  bool can_use_fast_graph(int R, bool want_logits) const {
+    if (!graphs_enabled || R < 1 || R > kLl8MaxRows) return false;
+    if (R * K_top > ranks[0].max_cells_cap) return false;
+    if (!can_use_fused_lm_argmax(R, want_logits)) {
+      for (int r = 0; r < W; ++r) {
+        if (R > ranks[static_cast<size_t>(r)].logits_rows_cap) return false;
+      }
+    }
+    return true;
   }
 
   // ---- Shared Sparse MQA + DSA Block (used by both trunk layers and MTP blk.0!) ----
@@ -2099,17 +2106,13 @@ struct Mistral5Engine::Impl {
 
       const int32_t* sparse_ptr = nullptr;
       if (need_sparse) {
-        ensure_dsa_scratch(Rk, R);
         kern::launch_m5_layernorm(Rk.d_x_mix, m.idx_q_norm_w, m.idx_q_norm_b, ln_eps,
                                   Rk.d_q_ln, R, D, Rk.stream);
         kern::launch_m5_linear(&Rk.cublas, m.idx_q_b.type, m.idx_q_b.ptr, Rk.d_q_ln, Rk.d_idx_q,
                                R, idx_H * idx_D, D, D, idx_H * idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
         kern::launch_m5_linear(&Rk.cublas, m.idx_proj.type, m.idx_proj.ptr, Rk.d_x_mix, Rk.d_idx_w,
                                R, idx_H, D, D, idx_H, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-        kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, idx_k_pool,
-                                 Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                                 idx_H, idx_D, idx_topk, kv_is_f32,
-                                 Rk.d_idx_scores, Rk.d_idx_topk, Rk.stream);
+        enqueue_dsa_topk_tiled(Rk, R, idx_k_pool, n_kv_layers, eff_kv_l);
         sparse_ptr = Rk.d_idx_topk;
       }
 
@@ -3079,11 +3082,8 @@ struct Mistral5Engine::Impl {
                              R, idx_H * idx_D, D, D, idx_H * idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
       kern::launch_m5_linear(&Rk.cublas, m.idx_proj.type, m.idx_proj.ptr, Rk.d_x_mix, Rk.d_idx_w,
                              R, idx_H, D, D, idx_H, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-      kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, idx_k_pool,
-                               Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                               idx_H, idx_D, idx_topk, kv_is_f32,
-                               Rk.d_idx_scores_graph, Rk.d_idx_topk_graph, Rk.stream);
-      sparse_ptr = Rk.d_idx_topk_graph;
+      enqueue_dsa_topk_tiled(Rk, R, idx_k_pool, n_kv_layers, eff_kv_l);
+      sparse_ptr = Rk.d_idx_topk;
     }
 
     // Fixed split count (1 in reproducible/exact mode; 8 when sparse or >= 1024, 4 otherwise -> graph-invariant!)
@@ -3282,13 +3282,16 @@ struct Mistral5Engine::Impl {
     }
 
     // Vocab-sharded LM head + argmax + pinned D2H of (val, idx)
-    if (!want_logits && Rk.lm_head.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+    if (can_use_fused_lm_argmax(R, want_logits) &&
         kern::launch_m5_lm_head_q8_0_argmax(Rk.lm_head.ptr, Rk.d_h_final, R, Rk.V_l, Rk.v0, D,
                                             cfg.exact_mode, Rk.d_q8_x,
                                             Rk.d_lm_blk_val, Rk.d_lm_blk_idx,
                                             Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream)) {
       // Handled by fused Q8_0 LM head + argmax!
     } else {
+      if (R > Rk.logits_rows_cap) {
+        fail("mistral5: internal error: graph pass rows {} exceeds d_logits capacity {}", R, Rk.logits_rows_cap);
+      }
       kern::launch_m5_linear(&Rk.cublas, Rk.lm_head.type, Rk.lm_head.ptr, Rk.d_h_final, Rk.d_logits,
                              R, Rk.V_l, D, D, Rk.V_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
       kern::launch_m5_argmax(Rk.d_logits, R, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream);
@@ -3307,12 +3310,6 @@ struct Mistral5Engine::Impl {
     const int R = static_cast<int>(tokens.size());
     const int n_chains = static_cast<int>(ch_slots.size());
     const bool need_sparse = (max_kv_len > idx_topk);
-
-    if (need_sparse) {
-      for (int r = 0; r < W; ++r) {
-        ensure_dsa_graph_scratch(ranks[static_cast<size_t>(r)]);
-      }
-    }
 
     if (ll8_eager_pending) {
       for (int r = 0; r < W; ++r) {
@@ -3476,7 +3473,7 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    if (graphs_enabled && R <= kLl8MaxRows && R * K_top <= ranks[0].max_cells_cap) {
+    if (can_use_fast_graph(R, any_logits)) {
       int max_kv_len = 1;
       for (int32_t p : pids) max_kv_len = std::max(max_kv_len, p + 1);
       std::vector<std::vector<float>> all_lg;
@@ -3549,7 +3546,7 @@ struct Mistral5Engine::Impl {
       max_kv_len = std::max(max_kv_len, mp + 1);
     }
 
-    if (graphs_enabled && B <= kLl8MaxRows && B * K_top <= ranks[0].max_cells_cap) {
+    if (can_use_fast_graph(B, want_logits)) {
       const std::vector<int32_t> empty_v;
       run_fast_graph_pass(use_trunk_h ? FastPassKind::MtpTrunk : FastPassKind::MtpSelf,
                           tokens, sids, pids, empty_v, empty_v, empty_v, max_kv_len,
@@ -3656,7 +3653,7 @@ struct Mistral5Engine::Impl {
     if (R > ranks[0].buf_rows) fail("mistral5: verify_chains rows {} exceeds buf_rows {}", R, ranks[0].buf_rows);
     std::vector<int32_t> all_am;
     std::vector<std::vector<float>> all_lg;
-    if (graphs_enabled && R <= kLl8MaxRows && R * K_top <= ranks[0].max_cells_cap) {
+    if (can_use_fast_graph(R, any_logits)) {
       int max_kv_len = 1;
       for (int32_t p : pids) max_kv_len = std::max(max_kv_len, p + 1);
       run_fast_graph_pass(FastPassKind::Verify, tokens, sids, pids, ch_slots, ch_offs, ch_lens,

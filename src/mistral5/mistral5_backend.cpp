@@ -30,6 +30,7 @@
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "model/qwen4exp.h"
+#include "plan/ledger.h"
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
@@ -48,6 +49,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
                                      bool probe_devices = true);
+void validate_mistral5_prefill_opts(const std::map<std::string, std::string>& opt);
 
 namespace {
 
@@ -297,7 +299,9 @@ class Mistral5GpuBackend final : public serve::Backend {
       it.error_status = 0;
       it.error_msg.clear();
 
-      const int want_d = std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes});
+      const bool greedy = it.cfg ? it.cfg->greedy() : true;
+      const bool repro_block_spec = cfg_.reproducible && !greedy;
+      const int want_d = repro_block_spec ? 0 : std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes});
       const int rem_ctx = info_.max_context - eng_->position(it.slot);
       if (want_d > 0 && rem_ctx >= want_d + 1 && eng_->can_draft(it.slot)) {
         spec_idx.push_back(i);
@@ -778,13 +782,59 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   Opt norm = o;
   plan::normalize_cli_gpu_selection_opts(norm);
 
+  auto to_lower_trim = [](std::string_view raw) -> std::string {
+    std::string s(cli::trim_ascii(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+
   if (has_opt(norm, "mmproj")) {
-    std::string mm = get_opt(norm, "mmproj");
-    std::string mml = mm;
-    for (char& ch : mml) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (!mml.empty() && mml != "0" && mml != "off" && mml != "none") {
+    const std::string mm = get_opt(norm, "mmproj");
+    if (!is_disabled_tok(mm)) {
       fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", mm);
     }
+  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
+    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
+  }
+  if (has_opt(norm, "lora")) {
+    const std::string lr = get_opt(norm, "lora");
+    if (!is_disabled_tok(lr)) {
+      fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", lr);
+    }
+  }
+  if (has_opt(norm, "lang-guard")) {
+    const std::string lg = get_opt(norm, "lang-guard");
+    if (!is_disabled_tok(lg)) {
+      fail("mistral5: --lang-guard '{}' is not yet supported by the mistral5 backend", lg);
+    }
+  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !is_disabled_tok(*env_lg)) {
+    fail("mistral5: VX_LANG_GUARD='{}' is not yet supported by the mistral5 backend", *env_lg);
+  }
+  if (has_opt(norm, "lang-profile")) {
+    const std::string lp = get_opt(norm, "lang-profile");
+    if (!is_disabled_tok(lp)) {
+      fail("mistral5: --lang-profile '{}' is not yet supported by the mistral5 backend", lp);
+    }
+  }
+  if (has_opt(norm, "ban-mask")) {
+    const std::string bm = get_opt(norm, "ban-mask");
+    if (!is_disabled_tok(bm)) {
+      fail("mistral5: --ban-mask '{}' is not yet supported by the mistral5 backend", bm);
+    }
+  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+    fail("mistral5: VX_BAN_MASK='{}' is not yet supported by the mistral5 backend", *env_bm);
+  }
+  if (has_opt(norm, "ko-en-penalty")) {
+    const std::string kp = get_opt(norm, "ko-en-penalty");
+    if (!is_disabled_tok(kp)) {
+      fail("mistral5: --ko-en-penalty '{}' is not yet supported by the mistral5 backend", kp);
+    }
+  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !is_disabled_tok(*env_kp)) {
+    fail("mistral5: VX_KO_EN_PENALTY='{}' is not yet supported by the mistral5 backend", *env_kp);
   }
 
   Mistral5Config c;
@@ -870,16 +920,12 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
       if (!cli_kv.has_value()) {
         fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, auto)", kv_raw);
       }
-      if (*cli_kv != KvMode::F16 && *cli_kv != KvMode::F32) {
-        fail("mistral5: --kv {} is not supported (supported: f16, f32, auto)", kv_raw);
-      }
+      plan::validate_arch_kv_mode(model::ArchKind::Mistral5, *cli_kv, "mistral5");
       cli_kv_was_set = true;
     }
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
-  if (rkv.mode != KvMode::F16 && rkv.mode != KvMode::F32) {
-    fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, auto)", kv_mode_name(rkv.mode));
-  }
+  plan::validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
   c.kv_mode = rkv.mode;
 
   c.timing = flag_on(norm, "timing");
@@ -1079,11 +1125,38 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   return fails ? 2 : 0;
 }
 
+void validate_mistral5_prefill_opts(const std::map<std::string, std::string>& opt) {
+  static constexpr const char* kUnsupportedPrefillOpts[] = {
+      "check-chunks", "check-together", "check-mixed", "check-window",
+      "debug-layers", "kl-dump", "auto-size", "sub", "bufs",
+      "workspace-gb", "idx", "attn", "logit-rows", "sel-rows", "single", "check",
+  };
+  for (const char* k : kUnsupportedPrefillOpts) {
+    if (has_opt(opt, k)) {
+      fail("mistral5 prefill: --{} is not supported on mistral5 models (supported checks: --kl-ref, --logits-out, --decode-check N)", k);
+    }
+  }
+  if (has_opt(opt, "decode-check")) {
+    const int tail_n = cli::parse_strict_int(get_opt(opt, "decode-check"), "--decode-check");
+    if (tail_n < 1) {
+      fail("mistral5 prefill: --decode-check {} must be >= 1", tail_n);
+    }
+  }
+  const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref");
+  const int reps = has_opt(opt, "bench") ? cli::parse_strict_int(get_opt(opt, "bench"), "--bench")
+                   : (has_opt(opt, "reps") ? cli::parse_strict_int(get_opt(opt, "reps"), "--reps") : (keep ? 0 : 1));
+  if (reps < 0) fail("mistral5: --bench/--reps must be >= 0, got {}", reps);
+  if (reps == 0 && !keep && !has_opt(opt, "decode-check")) {
+    fail("mistral5 prefill: nothing to execute (--bench 0 with no --kl-ref, --logits-out, or --decode-check)");
+  }
+}
+
 int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt) {
   if (!has_opt(opt, "prompts")) {
     fail("usage: vx prefill <mistral5.gguf> --prompts FILE[,FILE..] [--bench N] [--chunk C] [options]");
   }
+  validate_mistral5_prefill_opts(opt);
   const auto files = split_str(get_opt(opt, "prompts"), ',');
   std::vector<std::vector<int32_t>> prompts;
   size_t longest = 0;
@@ -1093,14 +1166,27 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     longest = std::max(longest, ids.size());
     prompts.push_back(std::move(ids));
   }
+  if (has_opt(opt, "decode-check")) {
+    const int tail_n = cli::parse_strict_int(get_opt(opt, "decode-check"), "--decode-check");
+    if (static_cast<size_t>(tail_n) >= prompts[0].size()) {
+      fail("mistral5 prefill: --decode-check {} must be < prompt[0] length ({})", tail_n, prompts[0].size());
+    }
+  }
 
   const int default_ctx = static_cast<int>(longest) + 64;
   Mistral5Config c = config_from_opts(opt, 2, default_ctx, 0);
+  if (has_opt(opt, "decode-check") && c.max_requests < 2) {
+    fail("mistral5 prefill: --decode-check requires at least --slots 2 (got {})", c.max_requests);
+  }
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 
   const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref");
   int fails = 0;
+  int checks_expected = 0;
+  int checks_executed = 0;
+  if (has_opt(opt, "kl-ref")) checks_expected += static_cast<int>(prompts.size());
+  if (has_opt(opt, "decode-check")) checks_expected += 1;
 
   if (keep) {
     std::vector<std::vector<std::vector<float>>> all_lg(prompts.size());
@@ -1141,8 +1227,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
           ++n;
           if (k.am == k.ar) ++agree;
         }
-        const bool ok = n > 0 && (sum / static_cast<double>(n)) <= 1e-3;
+        const bool ok = n == all_lg[i].size() && n > 0 && (sum / static_cast<double>(n)) <= 1e-3;
         fails += !ok;
+        ++checks_executed;
         std::printf("%s kl-ref %s: %zu pos, KL mean %.3g max %.3g, argmax %zu/%zu\n",
                     ok ? "ok  " : "FAIL", refs[i].c_str(), n, n ? sum / static_cast<double>(n) : 0.0, mx, agree, n);
       }
@@ -1182,30 +1269,32 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   if (has_opt(opt, "decode-check")) {
     const int tail_n = cli::parse_strict_int(get_opt(opt, "decode-check"), "--decode-check");
     const auto& p = prompts[0];
-    if (tail_n > 0 && static_cast<size_t>(tail_n) < p.size()) {
-      const int s1 = eng.open_slot();
-      const int s2 = eng.open_slot();
-      std::vector<float> lg1, lg2;
-      int32_t am1 = -1, am2 = -1;
-      eng.prefill(s1, p, true, &lg1, &am1, false, nullptr);
-      const std::vector<int32_t> head(p.begin(), p.end() - tail_n);
-      eng.prefill(s2, head, false, nullptr, nullptr, false, nullptr);
-      for (size_t k = p.size() - static_cast<size_t>(tail_n); k < p.size(); ++k) {
-        StepOut so;
-        eng.decode_batch({{s2, p[k], k + 1 == p.size()}}, so);
-        am2 = so.argmax[0];
-        if (k + 1 == p.size()) lg2 = std::move(so.logits[0]);
-      }
-      const KlMetric kl = compute_kl(lg1.data(), lg2.data(), lg1.size());
-      const bool ok = (am1 == am2 && kl.kl < 1e-3);
-      fails += !ok;
-      std::printf("%s decode-check (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
-                  ok ? "ok  " : "FAIL", tail_n, am1, am2, kl.kl);
-      eng.close_slot(s1);
-      eng.close_slot(s2);
+    const int s1 = eng.open_slot();
+    const int s2 = eng.open_slot();
+    std::vector<float> lg1, lg2;
+    int32_t am1 = -1, am2 = -1;
+    eng.prefill(s1, p, true, &lg1, &am1, false, nullptr);
+    const std::vector<int32_t> head(p.begin(), p.end() - tail_n);
+    eng.prefill(s2, head, false, nullptr, nullptr, false, nullptr);
+    for (size_t k = p.size() - static_cast<size_t>(tail_n); k < p.size(); ++k) {
+      StepOut so;
+      eng.decode_batch({{s2, p[k], k + 1 == p.size()}}, so);
+      am2 = so.argmax[0];
+      if (k + 1 == p.size()) lg2 = std::move(so.logits[0]);
     }
+    const KlMetric kl = compute_kl(lg1.data(), lg2.data(), lg1.size());
+    const bool ok = (am1 == am2 && kl.kl < 1e-3);
+    fails += !ok;
+    ++checks_executed;
+    std::printf("%s decode-check (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
+                ok ? "ok  " : "FAIL", tail_n, am1, am2, kl.kl);
+    eng.close_slot(s1);
+    eng.close_slot(s2);
   }
 
+  if (checks_executed != checks_expected) {
+    fail("mistral5 prefill: executed {}/{} requested verification checks", checks_executed, checks_expected);
+  }
   std::printf("prefill: %d failure(s)\n", fails);
   return fails ? 2 : 0;
 }

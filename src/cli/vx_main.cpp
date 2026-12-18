@@ -507,6 +507,7 @@ int cmd_plan(const Args& a) {
   const bool kv_cli_set = explicit_kv.has_value();
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, kv_cli_set);
   vx::KvMode km = rkv.mode;
+  plan::validate_arch_kv_mode(mb.hp.arch_kind, km, "vx plan");
   auto in = plan::inputs_from_model(mb, km);
   {
     plan::StateConfig kc;

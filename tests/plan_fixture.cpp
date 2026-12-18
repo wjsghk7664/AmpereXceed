@@ -51,6 +51,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
                                      bool probe_devices = true);
+void validate_mistral5_prefill_opts(const std::map<std::string, std::string>& opt);
 }
 #else
 #include "spec/stage_attachment.h"
@@ -7667,8 +7668,28 @@ int main(int argc, char** argv) {
       const auto ss = vx::plan::state_shape(mb);
       check(ss.ix_ratio == 1 && ss.ple_slots == 0 && ss.kd == 128 && ss.vd == 64 &&
                 ss.k_heads == 24 && ss.v_heads == 24 && ss.conv_dim == 16896 && ss.conv_hist == 3 &&
-                ss.hch == 9216 && ss.act_floats_per_row > 0,
-            "PASS 58: state_shape(mistral5) produces conv_dim=16896, ix_ratio=1, hch=9216");
+                ss.hch == 9216 && ss.act_floats_per_row > 0 && ss.ix_matches_kv_dtype && !ss.has_ix_ring,
+            "PASS 58: state_shape(mistral5) produces conv_dim=16896, ix_ratio=1, hch=9216, KV-matched indexer & no ring");
+      {
+        StateConfig kc_f16;
+        kc_f16.set_kv(vx::KvMode::F16);
+        const auto sb_f16 = state_bytes(ss, kc_f16);
+        check(sb_f16.kv_per_token == 12800ULL && sb_f16.ring_per_request == 0ULL,
+              "PASS 58: state_bytes(mistral5, F16) matches engine 12800 B/tok (KV+indexer) and ring=0");
+        StateConfig kc_f32;
+        kc_f32.set_kv(vx::KvMode::F32);
+        const auto sb_f32 = state_bytes(ss, kc_f32);
+        check(sb_f32.kv_per_token == 25600ULL && sb_f32.ring_per_request == 0ULL,
+              "PASS 58: state_bytes(mistral5, F32) matches engine 25600 B/tok (KV+indexer) and ring=0");
+
+        const auto dsa_big = vx::plan::mistral5_dsa_ws_shape(131072, 1024, 2048);
+        check(dsa_big.tile_rows == 128 && dsa_big.scores_bytes == (64ULL << 20) &&
+                  dsa_big.topk_bytes == 1024ULL * 2048ULL * sizeof(int32_t),
+              "PASS 58: mistral5_dsa_ws_shape caps scores_bytes at 64 MiB (tile_rows=128 at 128K ctx)");
+        const auto dsa_short = vx::plan::mistral5_dsa_ws_shape(2048, 1024, 2048);
+        check(dsa_short.total_bytes() == 0ULL,
+              "PASS 58: mistral5_dsa_ws_shape returns 0 bytes when max_context <= idx_topk");
+      }
 
       const std::vector<Card> cards = {{40ULL << 30, "A100-40G"}};
       Inputs m5_in = inputs_from_model(mb, 2, 2);
@@ -7691,10 +7712,41 @@ int main(int argc, char** argv) {
       const auto m5_eval = evaluate(m5_in, m5_cands.front());
       check(m5_eval.fits, "PASS 58: ledger evaluate() succeeds for mistral5");
 
-      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment)
+      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment or unsupported KV/RQ)
       vx::kern::Selection m5_sel;
       const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 8, 0);
       check(vp.active && !vp.dflash2_plan.active, "PASS 58: evaluate_model_vram_plan runs cleanly on mistral5 without Qwen4 DFlash2");
+      {
+        vx::kern::Selection m5_def;
+        m5_def.mode = vx::kern::Mode::Default;
+        vx::model::ModelBinding mb_squeezed = mb;
+        mb_squeezed.bytes.dense = 9ULL << 30;
+        mb_squeezed.bytes.routed_expert = 40ULL << 30;
+        const std::vector<Card> cards12 = {{12ULL << 30, "RTX3060-12G"}};
+        const auto vp12 = vx::plan::evaluate_model_vram_plan(mf, mb_squeezed, cards12, 4, 32768, m5_def, std::nullopt, false, true, false, 8, 6);
+        check(vp12.plan.kv_mode == vx::KvMode::F16 &&
+                  vp12.plan.dense_rq == vx::plan::DenseRqAuto::None &&
+                  vp12.plan.head_rq == vx::plan::DenseRqAuto::None &&
+                  !vp12.plan.surplus_all_resident,
+              "PASS 58: 12 GiB squeezed Mistral 5 VRAM plan (Default) keeps F16 KV and disables dense_rq/head_rq");
+        const auto vp_ex = vx::plan::evaluate_model_vram_plan(mf, mb_squeezed, cards12, 1, 4096, m5_sel, std::nullopt, false, true, false, 8, 6);
+        check(vp_ex.plan.kv_mode == vx::KvMode::F32,
+              "PASS 58: Mistral 5 VRAM plan in Exact mode keeps F32 KV");
+        bool threw_i8 = false;
+        try {
+          (void)vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_def, vx::KvMode::Int8, true, true, false, 8, 6);
+        } catch (const std::exception&) {
+          threw_i8 = true;
+        }
+        check(threw_i8, "PASS 58: evaluate_model_vram_plan rejects explicit KvMode::Int8 on mistral5");
+        bool threw_q4 = false;
+        try {
+          (void)vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_def, vx::KvMode::Q4, true, true, false, 8, 6);
+        } catch (const std::exception&) {
+          threw_q4 = true;
+        }
+        check(threw_q4, "PASS 58: evaluate_model_vram_plan rejects explicit KvMode::Q4 on mistral5");
+      }
 
       // Host prefill workspace & zero-blob stream layer helpers
       const double pf_ws = vx::gpu::pf_host::pf_workspace_bytes(mb, vx::gpu::PfConfig{}, 4096, 1);
@@ -7750,6 +7802,24 @@ int main(int argc, char** argv) {
                              "PASS 58: bind_mistral5 rejects attention.indexer.key_length != 128 (64)");
       check_m5_bound_rejects("mistral5.attention.indexer.key_length", 256u, "m5_bad_ix_dim256.gguf",
                              "PASS 58: bind_mistral5 rejects attention.indexer.key_length != 128 (256)");
+      {
+        std::vector<SynthKv> mut_kvs = kvs;
+        for (auto& kv : mut_kvs) {
+          if (kv.key == "mistral5.expert_feed_forward_length") {
+            kv.i32_arr.assign(40, 0);
+          }
+        }
+        const fs::path mut_path = tmp_dir / "m5_orphan_exps.gguf";
+        write_synth_gguf(mut_path, mut_kvs, ts);
+        const auto mut_mf = vx::gguf::ModelFiles::open(mut_path);
+        bool threw_orphan = false;
+        try {
+          (void)vx::model::bind_model(mut_mf);
+        } catch (const std::exception&) {
+          threw_orphan = true;
+        }
+        check(threw_orphan, "PASS 58: bind_mistral5 rejects expert FFN tensors present when expert_feed_forward_length == 0");
+      }
 
       std::puts("PASS 58 Mistral 5 synthetic 40-block binding, bounds, ledger, state_shape, VRAM budget, prefill & split plan verified");
     }
@@ -7835,6 +7905,39 @@ int main(int argc, char** argv) {
               "PASS 59: mistral5 --no-drafter disables --draft auto");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --draft bogus is rejected");
+
+        // Unsupported LoRA & language-guard options must fail fast (while off/0/none/false remain allowed)
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lora", "adapter.gguf"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects active --lora");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-guard", "force-en"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects active --lang-guard");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-profile", "en"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects active --lang-profile");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ban-mask", "b.txt"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects active --ban-mask");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ko-en-penalty", "on"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects active --ko-en-penalty");
+        const auto c_off = vx::mistral5::parse_mistral5_config(
+            {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"}, {"ko-en-penalty", "false"}},
+            4, 8192, 3, nullptr, false);
+        check(c_off.max_requests == 4, "PASS 59: mistral5 accepts disabled lora/lang-guard/lang-profile/ban-mask/ko-en-penalty");
+
+        // Unsupported prefill verification flags and no-op --bench 0 must fail fast
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-chunks", "64:16"}}); },
+                      "PASS 59: mistral5 prefill rejects --check-chunks");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-together", "1"}}); },
+                      "PASS 59: mistral5 prefill rejects --check-together");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-mixed", "1"}}); },
+                      "PASS 59: mistral5 prefill rejects --check-mixed");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-window", "1"}}); },
+                      "PASS 59: mistral5 prefill rejects --check-window");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"bench", "0"}}); },
+                      "PASS 59: mistral5 prefill rejects no-op --bench 0 without checks");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"decode-check", "0"}, {"bench", "0"}}); },
+                      "PASS 59: mistral5 prefill rejects --decode-check 0");
+        vx::mistral5::validate_mistral5_prefill_opts({{"bench", "1"}});
+        vx::mistral5::validate_mistral5_prefill_opts({{"decode-check", "8"}, {"bench", "0"}});
+        vx::mistral5::validate_mistral5_prefill_opts({{"kl-ref", "a.f32"}, {"bench", "0"}});
       }
 #endif
       std::puts("PASS 59 Mistral 5 CLI --mode/--kv/--draft/--mmproj option parsing checks verified");

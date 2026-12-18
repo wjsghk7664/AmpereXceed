@@ -1789,7 +1789,8 @@ struct Api::Impl {
 
   std::shared_ptr<const spec::Grammar> grammar(const std::string& gbnf, const std::string& root, bool lazy,
                                                bool allow_leading_ws = true,
-                                               const char* param = "response_format") const {
+                                               const char* param = "response_format",
+                                               int32_t trigger_override = -2) const {
     GrammarSpec gs;
     if (allow_leading_ws) {
       gs.gbnf = gbnf + "\nvxroot ::= ([ \\t\\n] ([ \\t\\n] ([ \\t\\n])?)?)? " + root + "\n";
@@ -1798,7 +1799,7 @@ struct Api::Impl {
       gs.gbnf = gbnf;
       gs.root = root;
     }
-    gs.trigger = lazy ? think_end : -1;
+    gs.trigger = (trigger_override != -2) ? trigger_override : (lazy ? think_end : -1);
     gs.end_tokens = s.backend().info().eos;
     try {
       return make_grammar(gs, trie);
@@ -1809,11 +1810,22 @@ struct Api::Impl {
     }
   }
 
+  static bool has_strict_tool(const json& tools) {
+    if (!tools.is_array()) return false;
+    for (const auto& t : tools) {
+      const json& fn = t.contains("function") ? t["function"] : t;
+      if (fn.is_object() && fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // The Qwen3.8/Qwen4 template's call form as a grammar: per declared function its own parameter names (required
   // parameters enforced in schema order, optional parameters freely allowed) and values typed by its JSON schema
   // (integer / number / boolean / string enum exact; other strings and objects as multi-line free text allowing
   // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
-  std::string tool_gbnf(const json& tools, const std::string& only, bool parallel) const {
+  std::string tool_gbnf(const json& tools, const std::string& only, bool parallel, bool after_trigger = false) const {
     if (mistral_dialect) {
       std::string g, alts, schema_rules;
       bool need_generic_obj = false;
@@ -1852,7 +1864,11 @@ struct Api::Impl {
         ++n_fn;
       }
       if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
-      g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
+      if (after_trigger) {
+        g += parallel ? ("root ::= (" + alts + ") (vxws vxcall)*\n") : ("root ::= (" + alts + ")\n");
+      } else {
+        g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
+      }
       g += "vxcall ::= \"[TOOL_CALLS]\" (" + alts + ")\n";
       g += "vxcallid ::= [A-Za-z0-9_-]{1,64}\n";
       g += "vxws ::= [ \\t\\n]{0,4}\n";
@@ -2328,9 +2344,27 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const bool parallel_tools = bool_field(j, "parallel_tool_calls", true);
     std::string gbnf;
     const char* gbnf_param = "response_format";
+    int32_t gbnf_trigger = -2;  // -2 = default (reasoning ? think_end : -1)
+    bool gbnf_allow_ws = true;
     if (choice == "required" || choice == "function") {
       gbnf = tool_gbnf(tools, only, parallel_tools);
       gbnf_param = "tools";
+    } else if (choice == "auto" && !tools.is_null() && has_strict_tool(tools)) {
+      if (!mistral_dialect) {
+        throw ApiError(400,
+                       "strict:true tool schema enforcement under tool_choice=auto is only supported for Mistral [TOOL_CALLS] dialect; use tool_choice=required or omit strict:true",
+                       "invalid_request_error", "tools");
+      }
+      const int32_t tc_trig = tok.find("[TOOL_CALLS]");
+      if (tc_trig < 0) {
+        throw ApiError(400,
+                       "strict:true tool schema enforcement under tool_choice=auto requires a single [TOOL_CALLS] control token",
+                       "invalid_request_error", "tools");
+      }
+      gbnf = tool_gbnf(tools, "", parallel_tools, /*after_trigger=*/true);
+      gbnf_param = "tools";
+      gbnf_trigger = tc_trig;
+      gbnf_allow_ws = false;
     }
     if (j.contains("response_format") && !j["response_format"].is_null()) {
       if (!j["response_format"].is_object())
@@ -2354,13 +2388,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         throw ApiError(400, "response_format.type must be text, json_object or json_schema", "invalid_request_error", "response_format");
       }
       if (!g2.empty() && !gbnf.empty())
-        throw ApiError(400, "response_format and a forced tool call cannot be combined", "invalid_request_error", "response_format");
+        throw ApiError(400, "response_format and a forced or strict tool schema cannot be combined", "invalid_request_error", "response_format");
       if (!g2.empty()) {
         gbnf = g2;
         gbnf_param = "response_format";
       }
     }
-    if (!gbnf.empty()) g.sampler.grammar = grammar(gbnf, "root", reasoning, true, gbnf_param);
+    if (!gbnf.empty()) g.sampler.grammar = grammar(gbnf, "root", reasoning, gbnf_allow_ws, gbnf_param, gbnf_trigger);
     if (g.sampler.grammar != nullptr) {
       if (explicit_pos_relax) {
         throw ApiError(400, "vx_relax requires unshaped greedy sampling (temperature 0, no grammar/penalties)",
@@ -2371,7 +2405,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       g.sampler.relax_domain = false;
     }
     // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
-    const bool allow_think_open = !reasoning && thinking_enabled && gbnf.empty();
+    const bool gbnf_is_lazy = (gbnf_trigger >= 0) || (reasoning && think_end >= 0);
+    const bool allow_think_open = !reasoning && thinking_enabled && (gbnf.empty() || gbnf_is_lazy);
     g.detect_think_start = allow_think_open;
     const bool tools_active = !tools.is_null() && choice != "none";
     g.has_tools = tools_active;

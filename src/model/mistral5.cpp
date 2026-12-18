@@ -401,6 +401,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       expect(kDenseFfn);
     } else if (fk == FfnKind::MoE) {
       expect(kMoeFfn);
+    } else if (rl.count("ffn_up_exps") || rl.count("ffn_down_exps") || rl.count("ffn_up") || rl.count("ffn_down")) {
+      fail("layer {}: FFN weight tensors present but both '{}feed_forward_length' and '{}expert_feed_forward_length' are 0/missing",
+           l, a, a);
     }
   }
   for (const auto& g : kGlobal) {

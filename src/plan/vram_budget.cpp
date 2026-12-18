@@ -443,11 +443,13 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   res.head_rq_explicit = (env_head_rq && *env_head_rq);
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
+  const bool is_m5 = mb.hp.is_mistral5();
+  validate_arch_kv_mode(mb.hp.arch_kind, opts.explicit_kv_mode, "vram_budget");
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
   // Explicit RQ shares the exact predicate with engine_impl.cuh: allowed in Default non-invariant mode when not disabled.
   // Automatic dynamic rungs (1-5) are separately disabled in Exact, Reproducible, require_batch_invariance, and --verify.
-  const bool allow_dense_rq = kern::explicit_dense_rq_allowed(sel);
-  const bool allow_head_rq = kern::explicit_head_rq_allowed(sel);
+  const bool allow_dense_rq = !is_m5 && kern::explicit_dense_rq_allowed(sel);
+  const bool allow_head_rq = !is_m5 && kern::explicit_head_rq_allowed(sel);
   const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance);
   auto finalize_rq_savings_and_hint = [&](DenseRqAuto dq, DenseRqAuto hq) {
     if (dq != DenseRqAuto::None) {
@@ -507,9 +509,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
     const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, st_shape.kv_heads)));
     const uint64_t q = static_cast<uint64_t>(st_shape.n_qsa);
     const uint64_t ix_tok =
-        kc_q.indexer == IndexerStore::PooledF32
-            ? (q * static_cast<uint64_t>(st_shape.ix_dim) * 4 / static_cast<uint64_t>(std::max(1, st_shape.ix_ratio)))
-            : (q * static_cast<uint64_t>(st_shape.ix_dim) * 2);
+        st_shape.ix_matches_kv_dtype
+            ? (q * static_cast<uint64_t>(st_shape.ix_dim) * (km_q == KvMode::F32 ? 4ULL : 2ULL))
+            : (kc_q.indexer == IndexerStore::PooledF32
+                   ? (q * static_cast<uint64_t>(st_shape.ix_dim) * 4 / static_cast<uint64_t>(std::max(1, st_shape.ix_ratio)))
+                   : (q * static_cast<uint64_t>(st_shape.ix_dim) * 2));
     const uint64_t kv_only_tok = sb_q.kv_per_token > ix_tok ? (sb_q.kv_per_token - ix_tok) : 0ULL;
     return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
   };
@@ -535,7 +539,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.runtime_fixed_bytes =
       tp_ep_cliff ? std::min<uint64_t>(opts.avail_vram_bytes / 4, 1'680'000'000ULL)
                   : (multi ? 900'000'000ULL : 650'000'000ULL);
-  const bool d2_arch_ok = !mb.hp.is_mistral5();
+  if (is_m5) {
+    const int dsa_buf_rows = opts.avail_vram_bytes <= (14ULL << 30) ? 256 : 512;
+    vbi.runtime_fixed_bytes += mistral5_dsa_ws_shape(eff_ctx, dsa_buf_rows, mb.hp.indexer_top_k).total_bytes();
+  }
+  const bool d2_arch_ok = !is_m5;
   std::string d2_dir = d2_arch_ok ? opts.dflash2_model_dir : std::string();
   if (d2_arch_ok && opts.allow_dflash2 && d2_dir.empty()) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL"); d2_env && !d2_env->empty()) {
@@ -583,8 +591,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.verify_mode = sel.verify;
   vbi.auto_lossless_only = auto_vp_lossless;
   vbi.has_tier_ssd = opts.has_tier_ssd;
-  vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
-  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
+  vbi.allow_kv_int8 = !is_m5 && !sel.has_disable("kv_int8") && !auto_vp_lossless;
+  vbi.allow_kv_q4 = !is_m5 && !sel.has_disable("kv_q4") && !auto_vp_lossless;
   vbi.allow_dense_rq = allow_dense_rq;
   vbi.allow_head_rq = allow_head_rq;
   bool d2_use_q8 = true;

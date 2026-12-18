@@ -3623,17 +3623,33 @@ void test_mistral5_tekken_and_serve_protocol() {
 
   struct PromptCaptureBackend final : vx::serve::Backend {
     ScriptedBackend inner;
+    mutable std::mutex cap_mu;
     std::vector<int32_t> last_prompt;
+    std::shared_ptr<const vx::spec::Grammar> last_grammar;
     explicit PromptCaptureBackend(int32_t nv, int32_t eos_id) : inner(nv, eos_id) {}
     const vx::serve::BackendInfo& info() const override { return inner.info(); }
     int open() override { return inner.open(); }
     void close(int slot) override { inner.close(slot); }
     int position(int slot) const override { return inner.position(slot); }
+    void clear_grammar() {
+      std::lock_guard lk(cap_mu);
+      last_grammar.reset();
+    }
+    std::shared_ptr<const vx::spec::Grammar> grammar_copy() const {
+      std::lock_guard lk(cap_mu);
+      return last_grammar;
+    }
     void prefill(std::vector<vx::serve::PrefillItem>& items) override {
       if (!items.empty()) last_prompt = items[0].tokens;
       inner.prefill(items);
     }
-    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner.decode(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      if (!items.empty() && items[0].cfg) {
+        std::lock_guard lk(cap_mu);
+        last_grammar = items[0].cfg->grammar;
+      }
+      inner.decode(items);
+    }
     vx::serve::BackendStats stats() const override { return inner.stats(); }
   };
 
@@ -3924,6 +3940,114 @@ void test_mistral5_tekken_and_serve_protocol() {
         check(res.reply.status == 400, msg.c_str());
       }
     }
+
+    // 2f-ii) tool_choice="auto" (and omitted) with strict:true installs lazy grammar triggered on [TOOL_CALLS]
+    {
+      auto captured_grammar_accepts = [&](const std::shared_ptr<const vx::spec::Grammar>& g,
+                                          const std::string& text) -> bool {
+        if (!g) return false;
+        auto st = g->start();
+        const auto ids = tok.encode(text, true);
+        std::vector<uint8_t> allow(static_cast<size_t>(tok.n_vocab()), 0);
+        for (int32_t tid : ids) {
+          g->allowed(st, allow);
+          if (tid < 0 || static_cast<size_t>(tid) >= allow.size() || allow[static_cast<size_t>(tid)] == 0) return false;
+          st = g->advance(st, tid);
+        }
+        g->allowed(st, allow);
+        return allow[static_cast<size_t>(tok.data().eos)] != 0;
+      };
+
+      // Plain text reply succeeds without tool calls AND DecodeItem received the active lazy strict grammar
+      backend.clear_grammar();
+      {
+        auto seq = tok.encode("Hello", false);
+        seq.push_back(tok.data().eos);
+        backend.inner.set_script(seq);
+      }
+      auto res_plain = api.chat(json{
+          {"model", "mistral5-nano-95b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "auto"},
+          {"temperature", 0},
+          {"enable_thinking", false},
+      }.dump());
+      check(res_plain.reply.status == 200, "mistral5 strict auto: plain text reply returns 200");
+      const json j_plain = json::parse(res_plain.reply.body);
+      check(!j_plain["choices"][0]["message"].contains("tool_calls") &&
+                j_plain["choices"][0]["message"]["content"] == "Hello",
+            "mistral5 strict auto: plain text reply preserves content without tool_calls");
+      const auto g_auto = backend.grammar_copy();
+      check(g_auto != nullptr, "mistral5 strict auto: DecodeItem receives non-null lazy grammar");
+      check(captured_grammar_accepts(g_auto, "Hello"),
+            "mistral5 strict auto: lazy grammar permits plain text before [TOOL_CALLS]");
+      check(captured_grammar_accepts(g_auto, "[TOOL_CALLS]fn[ARGS]{\"x\":42}"),
+            "mistral5 strict auto: lazy grammar accepts valid strict tool call");
+      check(captured_grammar_accepts(g_auto, "[THINK]ok[/THINK][TOOL_CALLS]fn[ARGS]{\"x\":42}"),
+            "mistral5 strict auto: lazy grammar permits [THINK] before valid strict tool call");
+      check(!captured_grammar_accepts(g_auto, "[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}"),
+            "mistral5 strict auto: lazy grammar rejects wrong argument type after [TOOL_CALLS]");
+      check(!captured_grammar_accepts(g_auto, "[TOOL_CALLS]fn[ARGS]{}"),
+            "mistral5 strict auto: lazy grammar rejects missing required field after [TOOL_CALLS]");
+      check(!captured_grammar_accepts(g_auto, "[THINK]ok[/THINK][TOOL_CALLS]fn[ARGS]{\"x\":\"bad\"}"),
+            "mistral5 strict auto: lazy grammar rejects invalid strict tool call after [THINK]");
+
+      // Valid tool call with omitted tool_choice returns 200 with exact schema-valid arguments
+      {
+        auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":42}", true);
+        seq.push_back(tok.data().eos);
+        backend.inner.set_script(seq);
+      }
+      auto res_call = api.chat(json{
+          {"model", "mistral5-nano-95b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"temperature", 0},
+          {"enable_thinking", false},
+      }.dump());
+      check(res_call.reply.status == 200, "mistral5 strict omitted tool_choice: valid tool call returns 200");
+      const json j_call = json::parse(res_call.reply.body);
+      check(j_call["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
+            "mistral5 strict omitted tool_choice: returns exact schema-valid arguments");
+
+      // Combining non-text response_format with strict auto tools returns HTTP 400
+      auto res_rf = api.chat(json{
+          {"model", "mistral5-nano-95b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "auto"},
+          {"response_format", {{"type", "json_object"}}},
+          {"temperature", 0},
+      }.dump());
+      check(res_rf.reply.status == 400, "mistral5 strict auto + response_format=json_object rejected with 400");
+
+      // Non-Mistral Qwen4 dialect rejects strict:true under tool_choice="auto" with HTTP 400
+      static constexpr const char* kQwenTmpl =
+          "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+          "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+      vx::serve::Tokenizer qtok(make_test_vocab(kQwenTmpl));
+      vx::serve::ChatTemplate qtmpl(kQwenTmpl, "", "<|im_end|>");
+      auto qtrie = make_trie(qtok);
+      ScriptedBackend qbackend(qtok.n_vocab(), qtok.data().eos);
+      vx::serve::SchedConfig qsc;
+      qsc.park_slots = 0;
+      qsc.max_snapshots = 0;
+      vx::serve::Scheduler qsched(qbackend, qsc);
+      vx::serve::ApiConfig qac;
+      qac.model_id = "qwen4-test";
+      qac.reuse = false;
+      vx::serve::Api qapi(qsched, qtok, &qtmpl, qtrie, qac);
+      auto res_q = qapi.chat(json{
+          {"model", "qwen4-test"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "auto"},
+          {"temperature", 0},
+      }.dump());
+      check(res_q.reply.status == 400, "non-Mistral dialect rejects strict:true under tool_choice=auto with 400");
+      qsched.stop();
+    }
   }
 
   // 2g) AmpereXceed logprobs parity on Mistral 5 chat endpoint & HTTP 400 on vision image without vision backend
@@ -3955,6 +4079,102 @@ void test_mistral5_tekken_and_serve_protocol() {
   }
 
   sched.stop();
+
+  // 3) Reproducible mode batch invariance: stochastic (T > 0) requests stay on plain 1-token decode
+  //    even when explicit --draft 1 is configured and concurrency exceeds max_rows.
+  {
+    struct InspectReproBackend final : public vx::serve::Backend {
+      std::unique_ptr<vx::serve::Backend> inner;
+      std::atomic<int> max_seen_draft_nodes{0};
+      explicit InspectReproBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+      const vx::serve::BackendInfo& info() const override { return inner->info(); }
+      int open() override { return inner->open(); }
+      void close(int slot) override { inner->close(slot); }
+      int position(int slot) const override { return inner->position(slot); }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (const auto& it : items) {
+          int cur = max_seen_draft_nodes.load();
+          while (it.policy.max_nodes > cur && !max_seen_draft_nodes.compare_exchange_weak(cur, it.policy.max_nodes)) {}
+        }
+        inner->decode(items);
+      }
+      vx::serve::BackendStats stats() const override { return inner->stats(); }
+    };
+    struct CollectSink final : public vx::serve::Sink {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      std::vector<int32_t> tokens;
+      bool on_tokens(const int32_t* t, size_t n) override {
+        std::lock_guard lk(mu);
+        tokens.insert(tokens.end(), t, t + n);
+        return true;
+      }
+      void on_done(vx::serve::Finish, const vx::serve::Usage&, const std::string&) override {
+        std::lock_guard lk(mu);
+        done = true;
+        cv.notify_all();
+      }
+      bool cancelled() const override { return false; }
+      void wait() {
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+      }
+    };
+
+    auto run_batch = [&](int n_req, int& max_draft_seen) -> std::vector<int32_t> {
+      vx::serve::MockConfig mc;
+      mc.n_vocab = 64;
+      mc.eos = {1};
+      mc.max_slots = 6;
+      mc.max_context = 128;
+      mc.max_rows = 4;
+      mc.salt = 2026;
+      InspectReproBackend rb(mc);
+      vx::serve::SchedConfig rsc;
+      rsc.reproducible = true;
+      rsc.draft_explicit = true;
+      rsc.policy.max_nodes = 1;
+      rsc.policy.max_depth = 1;
+      rsc.park_slots = 0;
+      rsc.max_snapshots = 0;
+      vx::serve::Scheduler rsched(rb, rsc);
+      std::vector<std::shared_ptr<CollectSink>> sinks;
+      for (int i = 0; i < n_req; ++i) {
+        auto sk = std::make_shared<CollectSink>();
+        vx::serve::GenRequest req;
+        req.prompt = {5, 6, 7, 8};
+        req.max_tokens = 12;
+        req.draft_nodes = 1;
+        req.sampler.temperature = 0.7f;
+        req.seed = 3;
+        req.reuse = false;
+        req.sink = sk;
+        sinks.push_back(sk);
+        rsched.submit(std::move(req));
+      }
+      for (auto& sk : sinks) {
+        sk->wait();
+        check(sk->done, "reproducible stochastic batch: request completed");
+      }
+      max_draft_seen = rb.max_seen_draft_nodes.load();
+      std::vector<int32_t> first_toks = sinks[0]->tokens;
+      for (int i = 1; i < n_req; ++i) {
+        check(sinks[i]->tokens == first_toks, "reproducible stochastic batch: all identical peers match bit-identically");
+      }
+      rsched.stop();
+      return first_toks;
+    };
+
+    int d1 = -1, d5 = -1;
+    const auto out_n1 = run_batch(1, d1);
+    const auto out_n5 = run_batch(5, d5);
+    check(d1 == 0 && d5 == 0,
+          "reproducible stochastic batch: explicit --draft 1 stays on plain 1-token decode (max_nodes==0) for N=1 and N=5");
+    check(out_n1 == out_n5 && !out_n1.empty(),
+          "reproducible stochastic batch: N=1 and N=5 (max_rows=4, T=0.7, seed=3) produce bit-identical tokens");
+  }
 }
 
 }  // namespace

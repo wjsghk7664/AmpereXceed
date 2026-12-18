@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.5.2"
+#define VX_VERSION_STR "0.6.0"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -112,7 +112,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
@@ -322,21 +322,45 @@ int cmd_inspect(const Args& a) {
     return problems.empty() ? 0 : 2;
   }
 
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
   const auto& hp = mb.hp;
-  std::printf("Model  %s: %d layers, hidden %d, vocab %d, context %d\n", hp.arch.c_str(), hp.n_layer, hp.n_embd, hp.n_vocab, hp.ctx_train);
-  std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d\n", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
-  std::printf("  QSA: %d q heads, %d kv heads, head dim %d/%d, indexer %d x %d top-%d\n", hp.n_head, hp.n_head_kv, hp.key_length,
-              hp.value_length, hp.indexer_heads, hp.indexer_key_length, hp.indexer_top_k);
-  std::printf("  GDN: inner %d, state %d, groups %d, dt rank %d, conv %d;  HC %d streams, rank %d\n", hp.ssm_inner, hp.ssm_state,
-              hp.ssm_group, hp.ssm_dt_rank, hp.ssm_conv_kernel, hp.hc_count, hp.hc_low_rank);
-  std::string pattern;
-  for (auto k : mb.kinds) pattern += k == model::LayerKind::QSA ? 'Q' : 'G';
-  std::printf("  layers: %s  (G = GDN, Q = QSA)\n", pattern.c_str());
-  std::printf("  PLE layers:");
-  for (int l : hp.ple_layers) std::printf(" %d", l);
-  std::printf(", n-gram %d, %d heads per n-gram, row dim %d;  MTP in these files: %s\n", hp.ple_ngram, hp.ple_heads_per_ngram,
-              hp.ple_dim, mb.has_mtp ? "yes" : "no");
+  if (hp.is_mistral5()) {
+    std::printf("Model  %s: %d layers (%d MoE, %d dense FFN, %d mixer-only), hidden %d, vocab %d, context %d\n",
+                hp.arch.c_str(), hp.n_layer, hp.n_moe_layer, hp.n_dense_ffn_layer, hp.n_mixer_only_layer,
+                hp.n_embd, hp.n_vocab, hp.ctx_train);
+    std::printf("  Latent MoE D=%d: experts %d (top-%d), expert ffn %d, shared ffn %d, dense ffn %d, scale %.4g, ungated\n",
+                hp.moe_latent_dim, hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff, hp.dense_ff, hp.routed_scale);
+    std::printf("  NoPE DSA: %d q heads, %d kv heads, head dim %d/%d, indexer %d x %d top-%d\n",
+                hp.n_head, hp.n_head_kv, hp.key_length, hp.value_length,
+                hp.indexer_heads, hp.indexer_key_length, hp.indexer_top_k);
+    std::printf("  GDP P=%d: inner %d, state %d, groups %d, dt rank %d, conv %d, decay_min %.4g;  WideRes S=%d (max_forget %.4g)\n",
+                hp.gdp_householder, hp.ssm_inner, hp.ssm_state, hp.ssm_group, hp.ssm_dt_rank,
+                hp.ssm_conv_kernel, hp.ssm_decay_min, hp.hc_count, hp.wide_res_max_forget);
+    std::string pattern;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (l) pattern += ' ';
+      pattern += model::layer_kind_name(mb.kinds[static_cast<size_t>(l)], hp.arch_kind);
+      pattern += '/';
+      pattern += model::ffn_kind_name(mb.ffn_kinds[static_cast<size_t>(l)]);
+    }
+    std::printf("  blocks: %s\n", pattern.c_str());
+    std::printf("  MTP depth=%d%s%s\n", hp.mtp_depth,
+                hp.mtp_file.empty() ? "" : ", file=", hp.mtp_file.c_str());
+  } else {
+    std::printf("Model  %s: %d layers, hidden %d, vocab %d, context %d\n", hp.arch.c_str(), hp.n_layer, hp.n_embd, hp.n_vocab, hp.ctx_train);
+    std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d\n", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
+    std::printf("  QSA: %d q heads, %d kv heads, head dim %d/%d, indexer %d x %d top-%d\n", hp.n_head, hp.n_head_kv, hp.key_length,
+                hp.value_length, hp.indexer_heads, hp.indexer_key_length, hp.indexer_top_k);
+    std::printf("  GDN: inner %d, state %d, groups %d, dt rank %d, conv %d;  HC %d streams, rank %d\n", hp.ssm_inner, hp.ssm_state,
+                hp.ssm_group, hp.ssm_dt_rank, hp.ssm_conv_kernel, hp.hc_count, hp.hc_low_rank);
+    std::string pattern;
+    for (auto k : mb.kinds) pattern += k == model::LayerKind::QSA ? 'Q' : 'G';
+    std::printf("  layers: %s  (G = GDN, Q = QSA)\n", pattern.c_str());
+    std::printf("  PLE layers:");
+    for (int l : hp.ple_layers) std::printf(" %d", l);
+    std::printf(", n-gram %d, %d heads per n-gram, row dim %d;  MTP in these files: %s\n", hp.ple_ngram, hp.ple_heads_per_ngram,
+                hp.ple_dim, mb.has_mtp ? "yes" : "no");
+  }
   std::printf("  binding: %zu tensors, %zu unknown, %zu missing\n", mb.tensors.size(), mb.unknown.size(), mb.missing.size());
   for (const auto& u : mb.unknown) std::printf("    unknown: %s\n", u.c_str());
   for (const auto& m : mb.missing) std::printf("    missing: %s\n", m.c_str());
@@ -448,7 +472,7 @@ int cmd_plan(const Args& a) {
   if (a.pos.empty())
     fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
   std::optional<vx::KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
@@ -718,7 +742,10 @@ int cmd_ref(const Args& a) {
          "[--perturb-eps E [--perturb-seed S]] [--stage2 [--stage2-masks F,F]] "
          "[--causal-out F [--causal-every N] [--causal-layers L,L]]");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) {
+    fail("vx ref is the CPU reference for qwen4exp; for mistral5 use `vx run <model.gguf> --mode exact`");
+  }
   std::vector<int32_t> prompt;
   if (a.has("tokens")) prompt = parse_ids(a.get("tokens"));
   if (a.has("tokens-file")) {

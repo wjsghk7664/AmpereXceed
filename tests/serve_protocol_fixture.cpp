@@ -4162,7 +4162,7 @@ void test_mistral5_tekken_and_serve_protocol() {
 
       // Qwen4 strict required streaming must hold back deltas until complete call (no partial tool_calls on truncation)
       {
-        auto q_trunc = qtok.encode("<tool_call><function=fn><parameter=x>42", true);
+        auto q_trunc = qtok.encode("<tool_call>\n<function=fn>\n<parameter=x>\n42", true);
         q_trunc.push_back(qtok.data().eos);
         qbackend.set_script(q_trunc);
         auto rq_ns = qapi.chat(json{
@@ -4204,7 +4204,7 @@ void test_mistral5_tekken_and_serve_protocol() {
         check(!q_saw_tc && q_fin != "tool_calls",
               "qwen4 strict required truncated stream emits zero partial tool_calls deltas");
 
-        auto q_ok = qtok.encode("<tool_call><function=fn><parameter=x>42</parameter></function></tool_call>", true);
+        auto q_ok = qtok.encode("<tool_call>\n<function=fn>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>", true);
         q_ok.push_back(qtok.data().eos);
         qbackend.set_script(q_ok);
         auto rq_ok = qapi.chat(json{

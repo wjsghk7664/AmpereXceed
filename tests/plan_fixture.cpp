@@ -7874,6 +7874,35 @@ int main(int argc, char** argv) {
           const auto off_tp1_d1 = find_mtp_off(sc_tp, 1);
           check(off_tp1_d1.max_ctx == off0.max_ctx,
                 "PASS 58: 1-card subset of TP+EP startup_candidates uses 1x (non-replicated) KV");
+
+          // Asymmetric 24 + 8 GiB TP+EP: 8 GiB card cannot fit per-GPU fixed reserve + 8800 MiB replicated KV at ctx=163840
+          Inputs in_tp_asym = in_tp;
+          in_tp_asym.cards[1].vram = 8ULL << 30;
+          in_tp_asym.ctx = 163840;
+          const auto r_asym = compute(in_tp_asym);
+          check(r_asym.expert_vram == 0 && !r_asym.notes.empty(),
+                "PASS 58: 24+8 GiB asymmetric TP+EP compute() flags smallest-GPU replicated KV overflow at ctx=163840");
+          Candidate c_asym_160k;
+          c_asym_160k.kv_ctx = 163840;
+          c_asym_160k.mtp = vx::plan::MtpMode::Body;
+          const auto ev_asym_160k = evaluate(in_tp_asym, c_asym_160k);
+          check(!ev_asym_160k.fits,
+                "PASS 58: 24+8 GiB asymmetric TP+EP evaluate() rejects ctx=163840 that overflows 8 GiB card");
+          const auto sc_asym = vx::plan::startup_candidates(in_tp_asym, bi_pol);
+          bool saw_2card_on = false, saw_2card_off = false;
+          for (const auto& s : sc_asym) {
+            if (s.cards.size() == 2 && s.placement.mtp == vx::plan::MtpMode::Body && s.placement.name == "experts first (v0)") {
+              saw_2card_on = true;
+              check(s.max_ctx < 163840 && s.max_ctx <= 152512 && s.placement.kv_ctx == s.max_ctx && s.budget.fits,
+                    "PASS 58: 24+8 GiB asymmetric TP+EP startup_candidates clamps MTP-on max_ctx to smallest card capacity");
+            } else if (s.cards.size() == 2 && s.placement.mtp == vx::plan::MtpMode::Off) {
+              saw_2card_off = true;
+              check(s.max_ctx < 163840 && s.max_ctx > 122688 && s.placement.kv_ctx == s.max_ctx && s.budget.fits,
+                    "PASS 58: 24+8 GiB asymmetric TP+EP startup_candidates clamps MTP-off max_ctx higher than MTP-on");
+            }
+          }
+          check(saw_2card_on && saw_2card_off,
+                "PASS 58: 24+8 GiB asymmetric TP+EP startup_candidates produced clamped 2-card MTP-on and MTP-off entries");
         }
       }
 

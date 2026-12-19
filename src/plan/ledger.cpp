@@ -119,7 +119,7 @@ StateShape state_shape(const model::ModelBinding& mb) {
 
 StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   StateBytes b;
-  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0));
+  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0) + std::max(c.extra_qsa_layers, 0));
   const uint64_t ix_ratio = static_cast<uint64_t>(std::max(s.ix_ratio, 1));
   const uint64_t kv_page = static_cast<uint64_t>(std::max(c.kv_page, 1));
   const uint64_t ctx = static_cast<uint64_t>(std::max(c.ctx, 0));

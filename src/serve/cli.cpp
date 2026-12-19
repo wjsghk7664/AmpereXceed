@@ -1215,6 +1215,22 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
     in = plan::inputs_from_model(*m.mb, km);
     plan::StateConfig kc;
     kc.set_kv(km);
+    if (m.mb->hp.is_mistral5()) {
+      bool m5_mtp = false;
+      if (bi) {
+        m5_mtp = bi->drafter;
+      } else if (m.mf) {
+        const bool no_dr = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
+        const std::string ds = a.get("draft", "");
+        const bool has_dr = a.has("drafter") || a.has("mtp");
+        const std::string drs = a.has("drafter") ? a.get("drafter", "") : a.get("mtp", "");
+        m5_mtp = plan::resolve_mistral5_mtp_active(
+            *m.mf, *m.mb,
+            plan::parse_cli_draft_allowed(no_dr, a.has("draft") ? std::optional<std::string_view>(ds) : std::nullopt),
+            has_dr, drs, !a.has("arm"));
+      }
+      kc.extra_qsa_layers = m5_mtp ? 1 : 0;
+    }
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
     if (bi && bi->dense_rq_savings_bytes > 0) {
@@ -1268,6 +1284,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   // always hold permanently address-stable pointers into rt->m (never a moved-from stack ModelCtx).
   auto init_rt = std::make_unique<ServeRuntime>();
   load_model(a, init_rt->m, want_gpu);
+  if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
+    plan::validate_mistral5_cli_opts(a.opt, sel);
+  }
   bool cached = false;
   std::optional<probe::Result> pr;
   const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a, gpu) : std::vector<int>{};
@@ -1386,6 +1405,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           plan::StateConfig sc;
           sc.ctx = ni.plan_in.ctx;
           sc.set_kv(km);
+          sc.extra_qsa_layers = (cur_rt.m.mb->hp.is_mistral5() && backend->info().drafter) ? 1 : 0;
           const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
           uint64_t vram = 0;
           for (const auto& c : ni.plan_in.cards) vram += c.vram;
@@ -1556,10 +1576,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("max-context");
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/arch options/embedded drafter BEFORE tearing down `rt`.
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
+      if (next_rt->m.mb && next_rt->m.mb->hp.is_mistral5()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_mistral5_cli_opts(next_a.opt, next_sel);
+      }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
@@ -2320,10 +2344,11 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   cli_vp.no_prefill = a.get("no-prefill", "0") != "0";
   cli_vp.track_off = track_off_s;
   if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
-  cli_vp.no_drafter = a.has("no-drafter");
+  cli_vp.no_drafter = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
   if (a.has("draft")) cli_vp.draft_opt = draft_s;
-  cli_vp.has_drafter_opt = a.has("drafter");
-  cli_vp.drafter_opt = drafter_s;
+  const std::string mtp_drafter_s = a.has("drafter") ? drafter_s : a.get("mtp", "");
+  cli_vp.has_drafter_opt = a.has("drafter") || a.has("mtp");
+  cli_vp.drafter_opt = mtp_drafter_s;
   cli_vp.allow_auto_drafter = !a.has("arm");
   cli_vp.has_main_head_opt = a.has("main-head");
   cli_vp.main_head_opt = a.get("main-head", "0") != "0";
@@ -2339,6 +2364,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
       a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
+  if (m.mb->hp.is_mistral5()) {
+    bi.drafter = mvp.mistral5_mtp_active;
+    ni.mtp_found = mvp.mistral5_mtp_active;
+  }
   bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
   if (mvp.active && mvp.plan.max_rung_applied > 0) {
     if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
@@ -2382,6 +2411,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   if (n_plan_cards == 1 && eff_vram > 0 && !a.has("slots") && !a.has("requests") && !a.has("ctx") && !a.has("max-context")) {
     plan::StateConfig kc_pre;
     kc_pre.set_kv(km);
+    kc_pre.extra_qsa_layers = (m.mb->hp.is_mistral5() && mvp.mistral5_mtp_active) ? 1 : 0;
     const plan::StateBytes sb_pre = plan::state_bytes(plan::state_shape(*m.mb), kc_pre);
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
@@ -2408,6 +2438,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   plan::StateConfig sc;
   sc.ctx = ni.plan_in.ctx;
   sc.set_kv(km);
+  sc.extra_qsa_layers = (m.mb->hp.is_mistral5() && mvp.mistral5_mtp_active) ? 1 : 0;
   const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;

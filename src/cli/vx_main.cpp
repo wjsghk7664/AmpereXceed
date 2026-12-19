@@ -508,10 +508,22 @@ int cmd_plan(const Args& a) {
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, kv_cli_set);
   vx::KvMode km = rkv.mode;
   plan::validate_arch_kv_mode(mb.hp.arch_kind, km, "vx plan");
+  const bool plan_no_drafter = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
+  const std::string plan_draft_s = a.get("draft", "");
+  const bool plan_has_drafter = a.has("drafter") || a.has("mtp");
+  const std::string plan_drafter_s = a.has("drafter") ? a.get("drafter", "") : a.get("mtp", "");
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() &&
+      plan::resolve_mistral5_mtp_active(
+          mf, mb,
+          plan::parse_cli_draft_allowed(plan_no_drafter,
+                                        a.has("draft") ? std::optional<std::string_view>(plan_draft_s) : std::nullopt),
+          plan_has_drafter, plan_drafter_s, !a.has("arm"));
   auto in = plan::inputs_from_model(mb, km);
   {
     plan::StateConfig kc;
     kc.set_kv(km);
+    kc.extra_qsa_layers = m5_mtp_active ? 1 : 0;
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }
@@ -639,10 +651,10 @@ int cmd_plan(const Args& a) {
     cli_vp.no_prefill = a.has("no-prefill") && a.get("no-prefill", "0") != "0";
     cli_vp.track_off = track_off_s;
     if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
-    cli_vp.no_drafter = a.has("no-drafter");
+    cli_vp.no_drafter = plan_no_drafter;
     if (a.has("draft")) cli_vp.draft_opt = draft_s;
-    cli_vp.has_drafter_opt = a.has("drafter");
-    cli_vp.drafter_opt = drafter_s;
+    cli_vp.has_drafter_opt = plan_has_drafter;
+    cli_vp.drafter_opt = plan_drafter_s;
     cli_vp.allow_auto_drafter = !a.has("arm");
     cli_vp.has_main_head_opt = a.has("main-head");
     cli_vp.main_head_opt = a.get("main-head", "0") != "0";
@@ -666,6 +678,7 @@ int cmd_plan(const Args& a) {
         km = mvp.plan.kv_mode;
         plan::StateConfig kc_new;
         kc_new.set_kv(km);
+        kc_new.extra_qsa_layers = mvp.mistral5_mtp_active ? 1 : 0;
         const plan::StateBytes sb_new = plan::state_bytes(plan::state_shape(mb), kc_new);
         if (sb_new.kv_per_token > 0) in.kv_bytes_per_token = sb_new.kv_per_token;
       }

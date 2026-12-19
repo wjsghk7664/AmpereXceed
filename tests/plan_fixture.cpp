@@ -7746,6 +7746,55 @@ int main(int argc, char** argv) {
           threw_q4 = true;
         }
         check(threw_q4, "PASS 58: evaluate_model_vram_plan rejects explicit KvMode::Q4 on mistral5");
+
+        // Active Mistral 5 MTP sidecar adds +1 MQA+DSA layer (640 MiB at F16 / 1280 MiB at F32 for 131072*4)
+        const fs::path mtp_path = tmp_dir / "AX-NemoChonk-Nano-95B-MTP.gguf";
+        write_synth_gguf(mtp_path, {{"general.architecture", 8u, 0u, 0, 0.0f, "mistral5_mtp", {}}}, {});
+        check(vx::plan::resolve_mistral5_mtp_active(mf, mb, true),
+              "PASS 58: resolve_mistral5_mtp_active detects valid mistral5_mtp sidecar");
+        check(!vx::plan::resolve_mistral5_mtp_active(mf, mb, false),
+              "PASS 58: resolve_mistral5_mtp_active returns false when drafting is disabled");
+        check(!vx::plan::resolve_mistral5_mtp_active(mf, mb, true, true, "none"),
+              "PASS 58: resolve_mistral5_mtp_active returns false for --drafter none");
+        StateConfig kc_mtp_f16;
+        kc_mtp_f16.set_kv(vx::KvMode::F16);
+        kc_mtp_f16.extra_qsa_layers = 1;
+        const auto sb_mtp_f16 = state_bytes(ss, kc_mtp_f16);
+        check(sb_mtp_f16.kv_per_token == 14080ULL &&
+                  sb_mtp_f16.kv_per_token * 131072ULL * 4ULL == (7040ULL << 20),
+              "PASS 58: state_bytes(mistral5+MTP, F16) == 14080 B/tok (7040 MiB at 131072x4)");
+        StateConfig kc_mtp_f32;
+        kc_mtp_f32.set_kv(vx::KvMode::F32);
+        kc_mtp_f32.extra_qsa_layers = 1;
+        const auto sb_mtp_f32 = state_bytes(ss, kc_mtp_f32);
+        check(sb_mtp_f32.kv_per_token == 28160ULL &&
+                  sb_mtp_f32.kv_per_token * 131072ULL * 4ULL == (14080ULL << 20),
+              "PASS 58: state_bytes(mistral5+MTP, F32) == 28160 B/tok (14080 MiB at 131072x4)");
+
+        const std::vector<Card> cards24 = {{24ULL << 30, "RTX3090-24G"}};
+        vx::plan::CliVramPlanInputs ci_base{};
+        ci_base.slots = 4;
+        ci_base.ctx = 131072;
+        ci_base.no_prefill = true;
+        auto ci_nodr = ci_base;
+        ci_nodr.no_drafter = true;
+        auto ci_d0 = ci_base;
+        ci_d0.draft_opt = "0";
+        auto ci_d1 = ci_base;
+        ci_d1.draft_opt = "1";
+        const auto mvp_nodr = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_def, ci_nodr);
+        const auto mvp_d0 = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_def, ci_d0);
+        const auto mvp_d1 = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_def, ci_d1);
+        check(!mvp_nodr.mistral5_mtp_active && !mvp_d0.mistral5_mtp_active && mvp_d1.mistral5_mtp_active,
+              "PASS 58: evaluate_cli_vram_plan toggles mistral5_mtp_active for --no-drafter / --draft 0 / --draft 1");
+        check(mvp_nodr.plan.planned_non_expert_bytes == mvp_d0.plan.planned_non_expert_bytes &&
+                  mvp_d1.plan.planned_non_expert_bytes - mvp_nodr.plan.planned_non_expert_bytes == (640ULL << 20),
+              "PASS 58: active Mistral 5 MTP adds exact +640 MiB F16 KV+indexer at 131072x4");
+        const auto mvp_d0_ex = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_sel, ci_d0);
+        const auto mvp_d1_ex = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_sel, ci_d1);
+        check(mvp_d1_ex.mistral5_mtp_active &&
+                  mvp_d1_ex.plan.planned_non_expert_bytes - mvp_d0_ex.plan.planned_non_expert_bytes == (1280ULL << 20),
+              "PASS 58: active Mistral 5 MTP adds exact +1280 MiB F32 KV+indexer in Exact mode at 131072x4");
       }
 
       // Host prefill workspace & zero-blob stream layer helpers
@@ -7865,6 +7914,28 @@ int main(int argc, char** argv) {
                       "PASS 59: --draft bogus is rejected");
         expect_throws([] { (void)vx::plan::parse_cli_draft_nodes("-1"); },
                       "PASS 59: --draft -1 is rejected");
+
+        // Host-only shared validate_mistral5_cli_opts (also invoked by /v1/models/swap Phase 2 before teardown)
+        const auto sel_def = vx::serve::build_serve_selection({});
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lora", "adapter.gguf"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --lora");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-guard", "auto"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-guard");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-profile", "en"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-profile");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ban-mask", "b.txt"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --ban-mask");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:3.0"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --ko-en-penalty force:3.0");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"kv", "i8"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects --kv i8");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --mmproj");
+        vx::plan::validate_mistral5_cli_opts(
+            {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"},
+             {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
+            sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:0.0"}}, sel_def);
       }
 
 #if defined(VX_HAVE_CUDA)
@@ -7918,11 +7989,11 @@ int main(int argc, char** argv) {
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ko-en-penalty", "on"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 rejects active --ko-en-penalty");
         const auto c_off = vx::mistral5::parse_mistral5_config(
-            {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"}, {"ko-en-penalty", "false"}},
+            {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"}, {"ko-en-penalty", "0.0"}},
             4, 8192, 3, nullptr, false);
-        check(c_off.max_requests == 4, "PASS 59: mistral5 accepts disabled lora/lang-guard/lang-profile/ban-mask/ko-en-penalty");
+        check(c_off.max_requests == 4, "PASS 59: mistral5 accepts disabled lora/lang-guard/lang-profile/ban-mask/ko-en-penalty=0.0");
 
-        // Unsupported prefill verification flags and no-op --bench 0 must fail fast
+        // Unsupported prefill verification flags, empty --prompts, kl-ref count mismatch, and no-op --bench 0 must fail fast
         expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-chunks", "64:16"}}); },
                       "PASS 59: mistral5 prefill rejects --check-chunks");
         expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"check-together", "1"}}); },
@@ -7935,9 +8006,15 @@ int main(int argc, char** argv) {
                       "PASS 59: mistral5 prefill rejects no-op --bench 0 without checks");
         expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"decode-check", "0"}, {"bench", "0"}}); },
                       "PASS 59: mistral5 prefill rejects --decode-check 0");
-        vx::mistral5::validate_mistral5_prefill_opts({{"bench", "1"}});
-        vx::mistral5::validate_mistral5_prefill_opts({{"decode-check", "8"}, {"bench", "0"}});
-        vx::mistral5::validate_mistral5_prefill_opts({{"kl-ref", "a.f32"}, {"bench", "0"}});
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"prompts", ""}, {"bench", "1"}}); },
+                      "PASS 59: mistral5 prefill rejects empty --prompts");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"prompts", ",,,"}, {"decode-check", "8"}, {"bench", "0"}}); },
+                      "PASS 59: mistral5 prefill rejects comma-only empty --prompts");
+        expect_throws([] { vx::mistral5::validate_mistral5_prefill_opts({{"prompts", "a.tok,b.tok"}, {"kl-ref", "a.f32"}, {"bench", "0"}}); },
+                      "PASS 59: mistral5 prefill rejects --kl-ref count mismatch before engine init");
+        vx::mistral5::validate_mistral5_prefill_opts({{"prompts", "a.tok"}, {"bench", "1"}});
+        vx::mistral5::validate_mistral5_prefill_opts({{"prompts", "a.tok,b.tok"}, {"decode-check", "8"}, {"bench", "0"}});
+        vx::mistral5::validate_mistral5_prefill_opts({{"prompts", "a.tok,b.tok"}, {"kl-ref", "a.f32,b.f32"}, {"bench", "0"}});
       }
 #endif
       std::puts("PASS 59 Mistral 5 CLI --mode/--kv/--draft/--mmproj option parsing checks verified");

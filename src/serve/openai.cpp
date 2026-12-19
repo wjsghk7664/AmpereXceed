@@ -218,12 +218,47 @@ class Router {
   std::function<void(const ToolCall&)> on_tool;
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
-         bool mistral_dialect = false)
+         bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
         mistral_dialect_(mistral_dialect),
+        strict_tools_(strict_tools),
+        require_tool_token_id_(require_tool_token_id),
         stops_(std::move(stops)),
         defs_(std::move(tool_defs)) {}
+
+  int32_t require_tool_token_id() const { return require_tool_token_id_; }
+
+  // Invoked when the single Mistral [TOOL_CALLS] control token ID arrives (matches lazy GBNF trigger token).
+  bool feed_tool_trigger() {
+    if (stopped_) return false;
+    if (!pend_.empty()) {
+      route(pend_);
+      pend_.clear();
+    }
+    if (!tool_triggered_) {
+      if (state_ == State::ThinkProbe || state_ == State::Content || state_ == State::ContentStart) {
+        std::string before = (state_ == State::ThinkProbe) ? (think_ws_ + rb_) : rb_;
+        think_ws_.clear();
+        rb_.clear();
+        while (!before.empty() &&
+               (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) {
+          before.pop_back();
+        }
+        emit(Part::Content, before);
+        reset_tool_state();
+        state_ = State::Tool;
+        tool_triggered_ = true;
+        return true;
+      }
+      if (state_ == State::Reasoning) {
+        tool_triggered_ = true;
+        return feed("[TOOL_CALLS]");
+      }
+      tool_triggered_ = true;
+    }
+    return feed("[TOOL_CALLS]");
+  }
 
   // false = a stop string was reached (the text before it has been routed)
   bool feed(const std::string& s) {
@@ -374,6 +409,9 @@ class Router {
     m_json_started_ = false;
     m_json_in_str_ = false;
     m_json_esc_ = false;
+    m_raw_hdr_.clear();
+    m_pending_name_.clear();
+    m_pending_cid_.clear();
   }
 
   void emit_non_string_value(std::string v) {
@@ -430,13 +468,18 @@ class Router {
     }
     if (tool_phase_ == ToolPhase::MistralArgs) {
       if (tool_started_) {
-        if (!m_json_started_) {
-          const std::string raw = trim_ws(rb_);
-          emit_tool_arg_delta(raw.empty() ? "{}" : raw);
-        } else if (!rb_.empty()) {
-          emit_tool_arg_delta(rb_);
+        if (strict_tools_) {
+          // Strict mode never finalizes an unclosed/truncated tool call into tool_calls; emit raw text as content.
+          emit(Part::Content, "[TOOL_CALLS]" + m_raw_hdr_ + "[ARGS]" + cur_tc_.args + rb_);
+        } else {
+          if (!m_json_started_) {
+            const std::string raw = trim_ws(rb_);
+            emit_tool_arg_delta(raw.empty() ? "{}" : raw);
+          } else if (!rb_.empty()) {
+            emit_tool_arg_delta(rb_);
+          }
+          finish_tool_call();
         }
-        finish_tool_call();
       }
       reset_tool_state();
       return;
@@ -459,6 +502,11 @@ class Router {
       return;
     }
     if (tool_started_) {
+      if (strict_tools_) {
+        // Strict mode must not synthesize closing syntax for a truncated tool call.
+        reset_tool_state();
+        return;
+      }
       if (tool_phase_ == ToolPhase::ParamStringStream) {
         if (cur_strip_leading_nl_ && !rb_.empty()) {
           if (rb_[0] == '\n') rb_.erase(0, 1);
@@ -529,7 +577,7 @@ class Router {
           continue;
         }
         case State::Content: {
-          if (!tools_) {
+          if (!tools_ || (require_tool_token_id_ >= 0 && !tool_triggered_)) {
             emit(Part::Content, rb_);
             rb_.clear();
             return;
@@ -773,8 +821,16 @@ class Router {
                 state_ = State::ContentStart;
                 continue;
               }
+              m_raw_hdr_ = rb_.substr(0, p_args);
               rb_.erase(0, p_args + tag_args.size());
-              start_tool_call(name, call_id);
+              if (strict_tools_) {
+                m_pending_name_ = name;
+                m_pending_cid_ = call_id;
+                cur_tc_ = ToolCall{};
+                tool_started_ = true;
+              } else {
+                start_tool_call(name, call_id);
+              }
               m_json_depth_ = 0;
               m_json_started_ = false;
               m_json_in_str_ = false;
@@ -792,9 +848,13 @@ class Router {
                   static const std::string tag_tc = "[TOOL_CALLS]";
                   const size_t p_next = rb_.find(tag_tc);
                   if (p_next != std::string::npos) {
-                    const std::string raw = trim_ws(std::string_view(rb_.data(), p_next));
-                    emit_tool_arg_delta(raw.empty() ? "{}" : raw);
-                    finish_tool_call();
+                    if (strict_tools_) {
+                      emit(Part::Content, "[TOOL_CALLS]" + m_raw_hdr_ + "[ARGS]" + rb_.substr(0, p_next));
+                    } else {
+                      const std::string raw = trim_ws(std::string_view(rb_.data(), p_next));
+                      emit_tool_arg_delta(raw.empty() ? "{}" : raw);
+                      finish_tool_call();
+                    }
                     rb_.erase(0, p_next + tag_tc.size());
                     reset_tool_state();
                     continue;
@@ -832,11 +892,32 @@ class Router {
                 }
               }
               if (pos > 0) {
-                emit_tool_arg_delta(rb_.substr(0, pos));
+                if (strict_tools_) {
+                  cur_tc_.args.append(rb_, 0, pos);
+                } else {
+                  emit_tool_arg_delta(rb_.substr(0, pos));
+                }
                 rb_.erase(0, pos);
               }
               if (closed) {
-                finish_tool_call();
+                if (strict_tools_) {
+                  bool valid_obj = false;
+                  try {
+                    valid_obj = parse_json_bounded(cur_tc_.args).is_object();
+                  } catch (const std::exception&) {
+                    valid_obj = false;
+                  }
+                  if (valid_obj) {
+                    const std::string final_args = std::move(cur_tc_.args);
+                    start_tool_call(m_pending_name_, m_pending_cid_);
+                    emit_tool_arg_delta(final_args);
+                    finish_tool_call();
+                  } else {
+                    emit(Part::Content, "[TOOL_CALLS]" + m_raw_hdr_ + "[ARGS]" + cur_tc_.args);
+                  }
+                } else {
+                  finish_tool_call();
+                }
                 reset_tool_state();
                 state_ = State::ContentStart;
                 continue;
@@ -853,6 +934,9 @@ class Router {
   State state_;
   bool tools_;
   bool mistral_dialect_ = false;
+  bool strict_tools_ = false;
+  int32_t require_tool_token_id_ = -1;
+  bool tool_triggered_ = false;
   std::vector<std::string> stops_;
   json defs_;
   std::string pend_, rb_, think_ws_;
@@ -869,6 +953,9 @@ class Router {
   bool m_json_started_ = false;
   bool m_json_in_str_ = false;
   bool m_json_esc_ = false;
+  std::string m_raw_hdr_;
+  std::string m_pending_name_;
+  std::string m_pending_cid_;
   int n_tools_ = 0;
   bool stopped_ = false;
 };
@@ -1044,8 +1131,15 @@ struct ApiSink final : Sink {
           comp_text_offset += tstr.size();
         }
       }
-      const std::string chunk = dec.push(t[i]);
-      if (!chunk.empty() && !router.feed(chunk)) return false;
+      const int32_t trig = router.require_tool_token_id();
+      if (trig >= 0 && t[i] == trig) {
+        const std::string pre = dec.flush();
+        if (!pre.empty() && !router.feed(pre)) return false;
+        if (!router.feed_tool_trigger()) return false;
+      } else {
+        const std::string chunk = dec.push(t[i]);
+        if (!chunk.empty() && !router.feed(chunk)) return false;
+      }
     }
     return !router.stopped();
   }
@@ -1773,6 +1867,10 @@ struct Api::Impl {
       }
       g.ko_en_penalty_force = f && (g.ko_en_penalty_override > 0.f);
     }
+    if ((g.ko_en_penalty_override > 0.f || g.ko_en_penalty_force) && !s.backend().info().supports_ko_en_penalty) {
+      throw ApiError(400, "vx_ko_en_penalty is not supported by the active backend architecture",
+                     "invalid_request_error", "vx_ko_en_penalty");
+    }
     g.repeat_stop = num_int(j, "repeat_stop", -1);
     if (g.repeat_stop < -1) throw ApiError(400, "repeat_stop must be >= -1", "invalid_request_error", "repeat_stop");
     int think_budget = num_int(j, "reasoning_budget_tokens", num_int(j, "max_thinking_tokens", c.max_think_tokens));
@@ -2409,8 +2507,16 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const bool allow_think_open = !reasoning && thinking_enabled && (gbnf.empty() || gbnf_is_lazy);
     g.detect_think_start = allow_think_open;
     const bool tools_active = !tools.is_null() && choice != "none";
+    const bool strict_tools_active = tools_active && has_strict_tool(tools);
+    std::vector<std::string> stops = parse_stops(j);
+    if (strict_tools_active && !stops.empty()) {
+      throw ApiError(400, "stop sequences cannot be combined with strict:true tool schemas",
+                     "invalid_request_error", "stop");
+    }
+    const int32_t require_tool_tok = (choice == "auto" && strict_tools_active && gbnf_trigger >= 0) ? gbnf_trigger : -1;
     g.has_tools = tools_active;
-    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools, mistral_dialect);
+    Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
+                  strict_tools_active, require_tool_tok);
     const bool want_lp = g.want_top_logprobs >= 0;
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           "chatcmpl-" + random_hex(8), c.model_id, want_lp, std::max(0, g.want_top_logprobs));

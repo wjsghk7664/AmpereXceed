@@ -4011,7 +4011,7 @@ void test_mistral5_tekken_and_serve_protocol() {
       check(j_call["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
             "mistral5 strict omitted tool_choice: returns exact schema-valid arguments");
 
-      // Combining non-text response_format with strict auto tools returns HTTP 400
+      // Combining non-text response_format or stop sequences with strict tools returns HTTP 400
       auto res_rf = api.chat(json{
           {"model", "mistral5-nano-95b"},
           {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
@@ -4021,6 +4021,119 @@ void test_mistral5_tekken_and_serve_protocol() {
           {"temperature", 0},
       }.dump());
       check(res_rf.reply.status == 400, "mistral5 strict auto + response_format=json_object rejected with 400");
+
+      for (const char* tc : {"auto", "required"}) {
+        auto res_stop = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", tc},
+            {"stop", json::array({"}"})},
+            {"temperature", 0},
+        }.dump());
+        check(res_stop.reply.status == 400, "mistral5 strict tool_choice + stop sequence rejected with 400");
+      }
+
+      // Multi-token plain ASCII "[TOOL_CALLS]..." (WITHOUT single control token ID) must NOT be parsed as tool_calls
+      {
+        auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}", /*parse_special=*/false);
+        seq.push_back(tok.data().eos);
+        backend.inner.set_script(seq);
+        auto res_ascii = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_ascii.reply.status == 200, "mistral5 strict auto: multi-token ASCII [TOOL_CALLS] returns 200");
+        const json ja = json::parse(res_ascii.reply.body);
+        check(!ja["choices"][0]["message"].contains("tool_calls") &&
+                  ja["choices"][0]["finish_reason"] == "stop",
+              "mistral5 strict auto: multi-token ASCII [TOOL_CALLS] stays plain content without tool_calls");
+      }
+
+      // Truncated strict tool call (unclosed JSON, e.g. max_tokens) must NOT emit partial tool_calls (non-stream & stream)
+      {
+        auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":42", /*parse_special=*/true);
+        seq.push_back(tok.data().eos);
+        backend.inner.set_script(seq);
+        auto res_tr = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_tr.reply.status == 200, "mistral5 strict auto: truncated call non-stream returns 200");
+        const json jtr = json::parse(res_tr.reply.body);
+        check(!jtr["choices"][0]["message"].contains("tool_calls") &&
+                  jtr["choices"][0]["finish_reason"] != "tool_calls",
+              "mistral5 strict auto: truncated JSON never finalizes as tool_calls (non-stream)");
+
+        backend.inner.set_script(seq);
+        auto res_tr_s = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"stream", true},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_tr_s.stream != nullptr, "mistral5 strict auto: truncated call stream opens");
+        bool saw_tc_delta = false;
+        std::string fin_tr;
+        for (;;) {
+          std::string ev;
+          bool timed_out = false;
+          if (!res_tr_s.stream->pop(ev, 5000, timed_out)) break;
+          if (ev == "[DONE]") break;
+          const json cj = json::parse(ev);
+          const json& ch = cj["choices"][0];
+          if (ch["delta"].contains("tool_calls")) saw_tc_delta = true;
+          if (!ch["finish_reason"].is_null()) fin_tr = ch["finish_reason"].get<std::string>();
+        }
+        check(!saw_tc_delta && fin_tr != "tool_calls",
+              "mistral5 strict auto: truncated JSON never streams tool_calls delta or finish_reason=tool_calls");
+      }
+
+      // Complete strict auto tool call in streaming mode emits tool_calls delta + finish_reason="tool_calls"
+      {
+        auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":42}", /*parse_special=*/true);
+        seq.push_back(tok.data().eos);
+        backend.inner.set_script(seq);
+        auto res_ok_s = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"stream", true},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_ok_s.stream != nullptr, "mistral5 strict auto: valid call stream opens");
+        std::string streamed_args, fin_ok;
+        for (;;) {
+          std::string ev;
+          bool timed_out = false;
+          if (!res_ok_s.stream->pop(ev, 5000, timed_out)) break;
+          if (ev == "[DONE]") break;
+          const json cj = json::parse(ev);
+          const json& ch = cj["choices"][0];
+          if (ch["delta"].contains("tool_calls")) {
+            for (const auto& tcd : ch["delta"]["tool_calls"]) {
+              if (tcd.contains("function") && tcd["function"].contains("arguments"))
+                streamed_args += tcd["function"]["arguments"].get<std::string>();
+            }
+          }
+          if (!ch["finish_reason"].is_null()) fin_ok = ch["finish_reason"].get<std::string>();
+        }
+        check(streamed_args == "{\"x\":42}" && fin_ok == "tool_calls",
+              "mistral5 strict auto: valid streaming call emits complete arguments and finish_reason=tool_calls");
+      }
 
       // Non-Mistral Qwen4 dialect rejects strict:true under tool_choice="auto" with HTTP 400
       static constexpr const char* kQwenTmpl =
@@ -4076,6 +4189,46 @@ void test_mistral5_tekken_and_serve_protocol() {
         {"temperature", 0},
     }.dump());
     check(res_img.reply.status == 400, "mistral5 chat rejects image_url cleanly with 400 when vision backend is absent");
+
+    // Per-request vx_ko_en_penalty rejected with HTTP 400 when backend sets supports_ko_en_penalty=false
+    backend.inner.bi.supports_ko_en_penalty = false;
+    auto res_kp_force = api.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"vx_ko_en_penalty", "force:3.0"},
+        {"temperature", 0},
+    }.dump());
+    check(res_kp_force.reply.status == 400, "mistral5 chat rejects active vx_ko_en_penalty='force:3.0' with 400");
+    auto res_kp_num = api.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"vx_ko_en_penalty", 1.5},
+        {"temperature", 0},
+    }.dump());
+    check(res_kp_num.reply.status == 400, "mistral5 chat rejects active vx_ko_en_penalty=1.5 with 400");
+    auto res_kp_flag = api.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"vx_ko_en_penalty_force", true},
+        {"temperature", 0},
+    }.dump());
+    check(res_kp_flag.reply.status == 400, "mistral5 chat rejects vx_ko_en_penalty_force=true with 400");
+    backend.inner.set_script(seq);
+    auto res_kp_zero = api.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"vx_ko_en_penalty", 0.0},
+        {"temperature", 0},
+    }.dump());
+    check(res_kp_zero.reply.status == 200, "mistral5 chat allows disabled vx_ko_en_penalty=0.0");
+    backend.inner.set_script(seq);
+    auto res_kp_str0 = api.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"vx_ko_en_penalty", "0.0"},
+        {"temperature", 0},
+    }.dump());
+    check(res_kp_str0.reply.status == 200, "mistral5 chat allows disabled vx_ko_en_penalty='0.0'");
   }
 
   sched.stop();

@@ -1,8 +1,10 @@
 #include "plan/vram_budget.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -410,6 +412,48 @@ ResolvedCliKv resolve_cli_kv_policy(const kern::Selection& sel,
   return out;
 }
 
+bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
+                                 const model::ModelBinding& mb,
+                                 bool draft_allowed,
+                                 bool has_drafter_opt,
+                                 std::string_view drafter_opt,
+                                 bool allow_auto_drafter) {
+  if (!mb.hp.is_mistral5() || !draft_allowed) return false;
+  auto trim_sv = [](std::string_view sv) -> std::string_view {
+    size_t b = 0, e = sv.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return sv.substr(b, e - b);
+  };
+  auto is_off = [&](std::string_view sv) -> bool {
+    const std::string_view t = trim_sv(sv);
+    return t.empty() || spec::dflash2::iequals_ascii(t, "none") || spec::dflash2::iequals_ascii(t, "off") ||
+           spec::dflash2::iequals_ascii(t, "false") || t == "0";
+  };
+
+  std::filesystem::path cand;
+  if (has_drafter_opt) {
+    const std::string_view t = trim_sv(drafter_opt);
+    if (is_off(t)) return false;
+    cand = platform::utf8_path(std::string(t));
+  } else if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) {
+    if (is_off(*env_dr)) return false;
+    cand = platform::utf8_path(std::string(trim_sv(*env_dr)));
+  } else if (allow_auto_drafter && !mb.hp.mtp_file.empty() && !mf.shards().empty()) {
+    cand = mf.shards().front().path.parent_path() / platform::utf8_path(mb.hp.mtp_file);
+  }
+  if (cand.empty()) return false;
+  std::error_code ec;
+  if (!std::filesystem::exists(cand, ec) || ec) return false;
+  try {
+    const gguf::ModelFiles opened = gguf::ModelFiles::open(cand);
+    const auto* ma = opened.kv("general.architecture");
+    return ma && ma->as_string() == "mistral5_mtp";
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              const model::ModelBinding& mb,
                                              const kern::Selection& sel,
@@ -499,15 +543,18 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.ctx = eff_ctx;
   const uint64_t tot_toks = static_cast<uint64_t>(eff_slots) * static_cast<uint64_t>(eff_ctx);
   const auto st_shape = state_shape(mb);
+  const int m5_extra_qsa = (is_m5 && opts.mistral5_mtp_active) ? 1 : 0;
+  res.mistral5_mtp_active = (m5_extra_qsa > 0);
   const bool tp_ep_cliff = multi && opts.tp_ep && n_stages >= 2;
   auto kv_tok_for_mode = [&](KvMode km_q) -> uint64_t {
     StateConfig kc_q;
     kc_q.set_kv(km_q);
+    kc_q.extra_qsa_layers = m5_extra_qsa;
     const StateBytes sb_q = state_bytes(st_shape, kc_q);
     if (!tp_ep_cliff) return sb_q.kv_per_token;
     const uint64_t K = static_cast<uint64_t>(n_stages);
     const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, st_shape.kv_heads)));
-    const uint64_t q = static_cast<uint64_t>(st_shape.n_qsa);
+    const uint64_t q = static_cast<uint64_t>(st_shape.n_qsa + m5_extra_qsa);
     const uint64_t ix_tok =
         st_shape.ix_matches_kv_dtype
             ? (q * static_cast<uint64_t>(st_shape.ix_dim) * (km_q == KvMode::F32 ? 4ULL : 2ULL))
@@ -783,6 +830,8 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.allow_dflash2 =
       allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
       !sel.require_batch_invariance && !sel.verify;
+  opts.mistral5_mtp_active = mb.hp.is_mistral5() &&
+                             resolve_mistral5_mtp_active(mf, mb, allow_dflash2, false, {}, true);
   if (opts.allow_dflash2) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
         d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {

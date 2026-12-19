@@ -183,6 +183,7 @@ struct StateConfig {
   int kv_k_bytes = 2, kv_v_bytes = 2;  // KV element sizes in bytes: 2 = fp16 (default), 4 = fp32 (exact mode / K of k32), 0 = sub-byte Q4
   int kv_group_scale_bytes = 0;  // scale bytes per 64 K or V values (int8: 2, q4: 4)
   std::optional<KvMode> kv_mode;  // exact mode when set (supports sub-byte KvMode::Q4)
+  int extra_qsa_layers = 0;      // additional MQA/QSA KV+indexer layers (e.g. +1 for active Mistral 5 MTP sidecar)
   void set_kv(KvMode m) {
     kv_mode = m;
     kv_k_bytes = vx::kv_k_bytes(m);

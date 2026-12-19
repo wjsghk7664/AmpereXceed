@@ -7795,6 +7795,86 @@ int main(int argc, char** argv) {
         check(mvp_d1_ex.mistral5_mtp_active &&
                   mvp_d1_ex.plan.planned_non_expert_bytes - mvp_d0_ex.plan.planned_non_expert_bytes == (1280ULL << 20),
               "PASS 58: active Mistral 5 MTP adds exact +1280 MiB F32 KV+indexer in Exact mode at 131072x4");
+
+        // VX_AUTO_VRAM_PLAN=0 and empty cards must still preserve mistral5_mtp_active
+        {
+          const auto mvp_empty = vx::plan::evaluate_cli_vram_plan(mf, mb, {}, m5_def, ci_d1);
+          check(mvp_empty.mistral5_mtp_active,
+                "PASS 58: evaluate_cli_vram_plan preserves mistral5_mtp_active when cards list is empty");
+          ScopedEnv vp_off("VX_AUTO_VRAM_PLAN", "0");
+          const auto mvp_off = vx::plan::evaluate_cli_vram_plan(mf, mb, cards24, m5_def, ci_d1);
+          check(mvp_off.mistral5_mtp_active,
+                "PASS 58: evaluate_cli_vram_plan preserves mistral5_mtp_active under VX_AUTO_VRAM_PLAN=0");
+        }
+
+        // MTP-off candidates must exclude MTP extra KV identically between --draft 1 and --draft 0,
+        // and multi-GPU TP+EP must account for replicated MQA + indexer KV across GPUs (12800 + 1280 = 14080 MiB on 2x24G)
+        {
+          Inputs in_d1 = inputs_from_model(mb, vx::KvMode::F16);
+          in_d1.cards = cards24;
+          in_d1.ram_total = 64'000'000'000ULL;
+          in_d1.ctx = 131072;
+          in_d1.requests = 4;
+          in_d1.dense = 4ULL << 30;
+          in_d1.routed_expert = 10ULL << 30;
+          vx::plan::set_ledger_kv_policy(in_d1, mb, vx::KvMode::F16, /*mistral5_mtp_active=*/true, /*tp_ep=*/false);
+
+          Inputs in_d0 = in_d1;
+          vx::plan::set_ledger_kv_policy(in_d0, mb, vx::KvMode::F16, /*mistral5_mtp_active=*/false, /*tp_ep=*/false);
+
+          const auto r_d1 = compute(in_d1);
+          const auto r_d0 = compute(in_d0);
+          check(r_d1.kv == (7040ULL << 20) && r_d0.kv == (6400ULL << 20),
+                "PASS 58: single-GPU ledger compute() gives 7040 MiB (MTP on) vs 6400 MiB (MTP off)");
+          const auto cs_d1 = candidates(in_d1);
+          const auto cs_d0 = candidates(in_d0);
+          check(cs_d1.size() >= 3 && cs_d0.size() >= 3 &&
+                    cs_d1[2].expert_vram == cs_d0[2].expert_vram &&
+                    evaluate(in_d1, cs_d1[2]).vram_need == evaluate(in_d0, cs_d0[2]).vram_need,
+                "PASS 58: MTP-off candidate excludes MTP KV identically between --draft 1 and --draft 0");
+
+          vx::plan::BranchInputs bi_pol;
+          bi_pol.storage = vx::plan::Storage::Ssd;
+          const auto sc_d1 = vx::plan::startup_candidates(in_d1, bi_pol);
+          const auto sc_d0 = vx::plan::startup_candidates(in_d0, bi_pol);
+          auto find_mtp_off = [](const std::vector<vx::plan::StartupCandidate>& v, size_t n_cards) {
+            for (const auto& s : v) {
+              if (s.cards.size() == n_cards && s.placement.mtp == vx::plan::MtpMode::Off) return s;
+            }
+            throw std::runtime_error("missing MTP off startup candidate");
+          };
+          const auto off1 = find_mtp_off(sc_d1, 1);
+          const auto off0 = find_mtp_off(sc_d0, 1);
+          check(off1.max_ctx == off0.max_ctx &&
+                    off1.budget.vram_need == off0.budget.vram_need &&
+                    off1.placement.expert_vram == off0.placement.expert_vram,
+                "PASS 58: startup_candidates MTP-off matches identically between --draft 1 and --draft 0");
+
+          Inputs in_tp = in_d1;
+          in_tp.cards = {{24ULL << 30, "GPU0-24G"}, {24ULL << 30, "GPU1-24G"}};
+          vx::plan::set_ledger_kv_policy(in_tp, mb, vx::KvMode::F16, /*mistral5_mtp_active=*/true, /*tp_ep=*/true);
+          const auto r_tp = compute(in_tp);
+          check(r_tp.kv == (14080ULL << 20),
+                "PASS 58: 2x24G TP+EP ledger compute() accounts for 2x replicated MQA+indexer+MTP KV (14080 MiB)");
+          const auto cs_tp = candidates(in_tp);
+          const auto ev_tp_on = evaluate(in_tp, cs_tp[0]);
+          const auto ev_tp_off = evaluate(in_tp, cs_tp[2]);
+          check((ev_tp_on.vram_need - cs_tp[0].expert_vram) - (ev_tp_off.vram_need - cs_tp[2].expert_vram) == (1280ULL << 20),
+                "PASS 58: 2x24G TP+EP MTP-off removes exact 1280 MiB replicated MTP KV");
+
+          const auto sc_tp = vx::plan::startup_candidates(in_tp, bi_pol);
+          Inputs in_tp_d0 = in_tp;
+          vx::plan::set_ledger_kv_policy(in_tp_d0, mb, vx::KvMode::F16, /*mistral5_mtp_active=*/false, /*tp_ep=*/true);
+          const auto sc_tp_d0 = vx::plan::startup_candidates(in_tp_d0, bi_pol);
+          const auto off_tp2_d1 = find_mtp_off(sc_tp, 2);
+          const auto off_tp2_d0 = find_mtp_off(sc_tp_d0, 2);
+          check(off_tp2_d1.max_ctx == off_tp2_d0.max_ctx &&
+                    off_tp2_d1.budget.vram_need == off_tp2_d0.budget.vram_need,
+                "PASS 58: 2-card TP+EP startup_candidates MTP-off matches identically between --draft 1 and --draft 0");
+          const auto off_tp1_d1 = find_mtp_off(sc_tp, 1);
+          check(off_tp1_d1.max_ctx == off0.max_ctx,
+                "PASS 58: 1-card subset of TP+EP startup_candidates uses 1x (non-replicated) KV");
+        }
       }
 
       // Host prefill workspace & zero-blob stream layer helpers

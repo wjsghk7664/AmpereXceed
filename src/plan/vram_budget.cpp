@@ -488,6 +488,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const DenseRqAuto exp_dense_rq = parse_dense_rq_env(env_dense_rq);
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
   const bool is_m5 = mb.hp.is_mistral5();
+  res.mistral5_mtp_active = (is_m5 && opts.mistral5_mtp_active);
   validate_arch_kv_mode(mb.hp.arch_kind, opts.explicit_kv_mode, "vram_budget");
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
   // Explicit RQ shares the exact predicate with engine_impl.cuh: allowed in Default non-invariant mode when not disabled.
@@ -543,26 +544,13 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.ctx = eff_ctx;
   const uint64_t tot_toks = static_cast<uint64_t>(eff_slots) * static_cast<uint64_t>(eff_ctx);
   const auto st_shape = state_shape(mb);
-  const int m5_extra_qsa = (is_m5 && opts.mistral5_mtp_active) ? 1 : 0;
-  res.mistral5_mtp_active = (m5_extra_qsa > 0);
+  const int m5_extra_qsa = res.mistral5_mtp_active ? 1 : 0;
   const bool tp_ep_cliff = multi && opts.tp_ep && n_stages >= 2;
   auto kv_tok_for_mode = [&](KvMode km_q) -> uint64_t {
     StateConfig kc_q;
     kc_q.set_kv(km_q);
     kc_q.extra_qsa_layers = m5_extra_qsa;
-    const StateBytes sb_q = state_bytes(st_shape, kc_q);
-    if (!tp_ep_cliff) return sb_q.kv_per_token;
-    const uint64_t K = static_cast<uint64_t>(n_stages);
-    const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, st_shape.kv_heads)));
-    const uint64_t q = static_cast<uint64_t>(st_shape.n_qsa + m5_extra_qsa);
-    const uint64_t ix_tok =
-        st_shape.ix_matches_kv_dtype
-            ? (q * static_cast<uint64_t>(st_shape.ix_dim) * (km_q == KvMode::F32 ? 4ULL : 2ULL))
-            : (kc_q.indexer == IndexerStore::PooledF32
-                   ? (q * static_cast<uint64_t>(st_shape.ix_dim) * 4 / static_cast<uint64_t>(std::max(1, st_shape.ix_ratio)))
-                   : (q * static_cast<uint64_t>(st_shape.ix_dim) * 2));
-    const uint64_t kv_only_tok = sb_q.kv_per_token > ix_tok ? (sb_q.kv_per_token - ix_tok) : 0ULL;
-    return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
+    return per_gpu_kv_bytes_per_token(st_shape, kc_q, tp_ep_cliff, n_stages);
   };
   vbi.kv_fp16_bytes = tot_toks * kv_tok_for_mode(KvMode::F16);
   vbi.kv_k16v8_bytes = tot_toks * kv_tok_for_mode(KvMode::K16V8);
@@ -801,14 +789,24 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              int cc_minor,
                                              const std::vector<int>& card_devs,
                                              std::optional<bool> prefer_en_vocab) {
-  if (cards.empty()) return {};
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() && resolve_mistral5_mtp_active(mf, mb, allow_dflash2, false, {}, true);
+  if (cards.empty()) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
     if (card.vram == 0) continue;
     min_vram = (min_vram == 0) ? card.vram : std::min(min_vram, card.vram);
     sum_vram += card.vram;
   }
-  if (min_vram == 0) return {};
+  if (min_vram == 0) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
@@ -830,8 +828,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   opts.allow_dflash2 =
       allow_dflash2 && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
       !sel.require_batch_invariance && !sel.verify;
-  opts.mistral5_mtp_active = mb.hp.is_mistral5() &&
-                             resolve_mistral5_mtp_active(mf, mb, allow_dflash2, false, {}, true);
+  opts.mistral5_mtp_active = m5_mtp_active;
   if (opts.allow_dflash2) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
         d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {

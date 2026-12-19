@@ -320,17 +320,29 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   const int64_t pf_ws_bytes =
       cli_in.prefill_ws_mb_opt.has_value() ? parse_cli_prefill_ws_mb_bytes(*cli_in.prefill_ws_mb_opt) : -1;
   const bool draft_allowed = parse_cli_draft_allowed(cli_in.no_drafter, cli_in.draft_opt);
-  if (cards.empty()) return {};
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() &&
+      resolve_mistral5_mtp_active(mf, mb, draft_allowed, cli_in.has_drafter_opt, cli_in.drafter_opt,
+                                  cli_in.allow_auto_drafter);
+  if (cards.empty()) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
     if (card.vram == 0) continue;
     min_vram = (min_vram == 0) ? card.vram : std::min(min_vram, card.vram);
     sum_vram += card.vram;
   }
-  if (min_vram == 0) return {};
+  if (min_vram == 0) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
-  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards);
+  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) || (mb.hp.is_mistral5() && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -351,10 +363,7 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.kv_explicit = rkv.is_explicit;
   opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
                        !sel.require_batch_invariance && !sel.verify;
-  opts.mistral5_mtp_active =
-      mb.hp.is_mistral5() &&
-      resolve_mistral5_mtp_active(mf, mb, draft_allowed, cli_in.has_drafter_opt, cli_in.drafter_opt,
-                                  cli_in.allow_auto_drafter);
+  opts.mistral5_mtp_active = m5_mtp_active;
   if (opts.allow_dflash2) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
         d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {

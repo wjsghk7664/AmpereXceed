@@ -1211,28 +1211,24 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
       kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt,
                                 fallback_mode);
   const KvMode km = (bi && bi->kv_mode.has_value()) ? *bi->kv_mode : resolve_cli_kv_mode(a, mode_str);
+  bool m5_mtp = false;
   if (m.mb) {
     in = plan::inputs_from_model(*m.mb, km);
-    plan::StateConfig kc;
-    kc.set_kv(km);
     if (m.mb->hp.is_mistral5()) {
-      bool m5_mtp = false;
       if (bi) {
         m5_mtp = bi->drafter;
       } else if (m.mf) {
-        const bool no_dr = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
+        const bool no_dr = a.has("no-drafter");
         const std::string ds = a.get("draft", "");
-        const bool has_dr = a.has("drafter") || a.has("mtp");
-        const std::string drs = a.has("drafter") ? a.get("drafter", "") : a.get("mtp", "");
+        const bool has_dr = a.has("drafter");
+        const std::string drs = a.get("drafter", "");
         m5_mtp = plan::resolve_mistral5_mtp_active(
             *m.mf, *m.mb,
             plan::parse_cli_draft_allowed(no_dr, a.has("draft") ? std::optional<std::string_view>(ds) : std::nullopt),
             has_dr, drs, !a.has("arm"));
       }
-      kc.extra_qsa_layers = m5_mtp ? 1 : 0;
     }
-    const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
-    if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
+    plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, bi ? bi->tp_ep : false);
     if (bi && bi->dense_rq_savings_bytes > 0) {
       in.dense = (in.dense > bi->dense_rq_savings_bytes) ? (in.dense - bi->dense_rq_savings_bytes) : 0ULL;
     }
@@ -1247,6 +1243,12 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
                                         g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
       }
+    }
+    if (m.mb) {
+      const bool eff_tp_ep =
+          (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
+          (m.mb->hp.is_mistral5() && in.cards.size() > 1);
+      plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
     in.ram_total = rp.cg_limit > 0 && rp.cg_limit < p->mem.total ? rp.cg_limit : p->mem.total;
@@ -1406,7 +1408,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           sc.ctx = ni.plan_in.ctx;
           sc.set_kv(km);
           sc.extra_qsa_layers = (cur_rt.m.mb->hp.is_mistral5() && backend->info().drafter) ? 1 : 0;
-          const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
+          const auto st_sh = plan::state_shape(*cur_rt.m.mb);
+          plan::StateBytes sb = plan::state_bytes(st_sh, sc);
+          if (ni.plan_in.tp_ep && ni.plan_in.cards.size() > 1) {
+            const uint64_t kv_tok = static_cast<uint64_t>(ni.plan_in.cards.size()) *
+                                    plan::per_gpu_kv_bytes_per_token(st_sh, sc, true, ni.plan_in.cards.size());
+            const uint64_t kv_pg = static_cast<uint64_t>(std::max(sc.kv_page, 1));
+            const uint64_t pages = (static_cast<uint64_t>(std::max(sc.ctx, 0)) + kv_pg - 1) / kv_pg;
+            const uint64_t kv_req = kv_tok * pages * kv_pg;
+            sb.per_request = (sb.per_request - sb.kv_per_request) + kv_req;
+            sb.kv_per_request = kv_req;
+            sb.kv_per_token = kv_tok;
+          }
           uint64_t vram = 0;
           for (const auto& c : ni.plan_in.cards) vram += c.vram;
           const uint64_t eff_dense = ni.plan_in.dense;
@@ -2344,11 +2357,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   cli_vp.no_prefill = a.get("no-prefill", "0") != "0";
   cli_vp.track_off = track_off_s;
   if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
-  cli_vp.no_drafter = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
+  cli_vp.no_drafter = a.has("no-drafter");
   if (a.has("draft")) cli_vp.draft_opt = draft_s;
-  const std::string mtp_drafter_s = a.has("drafter") ? drafter_s : a.get("mtp", "");
-  cli_vp.has_drafter_opt = a.has("drafter") || a.has("mtp");
-  cli_vp.drafter_opt = mtp_drafter_s;
+  cli_vp.has_drafter_opt = a.has("drafter");
+  cli_vp.drafter_opt = drafter_s;
   cli_vp.allow_auto_drafter = !a.has("arm");
   cli_vp.has_main_head_opt = a.has("main-head");
   cli_vp.main_head_opt = a.get("main-head", "0") != "0";
@@ -2364,6 +2376,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
       a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
+  bi.tp_ep =
+      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) || (m.mb->hp.is_mistral5() && plan_cards.size() > 1);
   if (m.mb->hp.is_mistral5()) {
     bi.drafter = mvp.mistral5_mtp_active;
     ni.mtp_found = mvp.mistral5_mtp_active;
@@ -2439,7 +2453,18 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   sc.ctx = ni.plan_in.ctx;
   sc.set_kv(km);
   sc.extra_qsa_layers = (m.mb->hp.is_mistral5() && mvp.mistral5_mtp_active) ? 1 : 0;
-  const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
+  const auto st_sh = plan::state_shape(*m.mb);
+  plan::StateBytes sb = plan::state_bytes(st_sh, sc);
+  if (ni.plan_in.tp_ep && ni.plan_in.cards.size() > 1) {
+    const uint64_t kv_tok = static_cast<uint64_t>(ni.plan_in.cards.size()) *
+                            plan::per_gpu_kv_bytes_per_token(st_sh, sc, true, ni.plan_in.cards.size());
+    const uint64_t kv_pg = static_cast<uint64_t>(std::max(sc.kv_page, 1));
+    const uint64_t pages = (static_cast<uint64_t>(std::max(sc.ctx, 0)) + kv_pg - 1) / kv_pg;
+    const uint64_t kv_req = kv_tok * pages * kv_pg;
+    sb.per_request = (sb.per_request - sb.kv_per_request) + kv_req;
+    sb.kv_per_request = kv_req;
+    sb.kv_per_token = kv_tok;
+  }
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;
   if (vram > ni.plan_in.dense) ni.max_requests = sb.max_requests((vram - ni.plan_in.dense) / 2);

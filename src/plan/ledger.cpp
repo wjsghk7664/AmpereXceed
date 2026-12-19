@@ -29,10 +29,27 @@ uint64_t eff_card_fixed(uint64_t per_card_fixed, uint64_t card_vram) {
   const uint64_t cap = std::max<uint64_t>(std::min<uint64_t>(384000000ull, card_vram / 3), card_vram / 4);
   return std::min<uint64_t>(per_card_fixed, cap);
 }
-uint64_t kv_size(const Inputs& in, int ctx) {
+uint64_t eff_kv_per_token(const Inputs& in, bool include_mtp) {
+  auto scale_tp_ep = [&](uint64_t total_tok, uint64_t ix_tok) -> uint64_t {
+    if (!in.tp_ep || in.cards.size() <= 1 || total_tok == 0) return total_tok;
+    const uint64_t K = static_cast<uint64_t>(in.cards.size());
+    const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, in.kv_heads)));
+    const uint64_t clamped_ix = std::min(ix_tok, total_tok);
+    const uint64_t kv_only = total_tok - clamped_ix;
+    const uint64_t per_gpu = (kv_only + kv_div - 1) / kv_div + clamped_ix;
+    return K * per_gpu;
+  };
+  uint64_t tok = scale_tp_ep(in.kv_bytes_per_token, in.kv_ix_bytes_per_token);
+  if (include_mtp && in.mtp_kv_bytes_per_token > 0) {
+    tok += scale_tp_ep(in.mtp_kv_bytes_per_token, in.mtp_kv_ix_bytes_per_token);
+  }
+  return tok;
+}
+
+uint64_t kv_size(const Inputs& in, int ctx, bool include_mtp = true) {
   const uint64_t page = static_cast<uint64_t>(std::max(in.kv_page, 1));
   const uint64_t pages = (static_cast<uint64_t>(std::max(ctx, 0)) + page - 1) / page;
-  return in.kv_bytes_per_token * pages * page * static_cast<uint64_t>(std::max(in.requests, 1));
+  return eff_kv_per_token(in, include_mtp) * pages * page * static_cast<uint64_t>(std::max(in.requests, 1));
 }
 
 double interp(const std::vector<std::pair<double, double>>& c, double f) {
@@ -246,8 +263,11 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   kc.kv_v_bytes = kv_v_bytes;
   kc.n_used = hp.n_expert_used;
   kc.n_expert = hp.n_expert;
-  const StateBytes sb = state_bytes(state_shape(mb), kc);
+  const StateShape ss = state_shape(mb);
+  const StateBytes sb = state_bytes(ss, kc);
   in.kv_bytes_per_token = sb.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc), sb.kv_per_token);
+  in.kv_heads = ss.kv_heads;
   in.kv_page = kc.kv_page;
   in.state_bytes = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
   in.hit_curve = default_hit_curve();
@@ -261,8 +281,11 @@ Inputs inputs_from_model(const model::ModelBinding& mb, KvMode kv_mode) {
   kc.set_kv(kv_mode);
   kc.n_used = mb.hp.n_expert_used;
   kc.n_expert = mb.hp.n_expert;
-  const StateBytes sb = state_bytes(state_shape(mb), kc);
+  const StateShape ss = state_shape(mb);
+  const StateBytes sb = state_bytes(ss, kc);
   in.kv_bytes_per_token = sb.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc), sb.kv_per_token);
+  in.kv_heads = ss.kv_heads;
   return in;
 }
 
@@ -473,7 +496,8 @@ Result compute(const Inputs& in) {
 Evaluation evaluate(const Inputs& in, const Candidate& c) {
   Evaluation e;
   const uint64_t req = static_cast<uint64_t>(std::max(in.requests, 1));
-  const uint64_t kv = kv_size(in, c.kv_ctx > 0 ? c.kv_ctx : in.ctx);
+  const bool include_mtp_kv = (c.mtp != MtpMode::Off);
+  const uint64_t kv = kv_size(in, c.kv_ctx > 0 ? c.kv_ctx : in.ctx, include_mtp_kv);
   const uint64_t mtp = c.mtp == MtpMode::Body ? in.mtp_bytes : c.mtp == MtpMode::HeadOnly ? in.mtp_head_bytes : 0;
   uint64_t fixed_sum = 0;
   bool any_integrated = false;
@@ -676,11 +700,15 @@ std::vector<StartupCandidate> startup_candidates(const Inputs& in, const BranchI
       empty.mtp = variant == 2 ? MtpMode::Off : MtpMode::Body;
       empty.kv_ctx = 1;
       const Evaluation minimal = evaluate(sub, empty);
-      const uint64_t each_token = sub.kv_bytes_per_token * static_cast<uint64_t>(sub.requests);
+      const uint64_t each_token =
+          eff_kv_per_token(sub, empty.mtp != MtpMode::Off) * static_cast<uint64_t>(sub.requests);
       const uint64_t page = static_cast<uint64_t>(sub.kv_page);
       const uint64_t held = minimal.vram_need - each_token * page;
       const uint64_t free = minimal.vram_have > held ? minimal.vram_have - held : 0;
-      const uint64_t cap = std::min<uint64_t>((free / each_token / page) * page, static_cast<uint64_t>(std::numeric_limits<int>::max()));
+      const uint64_t cap =
+          each_token > 0
+              ? std::min<uint64_t>((free / each_token / page) * page, static_cast<uint64_t>(std::numeric_limits<int>::max()))
+              : static_cast<uint64_t>(std::numeric_limits<int>::max());
       const int limit = static_cast<int>(cap);
       const int ctx = std::min(sub.ctx, limit);
       if (ctx < 1) {
@@ -695,7 +723,11 @@ std::vector<StartupCandidate> startup_candidates(const Inputs& in, const BranchI
       }
       Inputs bounded = sub;
       bounded.ctx = ctx;
-      if (variant == 2) bounded.mtp_bytes = 0;
+      if (variant == 2) {
+        bounded.mtp_bytes = 0;
+        bounded.mtp_kv_bytes_per_token = 0;
+        bounded.mtp_kv_ix_bytes_per_token = 0;
+      }
       const auto reference = candidates(bounded);
       Candidate c = reference[variant == 1 ? 1u : 0u];
       c.mtp = empty.mtp;
@@ -770,6 +802,8 @@ std::vector<Candidate> candidates(const Inputs& in) {
   Inputs in_nomtp = in;
   in_nomtp.mtp_bytes = 0;
   in_nomtp.mtp_head_bytes = 0;
+  in_nomtp.mtp_kv_bytes_per_token = 0;
+  in_nomtp.mtp_kv_ix_bytes_per_token = 0;
   const Result r_nomtp = compute(in_nomtp);
   Candidate c;  // recompute whole budget with drafter disabled so VRAM deficits and APU unified RAM stay consistent
   c.name = "MTP off";
@@ -801,7 +835,7 @@ void print(const Inputs& in, const Result& r) {
   for (const auto& c : in.cards) std::printf(" [%s %.1f GB]", c.label.c_str(), gb(c.vram));
   std::printf("   RAM %.1f GB (reserve %.1f GB [assumption])   context %d\n", gb(in.ram_total), gb(in.ram_reserved), in.ctx);
   std::printf("  one-time VRAM %.2f GB = dense %.2f + MTP %.2f + KV %.2f (%.1f KB/token) + GDN state %.3f + extra workspace %.3f\n", gb(r.one_time),
-              gb(in.dense), gb(in.mtp_bytes), gb(r.kv), static_cast<double>(in.kv_bytes_per_token) / 1e3, gb(in.state_bytes), gb(in.workspace_bytes));
+              gb(in.dense), gb(in.mtp_bytes), gb(r.kv), static_cast<double>(eff_kv_per_token(in, true)) / 1e3, gb(in.state_bytes), gb(in.workspace_bytes));
   std::printf("  fixed per card %.2f GB [assumption]; token_embd %.2f GB kept in RAM\n", gb(in.per_card_fixed), gb(in.token_embd));
   std::printf("  routed experts %.2f GB: VRAM %.2f (%.1f %%) / RAM %.2f / SSD %.2f   PLE %.2f GB: RAM %.2f / SSD %.2f\n",
               gb(in.routed_expert), gb(r.expert_vram), 100 * r.vram_fraction, gb(r.expert_ram), gb(r.expert_ssd),

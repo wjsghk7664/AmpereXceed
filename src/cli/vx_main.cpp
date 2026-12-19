@@ -508,10 +508,10 @@ int cmd_plan(const Args& a) {
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, kv_cli_set);
   vx::KvMode km = rkv.mode;
   plan::validate_arch_kv_mode(mb.hp.arch_kind, km, "vx plan");
-  const bool plan_no_drafter = a.has("no-drafter") || a.has("no-mtp") || a.has("no-spec");
+  const bool plan_no_drafter = a.has("no-drafter");
   const std::string plan_draft_s = a.get("draft", "");
-  const bool plan_has_drafter = a.has("drafter") || a.has("mtp");
-  const std::string plan_drafter_s = a.has("drafter") ? a.get("drafter", "") : a.get("mtp", "");
+  const bool plan_has_drafter = a.has("drafter");
+  const std::string plan_drafter_s = a.get("drafter", "");
   const bool m5_mtp_active =
       mb.hp.is_mistral5() &&
       plan::resolve_mistral5_mtp_active(
@@ -520,13 +520,7 @@ int cmd_plan(const Args& a) {
                                         a.has("draft") ? std::optional<std::string_view>(plan_draft_s) : std::nullopt),
           plan_has_drafter, plan_drafter_s, !a.has("arm"));
   auto in = plan::inputs_from_model(mb, km);
-  {
-    plan::StateConfig kc;
-    kc.set_kv(km);
-    kc.extra_qsa_layers = m5_mtp_active ? 1 : 0;
-    const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
-    if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
-  }
+  plan::set_ledger_kv_policy(in, mb, km, m5_mtp_active, /*tp_ep=*/false);
   if (a.has("ctx") && a.has("max-context")) {
     const int c1 = parse_strict_int(a.get("ctx"), "--ctx");
     const int c2 = parse_strict_int(a.get("max-context"), "--max-context");
@@ -670,20 +664,18 @@ int cmd_plan(const Args& a) {
         a.has("lang-guard") ? std::optional<std::string_view>(lg_s) : std::nullopt,
         a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
     const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
+    const bool plan_tp_ep =
+        plan::resolve_cli_parallel_is_tp_ep(par_s, in.cards.size()) || (mb.hp.is_mistral5() && in.cards.size() > 1);
     if (mvp.total_dense_rq_savings > 0) {
       in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
     }
     if (mvp.active && mvp.plan.max_rung_applied > 0) {
       if (!mvp.kv_explicit && mvp.plan.kv_mode != km) {
         km = mvp.plan.kv_mode;
-        plan::StateConfig kc_new;
-        kc_new.set_kv(km);
-        kc_new.extra_qsa_layers = mvp.mistral5_mtp_active ? 1 : 0;
-        const plan::StateBytes sb_new = plan::state_bytes(plan::state_shape(mb), kc_new);
-        if (sb_new.kv_per_token > 0) in.kv_bytes_per_token = sb_new.kv_per_token;
       }
       std::printf("plan: [VRAM-PLAN] %s\n", mvp.plan.summary.c_str());
     }
+    plan::set_ledger_kv_policy(in, mb, km, mvp.mistral5_mtp_active, plan_tp_ep);
   }
   const auto r = plan::compute(in);
   plan::print(in, r);

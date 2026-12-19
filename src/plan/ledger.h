@@ -24,8 +24,13 @@ struct Inputs {
   uint64_t dense = 0, routed_expert = 0, ple_table = 0, token_embd = 0;
   double expert_avg = 0;            // bytes of one expert (gate+up+down, or up+down for ungated MoE)
   int n_layer = 0, n_moe_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
-  uint64_t kv_bytes_per_token = 0;  // fp16 KV + indexer keys, from ledger v2 (state_bytes below)
-  uint64_t state_bytes = 0;         // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
+  uint64_t kv_bytes_per_token = 0;         // base single-copy KV + indexer keys per token (excl. MTP extra KV)
+  uint64_t kv_ix_bytes_per_token = 0;      // replicated indexer portion of kv_bytes_per_token (for TP+EP scaling)
+  uint64_t mtp_kv_bytes_per_token = 0;     // additional per-token KV + indexer keys when MTP is enabled (e.g. Mistral 5 +1 MQA layer)
+  uint64_t mtp_kv_ix_bytes_per_token = 0;  // replicated indexer portion of mtp_kv_bytes_per_token (for TP+EP scaling)
+  int kv_heads = 0;                        // KV heads per QSA/MQA layer (for TP+EP KV sharding vs replication)
+  bool tp_ep = false;                      // true when multi-GPU cards run TP+EP (replicates indexer & unsharded MQA KV per card)
+  uint64_t state_bytes = 0;                // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
   int requests = 1;                 // concurrent requests the KV and state are counted for
   // machine
   std::vector<Card> cards;
@@ -231,6 +236,57 @@ struct StateBytes {
   int max_requests(uint64_t budget) const;
 };
 StateBytes state_bytes(const StateShape& s, const StateConfig& c);
+
+// Indexer bytes per token matching state_bytes() (used by both per-GPU VRAM planner and multi-GPU TP+EP ledger).
+inline uint64_t state_indexer_bytes_per_token(const StateShape& s, const StateConfig& c) {
+  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0) + std::max(c.extra_qsa_layers, 0));
+  const uint64_t ix_ratio = static_cast<uint64_t>(std::max(s.ix_ratio, 1));
+  if (s.ix_matches_kv_dtype) {
+    const uint64_t ix_eb =
+        ((c.kv_mode.has_value() && *c.kv_mode == KvMode::F32) || (!c.kv_mode.has_value() && c.kv_k_bytes >= 4)) ? 4ULL : 2ULL;
+    return q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * ix_eb;
+  }
+  return c.indexer == IndexerStore::PooledF32 ? (q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio)
+                                              : (q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2);
+}
+
+// Per-GPU KV + indexer bytes per token across `n_gpus` GPUs (PP: 1x; TP+EP: KV sharded across min(K, kv_heads), indexer replicated).
+inline uint64_t per_gpu_kv_bytes_per_token(const StateShape& s, const StateConfig& c,
+                                           bool tp_ep, size_t n_gpus) {
+  const StateBytes sb = state_bytes(s, c);
+  if (!tp_ep || n_gpus <= 1) return sb.kv_per_token;
+  const uint64_t K = static_cast<uint64_t>(n_gpus);
+  const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, s.kv_heads)));
+  const uint64_t ix_tok = std::min(state_indexer_bytes_per_token(s, c), sb.kv_per_token);
+  const uint64_t kv_only_tok = sb.kv_per_token - ix_tok;
+  return (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
+}
+
+// Populate base KV, separate MTP extra KV (excluded by MTP-off candidates), indexer share, and TP+EP flag on Ledger Inputs.
+inline void set_ledger_kv_policy(Inputs& in, const model::ModelBinding& mb, KvMode km,
+                                 bool mistral5_mtp_active, bool tp_ep) {
+  const StateShape ss = state_shape(mb);
+  StateConfig kc_base;
+  kc_base.set_kv(km);
+  const StateBytes sb_base = state_bytes(ss, kc_base);
+  in.kv_bytes_per_token = sb_base.kv_per_token;
+  in.kv_ix_bytes_per_token = std::min(state_indexer_bytes_per_token(ss, kc_base), sb_base.kv_per_token);
+  in.kv_heads = ss.kv_heads;
+  in.tp_ep = tp_ep;
+  if (mb.hp.is_mistral5() && mistral5_mtp_active) {
+    StateConfig kc_mtp = kc_base;
+    kc_mtp.extra_qsa_layers = 1;
+    const StateBytes sb_mtp = state_bytes(ss, kc_mtp);
+    const uint64_t ix_mtp = std::min(state_indexer_bytes_per_token(ss, kc_mtp), sb_mtp.kv_per_token);
+    in.mtp_kv_bytes_per_token =
+        sb_mtp.kv_per_token > sb_base.kv_per_token ? (sb_mtp.kv_per_token - sb_base.kv_per_token) : 0ULL;
+    in.mtp_kv_ix_bytes_per_token =
+        ix_mtp > in.kv_ix_bytes_per_token ? (ix_mtp - in.kv_ix_bytes_per_token) : 0ULL;
+  } else {
+    in.mtp_kv_bytes_per_token = 0ULL;
+    in.mtp_kv_ix_bytes_per_token = 0ULL;
+  }
+}
 
 // Prefill workspace model (StateConfig::prefill_workspace):
 //   buffers * largest non-resident expert range of a single layer (~1.14-1.18 GB at long chunks, less at short ones)

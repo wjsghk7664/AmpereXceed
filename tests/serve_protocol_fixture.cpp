@@ -4159,7 +4159,183 @@ void test_mistral5_tekken_and_serve_protocol() {
           {"temperature", 0},
       }.dump());
       check(res_q.reply.status == 400, "non-Mistral dialect rejects strict:true under tool_choice=auto with 400");
+
+      // Qwen4 strict required streaming must hold back deltas until complete call (no partial tool_calls on truncation)
+      {
+        auto q_trunc = qtok.encode("<tool_call><function=fn><parameter=x>42", true);
+        q_trunc.push_back(qtok.data().eos);
+        qbackend.set_script(q_trunc);
+        auto rq_ns = qapi.chat(json{
+            {"model", "qwen4-test"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(rq_ns.reply.status == 200, "qwen4 strict required truncated non-stream returns 200");
+        const json jq_ns = json::parse(rq_ns.reply.body);
+        check(!jq_ns["choices"][0]["message"].contains("tool_calls"),
+              "qwen4 strict required truncated non-stream omits incomplete tool_calls");
+
+        qbackend.set_script(q_trunc);
+        auto rq_st = qapi.chat(json{
+            {"model", "qwen4-test"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"stream", true},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(rq_st.stream != nullptr, "qwen4 strict required truncated stream opens");
+        bool q_saw_tc = false;
+        std::string q_fin;
+        for (;;) {
+          std::string ev;
+          bool to = false;
+          if (!rq_st.stream->pop(ev, 5000, to)) break;
+          if (ev == "[DONE]") break;
+          const json cj = json::parse(ev);
+          const json& ch = cj["choices"][0];
+          if (ch["delta"].contains("tool_calls")) q_saw_tc = true;
+          if (!ch["finish_reason"].is_null()) q_fin = ch["finish_reason"].get<std::string>();
+        }
+        check(!q_saw_tc && q_fin != "tool_calls",
+              "qwen4 strict required truncated stream emits zero partial tool_calls deltas");
+
+        auto q_ok = qtok.encode("<tool_call><function=fn><parameter=x>42</parameter></function></tool_call>", true);
+        q_ok.push_back(qtok.data().eos);
+        qbackend.set_script(q_ok);
+        auto rq_ok = qapi.chat(json{
+            {"model", "qwen4-test"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"stream", true},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(rq_ok.stream != nullptr, "qwen4 strict required complete stream opens");
+        std::string q_args, q_ok_fin;
+        for (;;) {
+          std::string ev;
+          bool to = false;
+          if (!rq_ok.stream->pop(ev, 5000, to)) break;
+          if (ev == "[DONE]") break;
+          const json cj = json::parse(ev);
+          const json& ch = cj["choices"][0];
+          if (ch["delta"].contains("tool_calls")) {
+            for (const auto& tcd : ch["delta"]["tool_calls"]) {
+              if (tcd.contains("function") && tcd["function"].contains("arguments"))
+                q_args += tcd["function"]["arguments"].get<std::string>();
+            }
+          }
+          if (!ch["finish_reason"].is_null()) q_ok_fin = ch["finish_reason"].get<std::string>();
+        }
+        check(q_args == "{\"x\":42}" && q_ok_fin == "tool_calls",
+              "qwen4 strict required complete stream emits full arguments and finish_reason=tool_calls");
+      }
       qsched.stop();
+
+      // Selecting a non-strict function B when sibling A is strict:true must allow stop sequences (no false 400)
+      {
+        const json mixed_tools = json::array({
+            strict_tools[0],
+            json{{"type", "function"},
+                 {"function",
+                  {{"name", "fn_non_strict"},
+                   {"strict", false},
+                   {"parameters", {{"type", "object"}, {"properties", {{"y", {{"type", "string"}}}}}}}}}},
+        });
+        auto seq_b = tok.encode("[TOOL_CALLS]fn_non_strict[ARGS]{\"y\":\"ok\"}", true);
+        seq_b.push_back(tok.data().eos);
+        backend.inner.set_script(seq_b);
+        auto res_b = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", mixed_tools},
+            {"tool_choice", {{"type", "function"}, {"function", {{"name", "fn_non_strict"}}}}},
+            {"stop", json::array({"END"})},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_b.reply.status == 200,
+              "selecting non-strict function B with stop sequence succeeds even when sibling A is strict:true");
+
+        auto res_a = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", mixed_tools},
+            {"tool_choice", {{"type", "function"}, {"function", {{"name", "fn"}}}}},
+            {"stop", json::array({"END"})},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_a.reply.status == 400,
+              "selecting strict function A with stop sequence is still rejected with 400");
+      }
+
+      // Prefilled [THINK] + strict tool_choice="required": multi-token ASCII "[/THINK][TOOL_CALLS]..." must NOT exit reasoning
+      {
+        static constexpr const char* kPrefillThinkTmpl =
+            "{{- bos_token }}"
+            "{% for message in messages %}"
+            "{% if message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+            "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+            "{% endif %}"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}[THINK]{% endif %}";
+        vx::serve::Tokenizer ptok(make_mistral_test_vocab("tekken-num3", kPrefillThinkTmpl, true));
+        vx::serve::ChatTemplate ptmpl(kPrefillThinkTmpl, "<s>", "</s>");
+        auto ptrie = make_trie(ptok);
+        ScriptedBackend pbackend(ptok.n_vocab(), ptok.data().eos);
+        vx::serve::SchedConfig psc;
+        psc.park_slots = 0;
+        psc.max_snapshots = 0;
+        vx::serve::Scheduler psched(pbackend, psc);
+        vx::serve::ApiConfig pac;
+        pac.model_id = "mistral5-think";
+        pac.thinking_default = true;
+        pac.reuse = false;
+        vx::serve::Api papi(psched, ptok, &ptmpl, ptrie, pac);
+
+        // Multi-token ASCII (parse_special=false) does NOT trigger think_end token ID -> stays in reasoning, zero tool_calls
+        auto bad_seq = ptok.encode("[/THINK][TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}", /*parse_special=*/false);
+        bad_seq.push_back(ptok.data().eos);
+        pbackend.set_script(bad_seq);
+        auto res_spoof = papi.chat(json{
+            {"model", "mistral5-think"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"temperature", 0},
+        }.dump());
+        check(res_spoof.reply.status == 200, "prefilled [THINK] strict required ASCII spoof returns 200");
+        const json jsp = json::parse(res_spoof.reply.body);
+        check(!jsp["choices"][0]["message"].contains("tool_calls") &&
+                  jsp["choices"][0]["finish_reason"] != "tool_calls",
+              "prefilled [THINK] strict required ignores multi-token ASCII [/THINK] and registers zero tool_calls");
+
+        // Real single control token [/THINK] triggers grammar + reasoning end -> valid strict tool call emitted
+        auto good_seq = ptok.encode("thought[/THINK][TOOL_CALLS]fn[ARGS]{\"x\":42}", /*parse_special=*/true);
+        good_seq.push_back(ptok.data().eos);
+        pbackend.set_script(good_seq);
+        auto res_ok_th = papi.chat(json{
+            {"model", "mistral5-think"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"temperature", 0},
+        }.dump());
+        check(res_ok_th.reply.status == 200, "prefilled [THINK] strict required real [/THINK] token returns 200");
+        const json jok = json::parse(res_ok_th.reply.body);
+        check(jok["choices"][0]["message"]["reasoning_content"] == "thought" &&
+                  jok["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}" &&
+                  jok["choices"][0]["finish_reason"] == "tool_calls",
+              "prefilled [THINK] strict required real [/THINK] token parses reasoning + schema-valid tool_calls");
+        psched.stop();
+      }
     }
   }
 

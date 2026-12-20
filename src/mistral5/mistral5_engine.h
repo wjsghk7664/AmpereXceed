@@ -43,6 +43,7 @@ struct Mistral5Config {
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
+  std::vector<int32_t> draft_vocab_ids;  // optional priority-ordered vocab shortlist for Q4 draft lm_head
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading
   bool exact_mode = false;          // FP32 KV, FP32 FITQ/Q8_0 dequant, FP32 AllReduce, sequential GDP
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
@@ -286,6 +287,7 @@ class Mistral5Engine {
   // Native mistral5_mtp speculative drafting + batched target verification + exact rollback.
   bool can_draft(int slot) const;
   int max_verify_chains() const;
+  int max_verify_chain_len() const;
   void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,

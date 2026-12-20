@@ -777,9 +777,8 @@ struct RankCtx {
     int32_t* d_ids = nullptr;     // [V_draft] global IDs in [v0, v0 + V_l), or -1 for empty tail slots
     int32_t* h_sync_ids = nullptr;// [V_dyn_cap] pinned host staging buffer for async per-slot tail sync
     std::vector<uint8_t> in_base; // [V_l] 1 iff global id (v0 + loc) is in static shortlist [0..V_base)
-    std::vector<std::vector<int32_t>> slot_dyn; // [max_requests] per-slot isolated out-of-base IDs (<= V_dyn_cap)
-    std::vector<int> slot_dyn_cursor;           // [max_requests] FIFO ring cursor when slot_dyn[s] reaches V_dyn_cap
-    std::vector<uint8_t> slot_dyn_dirty;        // [max_requests] 1 if FIFO wrapped or restored -> full slot resync
+    std::vector<DraftDynRing> slot_dyn;   // [max_requests] per-slot isolated out-of-base FIFO ring (<= V_dyn_cap)
+    std::vector<uint8_t> slot_dyn_dirty;  // [max_requests] 1 if FIFO wrapped or restored -> full slot resync
   } draft_lm;
   MtpWeights mtp;
 
@@ -963,7 +962,7 @@ struct HostSnapshot {
   std::vector<uint8_t> mtp_kv_k_scale;
   std::vector<uint8_t> mtp_kv_v_scale;
   std::vector<uint8_t> mtp_idx_k;
-  std::vector<std::vector<int32_t>> draft_dyn_ids;
+  std::vector<DraftDynRing> draft_dyn;
 };
 
 constexpr int kLl8MaxRows = 16;
@@ -1944,7 +1943,6 @@ struct Mistral5Engine::Impl {
     Rk.draft_lm.owner_synced_len = 0;
     Rk.draft_lm.in_base.clear();
     Rk.draft_lm.slot_dyn.clear();
-    Rk.draft_lm.slot_dyn_cursor.clear();
     Rk.draft_lm.slot_dyn_dirty.clear();
     free_dev(reinterpret_cast<void*&>(Rk.mtp.norm_e));
     free_dev(reinterpret_cast<void*&>(Rk.mtp.norm_h));
@@ -3196,8 +3194,7 @@ struct Mistral5Engine::Impl {
         for (int32_t gid : local_ids) {
           Rk.draft_lm.in_base[static_cast<size_t>(gid - Rk.v0)] = 1u;
         }
-        Rk.draft_lm.slot_dyn.assign(static_cast<size_t>(cfg.max_requests), {});
-        Rk.draft_lm.slot_dyn_cursor.assign(static_cast<size_t>(cfg.max_requests), 0);
+        Rk.draft_lm.slot_dyn.assign(static_cast<size_t>(cfg.max_requests), DraftDynRing{});
         Rk.draft_lm.slot_dyn_dirty.assign(static_cast<size_t>(cfg.max_requests), 0u);
         local_ids.resize(static_cast<size_t>(Rk.draft_lm.V_draft), -1);
         if (Rk.draft_lm.V_draft > 0) {
@@ -7255,7 +7252,6 @@ struct Mistral5Engine::Impl {
       auto& dl = Rk.draft_lm;
       if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
       dl.slot_dyn[static_cast<size_t>(slot)].clear();
-      dl.slot_dyn_cursor[static_cast<size_t>(slot)] = 0;
       dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 0u;
       if (dl.owner_slot == slot) {
         clear_draft_lm_dyn_tail(Rk);
@@ -7269,20 +7265,8 @@ struct Mistral5Engine::Impl {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       auto& dl = Rk.draft_lm;
       if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
-      auto& sd = dl.slot_dyn[static_cast<size_t>(slot)];
-      int& cur = dl.slot_dyn_cursor[static_cast<size_t>(slot)];
-      for (size_t i = 0; i < n; ++i) {
-        const int32_t gid = toks[i];
-        if (gid < Rk.v0 || gid >= Rk.v0 + Rk.V_l) continue;
-        if (dl.in_base[static_cast<size_t>(gid - Rk.v0)]) continue;
-        if (std::find(sd.begin(), sd.end(), gid) != sd.end()) continue;
-        if (static_cast<int>(sd.size()) < dl.V_dyn_cap) {
-          sd.push_back(gid);
-        } else {
-          sd[static_cast<size_t>(cur)] = gid;
-          cur = (cur + 1) % dl.V_dyn_cap;
-          dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 1u;
-        }
+      if (dl.slot_dyn[static_cast<size_t>(slot)].record(toks, n, Rk.v0, Rk.V_l, dl.in_base, dl.V_dyn_cap)) {
+        dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 1u;
       }
     }
   }
@@ -7308,7 +7292,7 @@ struct Mistral5Engine::Impl {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       auto& dl = Rk.draft_lm;
       if (dl.V_dyn_cap <= 0 || !dl.d_ids || !dl.d_q4 || !dl.d_sblk) continue;
-      const auto& sd = dl.slot_dyn[static_cast<size_t>(single_slot)];
+      const auto& sd = dl.slot_dyn[static_cast<size_t>(single_slot)].ids;
       const int cur_len = static_cast<int>(sd.size());
       if (dl.owner_slot == single_slot && !dl.slot_dyn_dirty[static_cast<size_t>(single_slot)]) {
         if (dl.owner_synced_len == cur_len) continue;  // 0-us steady state!
@@ -8522,13 +8506,13 @@ struct Mistral5Engine::Impl {
     hs.has_h_final = sm.has_h_final;
     hs.gdp_S.resize(static_cast<size_t>(W));
     hs.gdp_conv.resize(static_cast<size_t>(W));
-    hs.draft_dyn_ids.resize(static_cast<size_t>(W));
+    hs.draft_dyn.resize(static_cast<size_t>(W));
     const size_t idx_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
 
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       if (draft_lm_enabled && static_cast<size_t>(slot) < Rk.draft_lm.slot_dyn.size()) {
-        hs.draft_dyn_ids[static_cast<size_t>(r)] = Rk.draft_lm.slot_dyn[static_cast<size_t>(slot)];
+        hs.draft_dyn[static_cast<size_t>(r)] = Rk.draft_lm.slot_dyn[static_cast<size_t>(slot)];
       }
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaStreamSynchronize(Rk.stream));
@@ -8697,12 +8681,13 @@ struct Mistral5Engine::Impl {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         auto& dl = Rk.draft_lm;
         if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
-        if (static_cast<size_t>(r) < hs.draft_dyn_ids.size()) {
-          dl.slot_dyn[static_cast<size_t>(slot)] = hs.draft_dyn_ids[static_cast<size_t>(r)];
+        if (static_cast<size_t>(r) < hs.draft_dyn.size()) {
+          dl.slot_dyn[static_cast<size_t>(slot)] = hs.draft_dyn[static_cast<size_t>(r)];
+          int& cur = dl.slot_dyn[static_cast<size_t>(slot)].cursor;
+          if (cur < 0 || cur >= dl.V_dyn_cap) cur = 0;
         } else {
           dl.slot_dyn[static_cast<size_t>(slot)].clear();
         }
-        dl.slot_dyn_cursor[static_cast<size_t>(slot)] = 0;
         dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 1u;
         if (dl.owner_slot == slot) clear_draft_lm_dyn_tail(Rk);
       }

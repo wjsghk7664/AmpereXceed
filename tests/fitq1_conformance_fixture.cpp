@@ -15,6 +15,7 @@
 #include "core/sha256.h"
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
+#include "mistral5/mistral5_engine.h"
 #include "mistral5/mistral5_fitq1_cpu.h"
 #include "serve/chat_template.h"
 #include "serve/tokenizer.h"
@@ -644,6 +645,28 @@ void test_tekken_tokenizer() {
           "decode_token_bytes recovers raw UTF-8 for multi-syllable Hangul");
     check(vx::serve::decode_token_bytes("</s>", vx::serve::kTokControl) == "</s>",
           "decode_token_bytes preserves control tokens verbatim");
+  }
+
+  // Regression check: DraftDynRing snapshot/restore preserves FIFO cursor after wraparound
+  {
+    constexpr int kCap = 2048;
+    std::vector<uint8_t> in_base(80000u, 0u);
+    for (size_t i = 0; i < 65536u; ++i) in_base[i] = 1u;
+    vx::mistral5::DraftDynRing live;
+    std::vector<int32_t> init_toks(static_cast<size_t>(kCap + 1));
+    for (int i = 0; i < kCap + 1; ++i) init_toks[static_cast<size_t>(i)] = 70000 + i;
+    const bool wrapped = live.record(init_toks.data(), init_toks.size(), 0, 80000, in_base, kCap);
+    check(wrapped && live.cursor == 1 && static_cast<int>(live.ids.size()) == kCap && live.ids[0] == 70000 + kCap,
+          "DraftDynRing wraps FIFO slot 0 and advances cursor to 1");
+    // Snapshot & restore must preserve both ids and cursor so subsequent inserts evict slot 1 identically
+    const vx::mistral5::DraftDynRing snap = live;
+    vx::mistral5::DraftDynRing restored = snap;
+    const int32_t next_tok = 70000 + kCap + 1;
+    check(live.record(&next_tok, 1, 0, 80000, in_base, kCap), "live ring wraps at slot 1");
+    check(restored.record(&next_tok, 1, 0, 80000, in_base, kCap), "restored ring wraps at slot 1");
+    check(live.cursor == 2 && restored.cursor == 2, "restored ring cursor matches live cursor");
+    check(live.ids == restored.ids && restored.ids[0] == 70000 + kCap && restored.ids[1] == next_tok,
+          "restored DraftDynRing matches continuous execution FIFO eviction order");
   }
 
   // Optional real tekken.json round-trip test when VX_FITQ1_TEKKEN_PATH is set

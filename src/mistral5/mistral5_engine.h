@@ -58,6 +58,38 @@ struct TopKRow {
   std::vector<float> vals;
 };
 
+// Per-slot isolated FIFO ring for out-of-shortlist Q4 draft LM tail candidates (snapshot/restore preserves cursor).
+struct DraftDynRing {
+  std::vector<int32_t> ids;
+  int cursor = 0;
+
+  void clear() {
+    ids.clear();
+    cursor = 0;
+  }
+
+  bool record(const int32_t* toks, size_t n, int v0, int V_l,
+              const std::vector<uint8_t>& in_base, int cap) {
+    if (!toks || n == 0 || cap <= 0) return false;
+    bool wrapped = false;
+    for (size_t i = 0; i < n; ++i) {
+      const int32_t gid = toks[i];
+      if (gid < v0 || gid >= v0 + V_l) continue;
+      if (static_cast<size_t>(gid - v0) < in_base.size() && in_base[static_cast<size_t>(gid - v0)]) continue;
+      if (std::find(ids.begin(), ids.end(), gid) != ids.end()) continue;
+      if (static_cast<int>(ids.size()) < cap) {
+        ids.push_back(gid);
+      } else {
+        const int idx = (cursor >= 0 && cursor < cap) ? cursor : 0;
+        ids[static_cast<size_t>(idx)] = gid;
+        cursor = (idx + 1) % cap;
+        wrapped = true;
+      }
+    }
+    return wrapped;
+  }
+};
+
 // Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
 // used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
 struct LogitShapeRow {

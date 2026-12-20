@@ -5837,7 +5837,8 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
                           int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits,
-                          const void* kv_k_scale_pool, const void* kv_v_scale_pool) {
+                          const void* kv_k_scale_pool, const void* kv_v_scale_pool,
+                          size_t split_scratch_slots) {
   if (Q_l > 32) {
     fail("mistral5: unsupported local MQA head count Q_l={} (max 32)", Q_l);
   }
@@ -5848,8 +5849,15 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
     fail("mistral5: launch_m5_mqa_decode missing scale pool for kv_mode={}", kv_mode_name(kv_mode));
   }
   const int eff_max = (sparse_idx && max_kv_len > topk) ? topk : max_kv_len;
-  const int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
-                                          : std::clamp((eff_max + 255) / 256, 1, 16);
+  int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
+                                    : std::clamp((eff_max + 255) / 256, 1, 16);
+  if (split_scratch_slots > 0) {
+    if (static_cast<size_t>(R) > split_scratch_slots) {
+      fail("mistral5: launch_m5_mqa_decode R={} exceeds split_scratch_slots={}", R, split_scratch_slots);
+    }
+    const int max_sp = static_cast<int>(std::min<size_t>(16ULL, split_scratch_slots / static_cast<size_t>(R)));
+    if (n_splits > max_sp) n_splits = std::max(1, max_sp);
+  }
   const dim3 sp_grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
   m5_mqa_decode_split_kernel<<<sp_grid, Q_l * 32, 0, s>>>(
       q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, sparse_idx, topk,

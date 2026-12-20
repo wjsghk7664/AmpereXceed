@@ -3959,6 +3959,27 @@ int run_fitq1_synthetic_kcheck(int dev) {
         }
         if (h_qmi[r] != bi || std::fabs(h_qmv[r] - bv) > 1e-5f) q4_ok = false;
       }
+      // Verify clearing a dynamic tail slot (d_ids[row] = -1) completely isolates argmax (no leaked tail token!)
+      {
+        const int32_t saved_id = h_dids[V_dr - 1];
+        const int32_t cleared_id = -1;
+        VX_CK(cudaMemcpy(d_dids + (V_dr - 1), &cleared_id, sizeof(int32_t), cudaMemcpyHostToDevice));
+        q4_ok = q4_ok && launch_m5_fitq1_q4_draft_lm_argmax(d_q4, d_sblk, d_dids, d_xi8, d_xs, 4, V_dr, K,
+                                                            d_bv, d_bi, d_mv, d_mi, nullptr);
+        VX_CK(cudaDeviceSynchronize());
+        std::vector<int32_t> h_clr(4, -1);
+        VX_CK(cudaMemcpy(h_clr.data(), d_mi, 16, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < 4; ++r) {
+          float bv = -1e38f;
+          int32_t bi = -1;
+          for (int i = 0; i < V_dr - 1; ++i) {
+            const float v = h_qlg[static_cast<size_t>(r) * V_dr + i];
+            const int32_t gid = h_dids[static_cast<size_t>(i)];
+            if (bi < 0 || v > bv || (v == bv && gid < bi)) { bv = v; bi = gid; }
+          }
+          if (h_clr[r] != bi || h_clr[r] == saved_id) q4_ok = false;
+        }
+      }
       // Also verify V_draft == 0 emits -1 cleanly
       q4_ok = q4_ok && launch_m5_fitq1_q4_draft_lm_argmax(nullptr, nullptr, nullptr, d_xi8, d_xs, 1, 0, K,
                                                           d_bv, d_bi, d_mv, d_mi, nullptr);

@@ -611,6 +611,41 @@ void test_tekken_tokenizer() {
     std::filesystem::remove_all(clamp_dir, ec);
   }
 
+  // Regression check: decode_token_bytes() undoes GPT-2 byte-level alphabet so Hangul UTF-8 is detected accurately
+  {
+    // Encode raw UTF-8 bytes of "가" (EA B0 80) and "서울" (EC 84 9C EC 9A B8) into GPT-2 byte alphabet
+    auto to_gpt2 = [](std::string_view raw) {
+      std::array<uint32_t, 256> alpha{};
+      uint32_t n = 0;
+      for (uint32_t b = 0; b < 256; ++b) {
+        const bool pr = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+        alpha[b] = pr ? b : 256 + n++;
+      }
+      std::string out;
+      for (unsigned char b : raw) {
+        const uint32_t cp = alpha[b];
+        if (cp < 0x80u) {
+          out.push_back(static_cast<char>(cp));
+        } else {
+          out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+          out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+      }
+      return out;
+    };
+    const std::string ga_raw = "\xEA\xB0\x80";
+    const std::string seoul_raw = "\xEC\x84\x9C\xEC\x9A\xB8";
+    const std::string ga_enc = to_gpt2(ga_raw);
+    const std::string seoul_enc = to_gpt2(seoul_raw);
+    check(ga_enc != ga_raw, "GPT-2 byte alphabet transforms Hangul bytes");
+    check(vx::serve::decode_token_bytes(ga_enc, vx::serve::kTokNormal) == ga_raw,
+          "decode_token_bytes recovers raw UTF-8 for Hangul U+AC00");
+    check(vx::serve::decode_token_bytes(seoul_enc, vx::serve::kTokNormal) == seoul_raw,
+          "decode_token_bytes recovers raw UTF-8 for multi-syllable Hangul");
+    check(vx::serve::decode_token_bytes("</s>", vx::serve::kTokControl) == "</s>",
+          "decode_token_bytes preserves control tokens verbatim");
+  }
+
   // Optional real tekken.json round-trip test when VX_FITQ1_TEKKEN_PATH is set
   if (const auto tk_opt = vx::platform::env_utf8("VX_FITQ1_TEKKEN_PATH"); tk_opt && !tk_opt->empty()) {
     const auto real_tk = vx::platform::utf8_path(*tk_opt);

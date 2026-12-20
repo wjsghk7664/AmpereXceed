@@ -769,13 +769,17 @@ struct RankCtx {
   struct DraftLmQ4 {
     int V_draft = 0;       // fixed total rows = V_base + V_dyn_cap (CUDA-Graph safe!)
     int V_base = 0;        // static shortlist rows [0 .. V_base)
-    int V_dyn_cap = 0;     // dynamic prompt/history FIFO ring [V_base .. V_draft)
-    int dyn_cursor = 0;    // next slot in [0 .. V_dyn_cap) to write
+    int V_dyn_cap = 0;     // per-slot dynamic tail capacity [V_base .. V_draft)
+    int owner_slot = -1;   // slot currently materialized in GPU dynamic tail (-1 = cleared / all -1)
+    int owner_synced_len = 0;
     uint8_t* d_q4 = nullptr;      // [V_draft, D/2]
     uint16_t* d_sblk = nullptr;   // [V_draft, D/32]
     int32_t* d_ids = nullptr;     // [V_draft] global IDs in [v0, v0 + V_l), or -1 for empty tail slots
-    std::vector<int32_t> dyn_ids; // [V_dyn_cap] host shadow of dynamic tail IDs (-1 = empty)
-    std::vector<uint8_t> in_table;// [V_l] 1 iff global id (v0 + loc) is currently in draft_lm
+    int32_t* h_sync_ids = nullptr;// [V_dyn_cap] pinned host staging buffer for async per-slot tail sync
+    std::vector<uint8_t> in_base; // [V_l] 1 iff global id (v0 + loc) is in static shortlist [0..V_base)
+    std::vector<std::vector<int32_t>> slot_dyn; // [max_requests] per-slot isolated out-of-base IDs (<= V_dyn_cap)
+    std::vector<int> slot_dyn_cursor;           // [max_requests] FIFO ring cursor when slot_dyn[s] reaches V_dyn_cap
+    std::vector<uint8_t> slot_dyn_dirty;        // [max_requests] 1 if FIFO wrapped or restored -> full slot resync
   } draft_lm;
   MtpWeights mtp;
 
@@ -826,7 +830,8 @@ struct RankCtx {
   int dsa_scores_rows_cap = 0;         // bounded tile rows for d_idx_scores (pre-allocated before expert load)
   float* d_idx_scores = nullptr;       // [dsa_scores_rows_cap, max_ctx] fixed-address pre-allocated DSA scores
   int32_t* d_idx_topk = nullptr;       // [buf_rows, idx_topk] fixed-address pre-allocated DSA topk
-  float* d_split_attn = nullptr;    // [min(buf_rows, 64), 16, Q_l, 258]
+  size_t split_attn_slots = 0;         // allocated [R * n_splits] capacity of d_split_attn
+  float* d_split_attn = nullptr;       // [split_attn_slots, Q_l, 258]
   float* d_ff_h = nullptr;          // [buf_rows, max(F_l, SF_l)]
   float* d_router_logits = nullptr; // [buf_rows, E]
   int32_t* d_top_ids = nullptr;     // [buf_rows, K_top]
@@ -958,6 +963,7 @@ struct HostSnapshot {
   std::vector<uint8_t> mtp_kv_k_scale;
   std::vector<uint8_t> mtp_kv_v_scale;
   std::vector<uint8_t> mtp_idx_k;
+  std::vector<std::vector<int32_t>> draft_dyn_ids;
 };
 
 constexpr int kLl8MaxRows = 16;
@@ -1927,12 +1933,19 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.draft_lm.d_q4));
     free_dev(reinterpret_cast<void*&>(Rk.draft_lm.d_sblk));
     free_dev(reinterpret_cast<void*&>(Rk.draft_lm.d_ids));
+    if (Rk.draft_lm.h_sync_ids) {
+      cudaFreeHost(Rk.draft_lm.h_sync_ids);
+      Rk.draft_lm.h_sync_ids = nullptr;
+    }
     Rk.draft_lm.V_draft = 0;
     Rk.draft_lm.V_base = 0;
     Rk.draft_lm.V_dyn_cap = 0;
-    Rk.draft_lm.dyn_cursor = 0;
-    Rk.draft_lm.dyn_ids.clear();
-    Rk.draft_lm.in_table.clear();
+    Rk.draft_lm.owner_slot = -1;
+    Rk.draft_lm.owner_synced_len = 0;
+    Rk.draft_lm.in_base.clear();
+    Rk.draft_lm.slot_dyn.clear();
+    Rk.draft_lm.slot_dyn_cursor.clear();
+    Rk.draft_lm.slot_dyn_dirty.clear();
     free_dev(reinterpret_cast<void*&>(Rk.mtp.norm_e));
     free_dev(reinterpret_cast<void*&>(Rk.mtp.norm_h));
     free_dev_mat(Rk.mtp.proj);
@@ -3177,12 +3190,15 @@ struct Mistral5Engine::Impl {
         Rk.draft_lm.V_base = v_base;
         Rk.draft_lm.V_dyn_cap = dyn_cap;
         Rk.draft_lm.V_draft = v_base + dyn_cap;
-        Rk.draft_lm.dyn_cursor = 0;
-        Rk.draft_lm.in_table.assign(static_cast<size_t>(Rk.V_l), 0u);
+        Rk.draft_lm.owner_slot = -1;
+        Rk.draft_lm.owner_synced_len = 0;
+        Rk.draft_lm.in_base.assign(static_cast<size_t>(Rk.V_l), 0u);
         for (int32_t gid : local_ids) {
-          Rk.draft_lm.in_table[static_cast<size_t>(gid - Rk.v0)] = 1u;
+          Rk.draft_lm.in_base[static_cast<size_t>(gid - Rk.v0)] = 1u;
         }
-        Rk.draft_lm.dyn_ids.assign(static_cast<size_t>(dyn_cap), -1);
+        Rk.draft_lm.slot_dyn.assign(static_cast<size_t>(cfg.max_requests), {});
+        Rk.draft_lm.slot_dyn_cursor.assign(static_cast<size_t>(cfg.max_requests), 0);
+        Rk.draft_lm.slot_dyn_dirty.assign(static_cast<size_t>(cfg.max_requests), 0u);
         local_ids.resize(static_cast<size_t>(Rk.draft_lm.V_draft), -1);
         if (Rk.draft_lm.V_draft > 0) {
           VX_CK_ALLOC(cudaMalloc(&Rk.draft_lm.d_ids, static_cast<size_t>(Rk.draft_lm.V_draft) * sizeof(int32_t)));
@@ -3190,6 +3206,12 @@ struct Mistral5Engine::Impl {
                                  static_cast<size_t>(Rk.draft_lm.V_draft) * static_cast<size_t>(D >> 1)));
           VX_CK_ALLOC(cudaMalloc(&Rk.draft_lm.d_sblk,
                                  static_cast<size_t>(Rk.draft_lm.V_draft) * static_cast<size_t>(D >> 5) * sizeof(uint16_t)));
+          if (Rk.draft_lm.V_dyn_cap > 0) {
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.draft_lm.h_sync_ids,
+                                      static_cast<size_t>(Rk.draft_lm.V_dyn_cap) * sizeof(int32_t),
+                                      cudaHostAllocPortable));
+            std::fill_n(Rk.draft_lm.h_sync_ids, Rk.draft_lm.V_dyn_cap, -1);
+          }
           VX_CK(cudaMemcpyAsync(Rk.draft_lm.d_ids, local_ids.data(),
                                 static_cast<size_t>(Rk.draft_lm.V_draft) * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, Rk.stream));
@@ -3286,9 +3308,11 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_wy_ws, wy_n * sizeof(float)));
       Rk.wy_ws_floats = wy_n;
     }
-    const size_t split_attn_slots = std::max<size_t>(static_cast<size_t>(std::max(cfg.max_rows, 64)) * 16ULL,
-                                                     static_cast<size_t>(br));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_split_attn, split_attn_slots * static_cast<size_t>(Rk.Q_l) * 258ULL * sizeof(float)));
+    const int max_ver_rows = std::max(0, Rk.max_ver_chains * kMaxVerifyChain);
+    const int max_dec_rows = std::max({cfg.max_rows, 64, max_ver_rows});
+    Rk.split_attn_slots = std::max<size_t>(static_cast<size_t>(max_dec_rows) * 16ULL,
+                                           static_cast<size_t>(br));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_split_attn, Rk.split_attn_slots * static_cast<size_t>(Rk.Q_l) * 258ULL * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_ff_h, static_cast<size_t>(br) * std::max(Rk.F_l, Rk.SF_l) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_router_logits, static_cast<size_t>(br) * E * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_top_ids, static_cast<size_t>(br) * K_top * sizeof(int32_t)));
@@ -4438,7 +4462,7 @@ struct Mistral5Engine::Impl {
                                    Rk.d_slot_ids, Rk.d_pos_ids, sparse_ptr, idx_topk,
                                    R, Rk.Q_l, cfg.max_context, n_kv_layers, eff_kv_l,
                                    max_kv_len, cfg.kv_mode, Rk.d_split_attn, Rk.d_attn_out, Rk.stream,
-                                   det ? 1 : 0, kv_ks_pool, kv_vs_pool);
+                                   det ? 1 : 0, kv_ks_pool, kv_vs_pool, Rk.split_attn_slots);
       }
       if (prof_on && r == 0) prof_end(prof.mqa_attn);
 
@@ -7191,6 +7215,7 @@ struct Mistral5Engine::Impl {
     for (int s = 0; s < cfg.max_requests; ++s) {
       if (!slots[static_cast<size_t>(s)].active) {
         slots[static_cast<size_t>(s)] = {true, 0, 0, 0, false};
+        reset_slot_draft_lm(s);
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
@@ -7208,64 +7233,125 @@ struct Mistral5Engine::Impl {
   void close_slot(int slot) {
     if (slot >= 0 && slot < cfg.max_requests) {
       slots[static_cast<size_t>(slot)] = {false, 0, 0, 0, false};
+      reset_slot_draft_lm(slot);
     }
   }
 
-  // ---- Dynamic Q4 Draft LM Head Tail-Slot Injection (<10 us, fixed V_draft -> 100% CUDA Graph safe!) ----
-  void inject_draft_lm_tokens(const int32_t* toks, size_t n) {
-    if (!draft_lm_enabled || !toks || n == 0) return;
+  // ---- Per-Slot Isolated Dynamic Q4 Draft LM Tail (<10 us on switch, 0 us steady, 100% CUDA Graph safe!) ----
+  void clear_draft_lm_dyn_tail(RankCtx& Rk) {
+    auto& dl = Rk.draft_lm;
+    if (dl.V_dyn_cap <= 0 || !dl.d_ids) return;
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemsetAsync(dl.d_ids + dl.V_base, 0xFF,
+                          static_cast<size_t>(dl.V_dyn_cap) * sizeof(int32_t), Rk.stream));
+    dl.owner_slot = -1;
+    dl.owner_synced_len = 0;
+  }
+
+  void reset_slot_draft_lm(int slot) {
+    if (!draft_lm_enabled || slot < 0 || slot >= cfg.max_requests) return;
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      auto& dl = Rk.draft_lm;
+      if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
+      dl.slot_dyn[static_cast<size_t>(slot)].clear();
+      dl.slot_dyn_cursor[static_cast<size_t>(slot)] = 0;
+      dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 0u;
+      if (dl.owner_slot == slot) {
+        clear_draft_lm_dyn_tail(Rk);
+      }
+    }
+  }
+
+  void record_slot_draft_lm_tokens(int slot, const int32_t* toks, size_t n) {
+    if (!draft_lm_enabled || !toks || n == 0 || slot < 0 || slot >= cfg.max_requests) return;
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      auto& dl = Rk.draft_lm;
+      if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
+      auto& sd = dl.slot_dyn[static_cast<size_t>(slot)];
+      int& cur = dl.slot_dyn_cursor[static_cast<size_t>(slot)];
+      for (size_t i = 0; i < n; ++i) {
+        const int32_t gid = toks[i];
+        if (gid < Rk.v0 || gid >= Rk.v0 + Rk.V_l) continue;
+        if (dl.in_base[static_cast<size_t>(gid - Rk.v0)]) continue;
+        if (std::find(sd.begin(), sd.end(), gid) != sd.end()) continue;
+        if (static_cast<int>(sd.size()) < dl.V_dyn_cap) {
+          sd.push_back(gid);
+        } else {
+          sd[static_cast<size_t>(cur)] = gid;
+          cur = (cur + 1) % dl.V_dyn_cap;
+          dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 1u;
+        }
+      }
+    }
+  }
+
+  void sync_draft_lm_for_slots(const std::vector<int>& req_slots) {
+    if (!draft_lm_enabled || req_slots.empty()) return;
+    int single_slot = req_slots[0];
+    for (size_t i = 1; i < req_slots.size(); ++i) {
+      if (req_slots[i] != single_slot) {
+        single_slot = -1;
+        break;
+      }
+    }
+    if (single_slot < 0 || single_slot >= cfg.max_requests) {
+      // Multi-slot concurrent batch: clear dynamic tail so all slots use only the static request-independent V_base!
+      for (int r = 0; r < W; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        if (Rk.draft_lm.owner_slot != -1) clear_draft_lm_dyn_tail(Rk);
+      }
+      return;
+    }
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       auto& dl = Rk.draft_lm;
       if (dl.V_dyn_cap <= 0 || !dl.d_ids || !dl.d_q4 || !dl.d_sblk) continue;
-
-      // Collect up to V_dyn_cap unique out-of-shortlist tokens (preferring most recent if input spans > V_dyn_cap).
-      std::vector<int32_t> add;
-      add.reserve(std::min<size_t>(n, static_cast<size_t>(dl.V_dyn_cap)));
-      for (size_t i = n; i-- > 0;) {
-        const int32_t gid = toks[i];
-        if (gid < Rk.v0 || gid >= Rk.v0 + Rk.V_l) continue;
-        const size_t loc = static_cast<size_t>(gid - Rk.v0);
-        if (dl.in_table[loc]) continue;
-        dl.in_table[loc] = 2u;  // temporary pending mark to deduplicate within this span
-        add.push_back(gid);
-        if (static_cast<int>(add.size()) >= dl.V_dyn_cap) break;
-      }
-      if (add.empty()) continue;
-      std::reverse(add.begin(), add.end());
-
-      const int start = dl.dyn_cursor;
-      const int cnt = static_cast<int>(add.size());
-      for (int i = 0; i < cnt; ++i) {
-        const int slot_i = (start + i) % dl.V_dyn_cap;
-        const int32_t old_gid = dl.dyn_ids[static_cast<size_t>(slot_i)];
-        if (old_gid >= Rk.v0 && old_gid < Rk.v0 + Rk.V_l) {
-          dl.in_table[static_cast<size_t>(old_gid - Rk.v0)] = 0u;
+      const auto& sd = dl.slot_dyn[static_cast<size_t>(single_slot)];
+      const int cur_len = static_cast<int>(sd.size());
+      if (dl.owner_slot == single_slot && !dl.slot_dyn_dirty[static_cast<size_t>(single_slot)]) {
+        if (dl.owner_synced_len == cur_len) continue;  // 0-us steady state!
+        if (dl.owner_synced_len < cur_len) {
+          const int off = dl.owner_synced_len;
+          const int len = cur_len - off;
+          const int row0 = dl.V_base + off;
+          VX_CK(cudaSetDevice(Rk.dev));
+          std::memcpy(dl.h_sync_ids + off, sd.data() + off, static_cast<size_t>(len) * sizeof(int32_t));
+          VX_CK(cudaMemcpyAsync(dl.d_ids + row0, dl.h_sync_ids + off,
+                                static_cast<size_t>(len) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, Rk.stream));
+          fitq1::launch_m5_fitq1_build_q4_draft_lm(
+              static_cast<const uint8_t*>(Rk.lm_head.ptr), Rk.lm_head.fitq1_s_row,
+              dl.d_ids + row0, len, Rk.v0, D,
+              dl.d_q4 + static_cast<size_t>(row0) * static_cast<size_t>(D >> 1),
+              dl.d_sblk + static_cast<size_t>(row0) * static_cast<size_t>(D >> 5),
+              Rk.stream);
+          dl.owner_synced_len = cur_len;
+          continue;
         }
-        const int32_t gid = add[static_cast<size_t>(i)];
-        dl.dyn_ids[static_cast<size_t>(slot_i)] = gid;
-        dl.in_table[static_cast<size_t>(gid - Rk.v0)] = 1u;
       }
-      dl.dyn_cursor = (start + cnt) % dl.V_dyn_cap;
-
+      if (cur_len == 0) {
+        if (dl.owner_slot != -1) clear_draft_lm_dyn_tail(Rk);
+        dl.slot_dyn_dirty[static_cast<size_t>(single_slot)] = 0u;
+        continue;
+      }
       VX_CK(cudaSetDevice(Rk.dev));
-      auto update_slice = [&](int off, int len) {
-        if (len <= 0) return;
-        const int row0 = dl.V_base + off;
-        VX_CK(cudaMemcpyAsync(dl.d_ids + row0, dl.dyn_ids.data() + off,
-                              static_cast<size_t>(len) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, Rk.stream));
-        fitq1::launch_m5_fitq1_build_q4_draft_lm(
-            static_cast<const uint8_t*>(Rk.lm_head.ptr), Rk.lm_head.fitq1_s_row,
-            dl.d_ids + row0, len, Rk.v0, D,
-            dl.d_q4 + static_cast<size_t>(row0) * static_cast<size_t>(D >> 1),
-            dl.d_sblk + static_cast<size_t>(row0) * static_cast<size_t>(D >> 5),
-            Rk.stream);
-      };
-      const int n1 = std::min(cnt, dl.V_dyn_cap - start);
-      const int n2 = cnt - n1;
-      update_slice(start, n1);
-      update_slice(0, n2);
+      VX_CK(cudaStreamSynchronize(Rk.stream));
+      std::fill_n(dl.h_sync_ids, dl.V_dyn_cap, -1);
+      std::memcpy(dl.h_sync_ids, sd.data(), static_cast<size_t>(cur_len) * sizeof(int32_t));
+      VX_CK(cudaMemcpyAsync(dl.d_ids + dl.V_base, dl.h_sync_ids,
+                            static_cast<size_t>(dl.V_dyn_cap) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, Rk.stream));
+      fitq1::launch_m5_fitq1_build_q4_draft_lm(
+          static_cast<const uint8_t*>(Rk.lm_head.ptr), Rk.lm_head.fitq1_s_row,
+          dl.d_ids + dl.V_base, cur_len, Rk.v0, D,
+          dl.d_q4 + static_cast<size_t>(dl.V_base) * static_cast<size_t>(D >> 1),
+          dl.d_sblk + static_cast<size_t>(dl.V_base) * static_cast<size_t>(D >> 5),
+          Rk.stream);
+      dl.owner_slot = single_slot;
+      dl.owner_synced_len = cur_len;
+      dl.slot_dyn_dirty[static_cast<size_t>(single_slot)] = 0u;
     }
   }
 
@@ -7281,7 +7367,7 @@ struct Mistral5Engine::Impl {
     if (sm.pos + static_cast<int>(tokens.size()) > cfg.max_context) {
       fail_request(slot, "mistral5: prompt exceeds max_context ({} + {} > {})", sm.pos, tokens.size(), cfg.max_context);
     }
-    inject_draft_lm_tokens(tokens.data(), tokens.size());
+    record_slot_draft_lm_tokens(slot, tokens.data(), tokens.size());
 
     const auto t0 = std::chrono::steady_clock::now();
     if (want_all_logits && all_logits_out) all_logits_out->clear();
@@ -7531,7 +7617,7 @@ struct Mistral5Engine::Impl {
                                Rk.d_slot_ids, Rk.d_pos_ids, sparse_ptr, idx_topk,
                                R, Rk.Q_l, cfg.max_context, n_kv_layers, eff_kv_l,
                                idx_topk, cfg.kv_mode, Rk.d_split_attn, Rk.d_attn_out, Rk.stream, fixed_sp,
-                               kv_ks_pool, kv_vs_pool);
+                               kv_ks_pool, kv_vs_pool, Rk.split_attn_slots);
     run_linear_mat(Rk, m.attn_output, Rk.d_attn_out, Rk.d_ar_buf, R, D, Rk.Q_l * 256, Rk.Q_l * 256, D, false, det);
   }
 
@@ -8099,8 +8185,12 @@ struct Mistral5Engine::Impl {
       finalize_decode_outputs(all_lg);
     }
 
-    inject_draft_lm_tokens(tokens.data(), tokens.size());
-    if (!out.argmax.empty()) inject_draft_lm_tokens(out.argmax.data(), out.argmax.size());
+    for (int i = 0; i < R; ++i) {
+      record_slot_draft_lm_tokens(sids[static_cast<size_t>(i)], &tokens[static_cast<size_t>(i)], 1);
+      if (static_cast<size_t>(i) < out.argmax.size() && out.argmax[static_cast<size_t>(i)] >= 0) {
+        record_slot_draft_lm_tokens(sids[static_cast<size_t>(i)], &out.argmax[static_cast<size_t>(i)], 1);
+      }
+    }
     st.decode_tokens += static_cast<uint64_t>(R);
     st.decode_windows += 1;
     st.decode_ms += ms_since(t0);
@@ -8131,6 +8221,9 @@ struct Mistral5Engine::Impl {
       if (!want_logits && shapes && shapes[i].has_penalties()) any_pen = true;
     }
     const int eff_topk = want_logits ? 0 : std::min(top_k, kMaxGpuTopK);
+    if (draft_lm_enabled && !want_logits && !any_pen) {
+      sync_draft_lm_for_slots(req_slots);
+    }
 
     if (can_use_fast_graph(B, want_logits, eff_topk, any_pen, /*is_mtp=*/true)) {
       const std::vector<int32_t> empty_v;
@@ -8340,7 +8433,6 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    if (!all_am.empty()) inject_draft_lm_tokens(all_am.data(), all_am.size());
     st.decode_windows += 1;
     st.mtp_windows += 1;
     st.decode_ms += ms_since(t0);
@@ -8414,12 +8506,10 @@ struct Mistral5Engine::Impl {
       st.mtp_accepted += static_cast<uint64_t>(std::max<int>(0, n_acc - 1));
     }
     if (draft_lm_enabled && !commits.empty()) {
-      std::vector<int32_t> commit_toks;
       for (const auto& cm : commits) {
         const int take = std::min<int>(std::max(0, cm.n_accept_total), static_cast<int>(cm.tokens.size()));
-        commit_toks.insert(commit_toks.end(), cm.tokens.begin(), cm.tokens.begin() + take);
+        if (take > 0) record_slot_draft_lm_tokens(cm.slot, cm.tokens.data(), static_cast<size_t>(take));
       }
-      if (!commit_toks.empty()) inject_draft_lm_tokens(commit_toks.data(), commit_toks.size());
     }
   }
 
@@ -8432,10 +8522,14 @@ struct Mistral5Engine::Impl {
     hs.has_h_final = sm.has_h_final;
     hs.gdp_S.resize(static_cast<size_t>(W));
     hs.gdp_conv.resize(static_cast<size_t>(W));
+    hs.draft_dyn_ids.resize(static_cast<size_t>(W));
     const size_t idx_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
 
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (draft_lm_enabled && static_cast<size_t>(slot) < Rk.draft_lm.slot_dyn.size()) {
+        hs.draft_dyn_ids[static_cast<size_t>(r)] = Rk.draft_lm.slot_dyn[static_cast<size_t>(slot)];
+      }
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaStreamSynchronize(Rk.stream));
       const size_t sb = static_cast<size_t>(n_gdp) * Rk.H_l * 64 * 128 * sizeof(float);
@@ -8598,6 +8692,21 @@ struct Mistral5Engine::Impl {
       }
     }
     slots[static_cast<size_t>(slot)].pos = hs.pos;
+    if (draft_lm_enabled) {
+      for (int r = 0; r < W; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        auto& dl = Rk.draft_lm;
+        if (dl.V_dyn_cap <= 0 || static_cast<size_t>(slot) >= dl.slot_dyn.size()) continue;
+        if (static_cast<size_t>(r) < hs.draft_dyn_ids.size()) {
+          dl.slot_dyn[static_cast<size_t>(slot)] = hs.draft_dyn_ids[static_cast<size_t>(r)];
+        } else {
+          dl.slot_dyn[static_cast<size_t>(slot)].clear();
+        }
+        dl.slot_dyn_cursor[static_cast<size_t>(slot)] = 0;
+        dl.slot_dyn_dirty[static_cast<size_t>(slot)] = 1u;
+        if (dl.owner_slot == slot) clear_draft_lm_dyn_tail(Rk);
+      }
+    }
     slots[static_cast<size_t>(slot)].mtp_kv_pos = std::max(0, hs.pos - 1);
     slots[static_cast<size_t>(slot)].has_h_final = hs.has_h_final;
     return true;

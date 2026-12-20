@@ -162,7 +162,8 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
                           int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits = 0,
-                          const void* kv_k_scale_pool = nullptr, const void* kv_v_scale_pool = nullptr);
+                          const void* kv_k_scale_pool = nullptr, const void* kv_v_scale_pool = nullptr,
+                          size_t split_scratch_slots = 0);
 
 void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
                            const int32_t* sparse_idx, int topk,

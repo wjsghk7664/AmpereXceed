@@ -1080,7 +1080,7 @@ struct Mistral5Engine::Impl {
   double super_cpu_frac_hi = 0.18;  // Layer-first super-chunk S > 8K
   bool ll8_enabled = false;
   bool ll8_is_host = false;
-  int ll8_f16_policy = -1;  // -1 = auto (ON for PCIe host ring, OFF for NVLink), 0 = off, 1 = force on
+  M5P2pPolicy ll8_f16_policy = M5P2pPolicy::Auto;
   bool ll8_use_f16 = false;
   bool router_f16 = false;
   bool graphs_enabled = false;
@@ -1174,16 +1174,8 @@ struct Mistral5Engine::Impl {
     trace_on = cfg.trace_layers || (trace_env && *trace_env && std::atoi(trace_env) != 0);
     const char* prof_env = std::getenv("VX_M5_PROF");
     prof_on = (prof_env && *prof_env && std::atoi(prof_env) != 0);
-    const char* ll8_f16_env = std::getenv("VX_M5_LL8_F16");
-    ll8_f16_policy = -1;
-    if (ll8_f16_env && *ll8_f16_env) {
-      std::string s(ll8_f16_env);
-      for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (s == "0" || s == "off" || s == "false") ll8_f16_policy = 0;
-      else if (s == "1" || s == "on" || s == "true") ll8_f16_policy = 1;
-      else if (s != "auto") ll8_f16_policy = (std::atoi(ll8_f16_env) != 0) ? 1 : 0;
-    }
-    ll8_use_f16 = !det_mode() && (ll8_f16_policy > 0);
+    ll8_f16_policy = parse_m5_ll8_f16_env(std::getenv("VX_M5_LL8_F16"));
+    ll8_use_f16 = m5_resolve_ll8_f16(ll8_f16_policy, false, det_mode());
     const char* router_f32_env = std::getenv("VX_M5_ROUTER_F32");
     router_f16 = !det_mode() && !(router_f32_env && *router_f32_env && std::atoi(router_f32_env) != 0);
 
@@ -1640,11 +1632,12 @@ struct Mistral5Engine::Impl {
     }
     // Auto-enable coalesced LL128-F16 on PCIe host rings in non-deterministic mode (3.75x less PCIe traffic!).
     // NVLink VRAM rings keep FP32 by default unless VX_M5_LL8_F16=1; exact/reproducible strictly stay FP32.
-    ll8_use_f16 = !det_mode() && ((ll8_f16_policy > 0) || (ll8_f16_policy < 0 && ll8_is_host));
+    ll8_use_f16 = m5_resolve_ll8_f16(ll8_f16_policy, ll8_is_host, det_mode());
 
     // Zero-Sync Mapped-Host FP16 Prefill AllReduce (PCIe / no-P2P, non-deterministic):
-    // Eliminates 100% of host cudaStreamSynchronize stalls & single-threaded CPU sums during multi-GPU prefill!
-    if (W > 1 && !p2p_all && !det_mode()) {
+    // Eliminates 100% of host cudaStreamSynchronize stalls & single-threaded CPU sums during multi-GPU prefill,
+    // while honoring VX_M5_LL8=0 so VX_M5_P2P=0 + VX_M5_LL8=0 strictly falls back to host-pinned FP32 AllReduce.
+    if (m5_resolve_mapped_host_ar_f16(W, ll8_want, p2p_all, det_mode())) {
       bool all_map = true;
       for (int r = 0; r < W; ++r) {
         cudaDeviceProp prop{};

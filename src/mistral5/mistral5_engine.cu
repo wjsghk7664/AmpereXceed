@@ -3345,6 +3345,24 @@ struct Mistral5Engine::Impl {
     if (Rk.mtp.loaded) acc_moe(Rk.mtp.moe);
   }
 
+  int compute_rank_stage_slots(uint64_t budget, size_t max_up_b, size_t max_dn_b,
+                               uint64_t& out_stage_bytes) const {
+    int per_buf = low_vram ? 8 : 16;
+    while (per_buf > 2 &&
+           static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b) > std::max<uint64_t>(budget / 4, 32ULL << 20)) {
+      per_buf /= 2;
+    }
+    out_stage_bytes = static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b);
+    return per_buf;
+  }
+
+  void compute_super_chunk_row_bytes(uint64_t& out_stream_row_b, uint64_t& out_total_row_b) const {
+    out_stream_row_b = static_cast<uint64_t>(3 * D) * sizeof(float);
+    const uint64_t z_row_b = static_cast<uint64_t>(D_lat) * (sizeof(int8_t) + sizeof(float)) +
+                             sizeof(float) + sizeof(int32_t);
+    out_total_row_b = out_stream_row_b + z_row_b;
+  }
+
   int plan_rank_super_chunk_cap(const RankCtx& Rk) const {
     if (det_mode() || trace_on || !mf->is_fitq() || cfg.max_context <= Rk.buf_rows) return 0;
     uint64_t total_need = 0;
@@ -3367,18 +3385,12 @@ struct Mistral5Engine::Impl {
     }
     if (env_super == 0) return 0;
 
-    int per_buf = low_vram ? 8 : 16;
-    while (per_buf > 2 &&
-           static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b) > std::max<uint64_t>(budget / 4, 32ULL << 20)) {
-      per_buf /= 2;
-    }
-    const uint64_t stage_b = static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b);
+    uint64_t stage_b = 0;
+    (void)compute_rank_stage_slots(budget, max_up_b, max_dn_b, stage_b);
     const uint64_t rem_budget = (budget > stage_b) ? (budget - stage_b) : 0ULL;
     const int br = Rk.buf_rows;
-    const uint64_t stream_row_b = static_cast<uint64_t>(3 * D) * sizeof(float);
-    const uint64_t z_row_b = static_cast<uint64_t>(D_lat) * (sizeof(int8_t) + sizeof(float)) +
-                             sizeof(float) + sizeof(int32_t);
-    const uint64_t row_b = stream_row_b + z_row_b;
+    uint64_t stream_row_b = 0, row_b = 0;
+    compute_super_chunk_row_bytes(stream_row_b, row_b);
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
     const uint64_t avail_cap = (env_super > 0)
                                    ? ((vram_free > margin_b + stage_b) ? (vram_free - margin_b - stage_b) : 0ULL)
@@ -3425,13 +3437,9 @@ struct Mistral5Engine::Impl {
     const bool need_offload = (total_need > budget);
     if (need_offload) {
       // Double-buffered staging pool for S3 pulls (leaner 2x8 cap on <= 14 GiB GPUs to maximize VRAM expert residency)
-      int per_buf = low_vram ? 8 : 16;
-      while (per_buf > 2 &&
-             static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b) > std::max<uint64_t>(budget / 4, 32ULL << 20)) {
-        per_buf /= 2;
-      }
+      uint64_t stage_b = 0;
+      const int per_buf = compute_rank_stage_slots(budget, max_up_b, max_dn_b, stage_b);
       Rk.stage_slots_per_buf = per_buf;
-      const uint64_t stage_b = static_cast<uint64_t>(2 * per_buf) * (max_up_b + max_dn_b);
       for (int p = 0; p < 2; ++p) {
         VX_CK_ALLOC(cudaMalloc(&Rk.d_stage_up[p], static_cast<size_t>(per_buf) * max_up_b));
         VX_CK_ALLOC(cudaMalloc(&Rk.d_stage_down[p], static_cast<size_t>(per_buf) * max_dn_b));
@@ -3444,10 +3452,8 @@ struct Mistral5Engine::Impl {
       if (target_super_cap >= 2 * cfg.prefill_chunk && target_super_cap > br &&
           !det_mode() && !trace_on && mf->is_fitq()) {
         const int cand = target_super_cap;
-        const uint64_t stream_row_b = static_cast<uint64_t>(3 * D) * sizeof(float);
-        const uint64_t z_row_b = static_cast<uint64_t>(D_lat) * (sizeof(int8_t) + sizeof(float)) +
-                                 sizeof(float) + sizeof(int32_t);
-        const uint64_t row_b = stream_row_b + z_row_b;
+        uint64_t stream_row_b = 0, row_b = 0;
+        compute_super_chunk_row_bytes(stream_row_b, row_b);
         const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
         const uint64_t net_b = static_cast<uint64_t>(cand) * row_b - existing_stream_b;
         float* new_streams = nullptr;

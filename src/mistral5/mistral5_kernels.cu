@@ -2200,7 +2200,23 @@ __device__ __forceinline__ void m5_warp_mma_16x8_swz128(
     vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
   }
 #else
-  (void)A_sm; (void)B_sm; (void)lane; (void)d0; (void)d1; (void)d2; (void)d3;
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+  const __half* a_lo = A_sm + g * 128;
+  const __half* a_hi = A_sm + (g + 8) * 128;
+  const __half* b_row = B_sm + g * 128;
+#pragma unroll
+  for (int k8 = 0; k8 < 16; k8 += 2) {
+    const int off0 = ((k8 ^ g) << 3) + 2 * t4;
+    const int off1 = (((k8 + 1) ^ g) << 3) + 2 * t4;
+    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a_lo + off0);
+    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a_hi + off0);
+    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a_lo + off1);
+    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a_hi + off1);
+    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_row + off0);
+    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_row + off1);
+    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+  }
 #endif
 }
 

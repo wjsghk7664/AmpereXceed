@@ -1341,8 +1341,7 @@ struct Engine::Impl {
             std::error_code ec_cp;
             const auto canon_p = std::filesystem::weakly_canonical(sh_info.path, ec_cp);
             const std::string path_id = platform::path_to_utf8(ec_cp ? sh_info.path : canon_p);
-            rq_key = std::format(
-                "VXRQ2|{}|{}|{}|tp={}/{}|gdn={}:{}:{}:{}|{}|{}|{}|{}|{}:{}:{}:{}:{}|{}x{}|{}|{}",
+            rq_key = dense::rq_cache_build_key_str(
                 path_id, sh_info.file_size, mtime_ns,
                 tp_rank, tp_world, D.k_heads, D_full.k_heads, D.vd, g_ratio,
                 t->name, t->abs_offset, t->nbytes, t->type,

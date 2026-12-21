@@ -8566,17 +8566,26 @@ int main(int argc, char** argv) {
               "PASS 61: pinned --ctx 16384 with 1,024-tok VRAM room triggers reachable KvTier::Ram rescue (16 pages)");
       }
 
-      // Track C: VX_RQ_CACHE persistent disk cache round-trip, TP-rank key isolation (Codex #1), and corrupt/v1 rejection
+      // Track C: VX_RQ_CACHE persistent disk cache round-trip, TP-rank key isolation via live key builder (Codex #1), and corrupt/v1 rejection
       {
         const fs::path rq_dir = tmp_dir / "rq_cache";
-        const auto k0 = vx::kern::dense::rq_cache_hash_key(
-            "VXRQ2|model_a.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=0/2|kh=4/8|vd=128|gr=2");
-        const auto k1 = vx::kern::dense::rq_cache_hash_key(
-            "VXRQ2|model_a.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=1/2|kh=4/8|vd=128|gr=2");
-        const auto k_other = vx::kern::dense::rq_cache_hash_key(
-            "VXRQ2|model_b.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=0/2|kh=4/8|vd=128|gr=2");
-        check((k0.hi != k1.hi || k0.lo != k1.lo) && (k0.hi != k_other.hi || k0.lo != k_other.lo),
-              "PASS 61: VXRQ2 cache keys strictly separate TP ranks and source model paths");
+        const std::string ks0 = vx::kern::dense::rq_cache_build_key_str(
+            "model_a.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/0, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const std::string ks1 = vx::kern::dense::rq_cache_build_key_str(
+            "model_a.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/1, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const std::string ks_other = vx::kern::dense::rq_cache_build_key_str(
+            "model_b.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/0, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const auto k0 = vx::kern::dense::rq_cache_hash_key(ks0);
+        const auto k1 = vx::kern::dense::rq_cache_hash_key(ks1);
+        const auto k_other = vx::kern::dense::rq_cache_hash_key(ks_other);
+        check(ks0 != ks1 && ks0 != ks_other && (k0.hi != k1.hi || k0.lo != k1.lo) && (k0.hi != k_other.hi || k0.lo != k_other.lo),
+              "PASS 61: rq_cache_build_key_str strictly separates TP ranks and source model paths");
         std::vector<uint8_t> payload0(576), payload1(576);
         for (size_t i = 0; i < payload0.size(); ++i) {
           payload0[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);

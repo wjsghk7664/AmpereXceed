@@ -1510,8 +1510,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   }
   const bool allow_swap = loopback_host || a.has("enable-swap") || !swap_root.empty();
   auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out,
-                                bool allow_fitq_dir = false) -> bool {
-    return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out);
+                                bool allow_fitq_dir = false, bool allow_dflash_dir = false) -> bool {
+    return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out, allow_dflash_dir);
   };
   Args cur_args = a_serve;
   if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
@@ -1575,7 +1575,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
           std::string perr;
-          if (!validate_swap_file(d, "drafter", perr)) {
+          if (!validate_swap_file(d, "drafter", perr, /*allow_fitq_dir=*/false, /*allow_dflash_dir=*/true)) {
             return swap_err(400, perr, "invalid_request_error");
           }
         }
@@ -4054,7 +4054,8 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
 }
 
 bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
-                        bool loopback_host, bool allow_fitq_dir, std::string& err_out) {
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out,
+                        bool allow_dflash_dir) {
   std::error_code ec;
   const fs::path p = utf8_path(raw);
   fs::path norm_root;
@@ -4116,6 +4117,32 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
             err_out = std::format("{} path escapes configured --swap-dir", kind);
             return false;
           }
+        }
+      }
+    }
+    return true;
+  }
+  if (allow_dflash_dir && fs::is_directory(target, ec)) {
+    const fs::path cfg_p = target / "config.json";
+    const fs::path st_p = target / "model.safetensors";
+    std::error_code ec_cfg, ec_st;
+    if (!fs::is_regular_file(cfg_p, ec_cfg) || ec_cfg || !fs::is_regular_file(st_p, ec_st) || ec_st) {
+      err_out = (!swap_root.empty() || !loopback_host)
+                    ? std::format("invalid {} path", kind)
+                    : std::format("{} directory must contain config.json and model.safetensors: {}", kind, raw);
+      return false;
+    }
+    if (!swap_root.empty()) {
+      for (const fs::path& req_f : {cfg_p, st_p}) {
+        std::error_code rec;
+        const fs::path rcanon = fs::weakly_canonical(req_f, rec);
+        if (rec || !is_within_root(rcanon)) {
+          err_out = std::format("{} path escapes configured --swap-dir", kind);
+          return false;
+        }
+        if (!fs::is_regular_file(rcanon, rec) || rec) {
+          err_out = std::format("invalid {} path", kind);
+          return false;
         }
       }
     }

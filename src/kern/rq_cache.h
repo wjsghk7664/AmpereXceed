@@ -143,6 +143,21 @@ inline bool rq_cache_try_store(const std::filesystem::path& dir, const RqCacheKe
   }
 }
 
+inline std::string rq_cache_build_key_str(std::string_view path_id, uint64_t file_size, int64_t mtime_ns,
+                                          int tp_rank, int tp_world, int k_heads, int full_k_heads, int vd, int g_ratio,
+                                          std::string_view tensor_name, uint64_t abs_offset, uint64_t tensor_nbytes,
+                                          uint32_t src_type, int shard_kind, int shard_a, int shard_b,
+                                          int shard_base_row, int shard_sub_rows,
+                                          int nr, int nc, uint32_t dst_type, size_t dst_bytes) {
+  return std::format(
+      "VXRQ2|{}|{}|{}|tp={}/{}|gdn={}:{}:{}:{}|{}|{}|{}|{}|{}:{}:{}:{}:{}|{}x{}|{}|{}",
+      path_id, file_size, mtime_ns,
+      tp_rank, tp_world, k_heads, full_k_heads, vd, g_ratio,
+      tensor_name, abs_offset, tensor_nbytes, src_type,
+      shard_kind, shard_a, shard_b, shard_base_row, shard_sub_rows,
+      nr, nc, dst_type, dst_bytes);
+}
+
 inline bool requant_q8_0_mat_cached(const uint8_t* src, int nr, int nc, uint32_t dst_type,
                                     uint8_t* dst, std::string_view cache_key_str,
                                     bool* cache_hit_out = nullptr) {

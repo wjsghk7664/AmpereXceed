@@ -1638,7 +1638,10 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   if (dfetch) {  // a defer slot (copied on the defer stream after this plan), else read in place by the defer stream
     const int q = atomicAdd(&s_ndf, 1);
     const uint64_t src = D.host_ptr[static_cast<int64_t>(l) * E + e];
-    if (q < D.n_dslot) {
+    if (D.mmap_offload || !src) {
+      atomicAdd(&D.st[l].policy_invalid, 1u);
+      s_ptr[e] = 0;
+    } else if (q < D.n_dslot) {
       PullJob pj;
       pj.src = src;
       pj.dst = D.dslot + static_cast<uint64_t>(q) * D.slot_bytes;
@@ -3560,6 +3563,10 @@ __global__ void __launch_bounds__(256) k_defer_pull(Dev D, int l, uint32_t yield
       base += nu;
     }
     const PullJob& j = jobs[i];
+    if (!j.src || !j.dst || !j.bytes) {
+      if (threadIdx.x == 0) atomicAdd(&D.st[l].policy_invalid, 1u);
+      continue;
+    }
     const uint32_t off = static_cast<uint32_t>(u - base) * kChunk;
     const uint32_t len = min(kChunk, j.bytes - off);
     const uint8_t* src_b = reinterpret_cast<const uint8_t*>(j.src + off);

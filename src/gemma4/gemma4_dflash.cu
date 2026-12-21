@@ -111,6 +111,14 @@ DFlashSpec parse_spec(const gguf::ModelFiles& mf) {
       s.layer_is_sliding[static_cast<size_t>(l)] = (lt->strings[static_cast<size_t>(l)] == "sliding_attention");
     }
   }
+  s.layer_is_causal.assign(static_cast<size_t>(s.n_layer), false);
+  if (const auto* ic = mf.kv("dflash.is_causal")) {
+    const bool forced = (ic->as_int() != 0);
+    for (int l = 0; l < s.n_layer; ++l) s.layer_is_causal[static_cast<size_t>(l)] = forced;
+  } else {
+    // Match z-lab/dflash reference (`self.is_causal = layer_type == "sliding_attention"` when is_causal is omitted).
+    for (int l = 0; l < s.n_layer; ++l) s.layer_is_causal[static_cast<size_t>(l)] = s.layer_is_sliding[static_cast<size_t>(l)];
+  }
   return s;
 }
 
@@ -204,6 +212,19 @@ DFlashSpec parse_spec_from_json_file(const std::filesystem::path& cfg_path) {
         s.layer_is_sliding[static_cast<size_t>(l)] = (lt[static_cast<size_t>(l)].get<std::string>() == "sliding_attention");
       }
     }
+  }
+  s.layer_is_causal.assign(static_cast<size_t>(s.n_layer), false);
+  bool has_explicit_causal = false;
+  bool explicit_causal = false;
+  if (df_cfg && df_cfg->contains("is_causal") && (*df_cfg)["is_causal"].is_boolean()) {
+    has_explicit_causal = true;
+    explicit_causal = (*df_cfg)["is_causal"].get<bool>();
+  } else if (j.contains("is_causal") && j["is_causal"].is_boolean()) {
+    has_explicit_causal = true;
+    explicit_causal = j["is_causal"].get<bool>();
+  }
+  for (int l = 0; l < s.n_layer; ++l) {
+    s.layer_is_causal[static_cast<size_t>(l)] = has_explicit_causal ? explicit_causal : s.layer_is_sliding[static_cast<size_t>(l)];
   }
   return s;
 }
@@ -349,6 +370,7 @@ DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path) {
 struct Gemma4DFlash::Impl {
   struct Layer {
     bool is_sliding = false;
+    bool is_causal = false;
     int kv_cap = 0;
     float* d_attn_norm = nullptr;
     float* d_ffn_norm = nullptr;
@@ -464,7 +486,7 @@ struct Gemma4DFlash::Impl {
   void init_gguf(const gguf::ModelFiles& mf) {
     G4DF_CK(cudaSetDevice(device));
     kern::cublas_init(cublas, device, nullptr);
-    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : hooks.target_embd_scale;
+    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
 
     w_fc = upload_2d(mf, "fc.weight", spec.n_embd, spec.concat_tap_dim());
     d_hidden_norm = upload_f32_1d(mf, "hidden_norm.weight", spec.n_embd);
@@ -475,6 +497,7 @@ struct Gemma4DFlash::Impl {
       auto& lg = layers[static_cast<size_t>(l)];
       const std::string p = "blk." + std::to_string(l) + ".";
       lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && spec.sliding_window > 0;
+      lg.is_causal = (static_cast<size_t>(l) < spec.layer_is_causal.size()) ? spec.layer_is_causal[static_cast<size_t>(l)] : lg.is_sliding;
       lg.d_attn_norm = upload_f32_1d(mf, p + "attn_norm.weight", spec.n_embd);
       lg.d_ffn_norm = upload_f32_1d(mf, p + "ffn_norm.weight", spec.n_embd);
       lg.d_q_norm = upload_f32_1d(mf, p + "attn_q_norm.weight", spec.head_dim);
@@ -502,7 +525,7 @@ struct Gemma4DFlash::Impl {
 
     G4DF_CK(cudaSetDevice(device));
     kern::cublas_init(cublas, device, nullptr);
-    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : hooks.target_embd_scale;
+    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
 
     w_fc = upload_sf_2d(ar, f, {"fc.weight", "model.fc.weight"}, spec.n_embd, spec.concat_tap_dim());
     d_hidden_norm = upload_sf_f32_1d(ar, f, {"hidden_norm.weight", "model.hidden_norm.weight"}, spec.n_embd);
@@ -514,6 +537,7 @@ struct Gemma4DFlash::Impl {
       const std::string p1 = "layers." + std::to_string(l) + ".";
       const std::string p2 = "model.layers." + std::to_string(l) + ".";
       lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && spec.sliding_window > 0;
+      lg.is_causal = (static_cast<size_t>(l) < spec.layer_is_causal.size()) ? spec.layer_is_causal[static_cast<size_t>(l)] : lg.is_sliding;
       lg.d_attn_norm = upload_sf_f32_1d(ar, f, {p1 + "input_layernorm.weight", p2 + "input_layernorm.weight"}, spec.n_embd);
       lg.d_ffn_norm = upload_sf_f32_1d(ar, f, {p1 + "post_attention_layernorm.weight", p2 + "post_attention_layernorm.weight"}, spec.n_embd);
       lg.d_q_norm = upload_sf_f32_1d(ar, f, {p1 + "self_attn.q_norm.weight", p2 + "self_attn.q_norm.weight"}, spec.head_dim);
@@ -689,7 +713,7 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
         start + q_len, KvMode::F16,
         impl_->d_split_scratch, impl_->split_scratch_floats,
         impl_->d_attn_out, s,
-        /*bidirectional_block=*/true, start, q_len);
+        /*bidirectional_block=*/!lg.is_causal, start, q_len);
     kern::launch_g4_linear(&impl_->cublas, lg.wo.type, lg.wo.ptr, lg.wo.row_bytes,
                            impl_->d_attn_out, impl_->d_proj_tmp,
                            q_len, sp.n_embd, sp.q_dim(), sp.q_dim(), sp.n_embd, false, false, false, s);

@@ -2367,13 +2367,16 @@ struct SynthGgufBuilder {
 };
 
 // Exact FP64 CPU reference for our synthetic Gemma 4 MoE model (reads the exact quantized GGUF weights).
+// Optionally captures concatenated layer outputs `[T, n_layer * H]` into `out_taps` for DFlash parity verification.
 std::vector<float> cpu_ref_gemma4_last_logits(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
-                                              const std::vector<int32_t>& tokens) {
+                                              const std::vector<int32_t>& tokens,
+                                              std::vector<std::vector<double>>* out_taps = nullptr) {
   const auto& hp = mb.hp;
   const int H = hp.n_embd;
   const int V = hp.effective_vocab();
   const int T = static_cast<int>(tokens.size());
   const double eps = hp.rms_eps;
+  if (out_taps) out_taps->assign(static_cast<size_t>(T), {});
 
   auto deq_all = [&](std::string_view name) -> std::vector<float> {
     const auto* ti = mf.tensor(name);
@@ -2579,6 +2582,10 @@ std::vector<float> cpu_ref_gemma4_last_logits(const gguf::ModelFiles& mf, const 
       rms(sum12.data(), pfn.data(), H, comb.data());
       for (int i = 0; i < H; ++i) {
         x[static_cast<size_t>(t)][static_cast<size_t>(i)] = (x[static_cast<size_t>(t)][static_cast<size_t>(i)] + comb[static_cast<size_t>(i)]) * lscale;
+      }
+      if (out_taps) {
+        auto& tap_row = (*out_taps)[static_cast<size_t>(t)];
+        tap_row.insert(tap_row.end(), x[static_cast<size_t>(t)].begin(), x[static_cast<size_t>(t)].end());
       }
     }
   }
@@ -2994,9 +3001,9 @@ int run_synthetic_kcheck(int dev) {
 #endif
     }
 
-    // 4) [Codex R1 #3] Physical SWA ring buffer wrap during multi-chunk prefill (T=80 > kv_cap=64 > WIN=16)
+    // 4) [Codex R1 #3 + R2 P2] Physical SWA ring buffer wrap during multi-chunk prefill with chunk > 48 and T >= 128
     {
-      std::vector<int32_t> long_prompt(80);
+      std::vector<int32_t> long_prompt(136);
       for (size_t i = 0; i < long_prompt.size(); ++i) {
         long_prompt[i] = static_cast<int32_t>((i * 29u + 7u) % static_cast<size_t>(V));
       }
@@ -3004,9 +3011,9 @@ int run_synthetic_kcheck(int dev) {
       Gemma4Config c;
       c.devices = {dev};
       c.max_requests = 1;
-      c.max_context = 96;
-      c.max_rows = 16;
-      c.prefill_chunk = 12;  // SWA kv_cap = min(96+48, 16+32+16) = 64 < 80 -> true physical ring wrap!
+      c.max_context = 144;
+      c.max_rows = 64;
+      c.prefill_chunk = 52;  // SWA kv_cap = min(144+48, 16+52+16) = 84 < 136 -> true physical ring wrap with chunk > 48!
       c.exact_mode = true;
       c.draft_depth = 0;
       Gemma4Engine eng(mf, mb, c);
@@ -3015,7 +3022,7 @@ int run_synthetic_kcheck(int dev) {
       eng.prefill(sl, long_prompt, true, &pf_lg);
       const float err = max_diff(ref_long, pf_lg);
       const bool ok = (err < 2e-4f);
-      std::printf("  [gemma4-synth] SWA physical ring wrap prefill (T=80, chunk=12, kv_cap=64): max_err=%.2e %s\n",
+      std::printf("  [gemma4-synth] SWA physical ring wrap prefill (T=136, chunk=52, kv_cap=84): max_err=%.2e %s\n",
                   err, ok ? "PASS" : "FAIL");
       if (!ok) ++fails;
       eng.close_slot(sl);
@@ -3115,47 +3122,50 @@ int run_synthetic_kcheck(int dev) {
       eng.close_slot(sl);
     }
 
-    // 6) [Codex R1 #6] Reproducible mode bitwise invariance (chunk size, solo vs batched reverse, 0% offload vs 100% resident)
+    // 6) [Codex R1 #6 + R2 P2] Reproducible mode bitwise invariance at ctx >= 128 (exercises split-K attention threshold!)
     {
+      std::vector<int32_t> repro_p1(132), repro_p2(24);
+      for (size_t i = 0; i < repro_p1.size(); ++i) repro_p1[i] = static_cast<int32_t>((i * 31u + 5u) % static_cast<size_t>(V));
+      for (size_t i = 0; i < repro_p2.size(); ++i) repro_p2[i] = static_cast<int32_t>((i * 43u + 11u) % static_cast<size_t>(V));
+
       Gemma4Config c;
       c.devices = {dev};
       c.max_requests = 2;
-      c.max_context = 64;
-      c.max_rows = 32;
-      c.prefill_chunk = 20;
+      c.max_context = 144;
+      c.max_rows = 64;
+      c.prefill_chunk = 132;
       c.kv_mode = KvMode::F16;
       c.reproducible = true;
       c.draft_depth = 0;
       Gemma4Engine eng_res(mf, mb, c);
 
-      // 6a. Chunk invariance: chunk=20 vs chunk=7
-      std::vector<float> lg_c20, lg_c7;
+      // 6a. Chunk invariance across split-K threshold (chunk=132 vs chunk=16 on T=132)
+      std::vector<float> lg_c132, lg_c16;
       {
         const int s0 = eng_res.open_slot();
-        eng_res.prefill(s0, prompt, true, &lg_c20, nullptr, false, nullptr, 20);
+        eng_res.prefill(s0, repro_p1, true, &lg_c132, nullptr, false, nullptr, 132);
         eng_res.close_slot(s0);
         const int s1 = eng_res.open_slot();
-        eng_res.prefill(s1, prompt, true, &lg_c7, nullptr, false, nullptr, 7);
+        eng_res.prefill(s1, repro_p1, true, &lg_c16, nullptr, false, nullptr, 16);
         eng_res.close_slot(s1);
       }
-      const bool chunk_bit_ok = (lg_c20.size() == lg_c7.size() &&
-                                 std::memcmp(lg_c20.data(), lg_c7.data(), lg_c20.size() * sizeof(float)) == 0);
+      const bool chunk_bit_ok = (lg_c132.size() == lg_c16.size() &&
+                                 std::memcmp(lg_c132.data(), lg_c16.data(), lg_c132.size() * sizeof(float)) == 0);
 
-      // 6b. Batch & reverse-order invariance: solo N=1 vs batched N=2 (reverse order)
-      std::vector<int32_t> prompt2 = {5, 19, 33, 71, 2, 108, 44, 9, 63, 12, 80, 17};
+      // 6b. Batch & reverse-order invariance: solo N=1 vs batched N=2 (reverse order, mixed len 132 + 24)
       std::vector<float> lg_solo0, lg_solo1;
       {
         const int s0 = eng_res.open_slot();
-        eng_res.prefill(s0, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
+        eng_res.prefill(s0, std::vector<int32_t>(repro_p1.begin(), repro_p1.end() - 1), false, nullptr);
         StepOut so0;
-        eng_res.decode_batch({StepRowIn{s0, prompt.back(), true, 0, {}}}, so0);
+        eng_res.decode_batch({StepRowIn{s0, repro_p1.back(), true, 0, {}}}, so0);
         lg_solo0 = std::move(so0.logits[0]);
         eng_res.close_slot(s0);
 
         const int s1 = eng_res.open_slot();
-        eng_res.prefill(s1, std::vector<int32_t>(prompt2.begin(), prompt2.end() - 1), false, nullptr);
+        eng_res.prefill(s1, std::vector<int32_t>(repro_p2.begin(), repro_p2.end() - 1), false, nullptr);
         StepOut so1;
-        eng_res.decode_batch({StepRowIn{s1, prompt2.back(), true, 0, {}}}, so1);
+        eng_res.decode_batch({StepRowIn{s1, repro_p2.back(), true, 0, {}}}, so1);
         lg_solo1 = std::move(so1.logits[0]);
         eng_res.close_slot(s1);
       }
@@ -3163,9 +3173,9 @@ int run_synthetic_kcheck(int dev) {
       {
         const int s0 = eng_res.open_slot();
         const int s1 = eng_res.open_slot();
-        eng_res.prefill(s0, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
-        eng_res.prefill(s1, std::vector<int32_t>(prompt2.begin(), prompt2.end() - 1), false, nullptr);
-        eng_res.decode_batch({StepRowIn{s1, prompt2.back(), true, 0, {}}, StepRowIn{s0, prompt.back(), true, 0, {}}}, so_rev);
+        eng_res.prefill(s0, std::vector<int32_t>(repro_p1.begin(), repro_p1.end() - 1), false, nullptr);
+        eng_res.prefill(s1, std::vector<int32_t>(repro_p2.begin(), repro_p2.end() - 1), false, nullptr);
+        eng_res.decode_batch({StepRowIn{s1, repro_p2.back(), true, 0, {}}, StepRowIn{s0, repro_p1.back(), true, 0, {}}}, so_rev);
         eng_res.close_slot(s0);
         eng_res.close_slot(s1);
       }
@@ -3181,9 +3191,9 @@ int run_synthetic_kcheck(int dev) {
 #endif
       Gemma4Engine eng_off(mf, mb, c);
       const int so_sl = eng_off.open_slot();
-      eng_off.prefill(so_sl, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
+      eng_off.prefill(so_sl, std::vector<int32_t>(repro_p1.begin(), repro_p1.end() - 1), false, nullptr);
       StepOut so_off;
-      eng_off.decode_batch({StepRowIn{so_sl, prompt.back(), true, 0, {}}}, so_off);
+      eng_off.decode_batch({StepRowIn{so_sl, repro_p1.back(), true, 0, {}}}, so_off);
       eng_off.close_slot(so_sl);
 #if defined(_WIN32)
       _putenv_s("VX_G4_RESIDENT_PCT", "");
@@ -3193,13 +3203,14 @@ int run_synthetic_kcheck(int dev) {
       const bool off_bit_ok = (eng_off.info().offloading &&
                                std::memcmp(lg_solo0.data(), so_off.logits[0].data(), lg_solo0.size() * sizeof(float)) == 0);
       const bool repro_ok = chunk_bit_ok && batch_bit_ok && off_bit_ok;
-      std::printf("  [gemma4-synth] reproducible bitwise invariance (chunk=%s, batch_rev=%s, offload=%s): %s\n",
+      std::printf("  [gemma4-synth] reproducible bitwise invariance T=132 (chunk=%s, batch_rev=%s, offload=%s): %s\n",
                   chunk_bit_ok ? "ok" : "FAIL", batch_bit_ok ? "ok" : "FAIL", off_bit_ok ? "ok" : "FAIL",
                   repro_ok ? "PASS" : "FAIL");
       if (!repro_ok) ++fails;
     }
 
-    // 7) [Codex R1 #9] Official HuggingFace SafeTensors DFlash directory loader (config.json + BF16 model.safetensors)
+    // 7) [Codex R1 #9 + R2 P1-3] Official HF SafeTensors 2-layer DFlash dir (L0 causal sliding + L1 bidirectional full)
+    //    Verified directly against FP64 CPU reference drafter logits (raw scale=1.0, exact z-lab/dflash mask semantics)!
     {
       const std::filesystem::path hf_df_dir = tmp_dir / "gemma4_synth_dflash_hf";
       std::filesystem::create_directories(hf_df_dir, ec);
@@ -3214,15 +3225,34 @@ int run_synthetic_kcheck(int dev) {
            << "  \"head_dim\": 128,\n"
            << "  \"hidden_size\": " << H << ",\n"
            << "  \"intermediate_size\": 512,\n"
-           << "  \"layer_types\": [\"sliding_attention\"],\n"
+           << "  \"layer_types\": [\"sliding_attention\", \"full_attention\"],\n"
            << "  \"num_attention_heads\": 4,\n"
-           << "  \"num_hidden_layers\": 1,\n"
+           << "  \"num_hidden_layers\": 2,\n"
            << "  \"num_key_value_heads\": 2,\n"
            << "  \"rms_norm_eps\": 1e-6,\n"
            << "  \"rope_theta\": 1000000,\n"
-           << "  \"sliding_window\": 64\n"
+           << "  \"sliding_window\": 16\n"
            << "}\n";
       }
+      struct DfLayerW {
+        std::vector<float> an, fn, qn, kn, wq, wk, wv, wo, wg, wu, wd;
+      };
+      std::vector<float> df_fc, df_hn, df_on;
+      std::vector<DfLayerW> df_lw(2);
+      auto round_bf16 = [](const std::vector<float>& v, std::vector<uint16_t>& out_u16) {
+        std::vector<float> qf(v.size());
+        out_u16.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+          uint32_t bits = 0;
+          std::memcpy(&bits, &v[i], 4);
+          bits += 0x7FFFu + ((bits >> 16) & 1u);
+          const uint16_t h = static_cast<uint16_t>(bits >> 16);
+          out_u16[i] = h;
+          const uint32_t fb = static_cast<uint32_t>(h) << 16;
+          std::memcpy(&qf[i], &fb, 4);
+        }
+        return qf;
+      };
       {
         struct SfRec {
           std::string name;
@@ -3230,33 +3260,29 @@ int run_synthetic_kcheck(int dev) {
           std::vector<uint16_t> bf16;
         };
         std::vector<SfRec> recs;
-        auto to_bf16 = [](const std::vector<float>& v) {
-          std::vector<uint16_t> out(v.size());
-          for (size_t i = 0; i < v.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &v[i], 4);
-            bits += 0x7FFFu + ((bits >> 16) & 1u);
-            out[i] = static_cast<uint16_t>(bits >> 16);
-          }
-          return out;
+        auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v, std::vector<float>& dst_q) {
+          std::vector<uint16_t> u16;
+          dst_q = round_bf16(v, u16);
+          recs.push_back({name, std::move(shape), std::move(u16)});
         };
-        auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v) {
-          recs.push_back({name, std::move(shape), to_bf16(v)});
-        };
-        add_bf16("fc.weight", {H, 2 * H}, rand_vec(static_cast<size_t>(H) * 2 * H, 0.05f));
-        add_bf16("hidden_norm.weight", {H}, rand_norm(H));
-        add_bf16("norm.weight", {H}, rand_norm(H));
-        add_bf16("layers.0.input_layernorm.weight", {H}, rand_norm(H));
-        add_bf16("layers.0.post_attention_layernorm.weight", {H}, rand_norm(H));
-        add_bf16("layers.0.self_attn.q_norm.weight", {128}, rand_norm(128));
-        add_bf16("layers.0.self_attn.k_norm.weight", {128}, rand_norm(128));
-        add_bf16("layers.0.self_attn.q_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
-        add_bf16("layers.0.self_attn.k_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f));
-        add_bf16("layers.0.self_attn.v_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f));
-        add_bf16("layers.0.self_attn.o_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f));
-        add_bf16("layers.0.mlp.gate_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
-        add_bf16("layers.0.mlp.up_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
-        add_bf16("layers.0.mlp.down_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f));
+        add_bf16("fc.weight", {H, 2 * H}, rand_vec(static_cast<size_t>(H) * 2 * H, 0.05f), df_fc);
+        add_bf16("hidden_norm.weight", {H}, rand_norm(H), df_hn);
+        add_bf16("norm.weight", {H}, rand_norm(H), df_on);
+        for (int l = 0; l < 2; ++l) {
+          const std::string lp = "layers." + std::to_string(l) + ".";
+          auto& lw = df_lw[static_cast<size_t>(l)];
+          add_bf16(lp + "input_layernorm.weight", {H}, rand_norm(H), lw.an);
+          add_bf16(lp + "post_attention_layernorm.weight", {H}, rand_norm(H), lw.fn);
+          add_bf16(lp + "self_attn.q_norm.weight", {128}, rand_norm(128), lw.qn);
+          add_bf16(lp + "self_attn.k_norm.weight", {128}, rand_norm(128), lw.kn);
+          add_bf16(lp + "self_attn.q_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f), lw.wq);
+          add_bf16(lp + "self_attn.k_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f), lw.wk);
+          add_bf16(lp + "self_attn.v_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f), lw.wv);
+          add_bf16(lp + "self_attn.o_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f), lw.wo);
+          add_bf16(lp + "mlp.gate_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f), lw.wg);
+          add_bf16(lp + "mlp.up_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f), lw.wu);
+          add_bf16(lp + "mlp.down_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f), lw.wd);
+        }
 
         std::string hdr = "{";
         uint64_t off = 0;
@@ -3296,7 +3322,151 @@ int run_synthetic_kcheck(int dev) {
       int32_t pf_am = -1;
       eng.prefill(sl, prompt, true, &pf_lg, &pf_am);
       std::vector<int32_t> draft;
-      eng.dflash_propose(sl, pf_am, 7, draft, false, nullptr);
+      std::vector<float> df_logits;
+      eng.dflash_propose(sl, pf_am, 7, draft, true, &df_logits);
+
+      // FP64 CPU reference for the 2-layer DFlash drafter (L0 causal sliding win=16, L1 bidirectional full)
+      std::vector<std::vector<double>> ref_taps;
+      (void)cpu_ref_gemma4_last_logits(mf, mb, prompt, &ref_taps);
+      const auto* emb_ti = mf.tensor("token_embd.weight");
+      std::vector<float> emb_f(static_cast<size_t>(V) * H);
+      {
+        const uint8_t* esrc = mf.tensor_data(*emb_ti);
+        const size_t erb = emb_ti->nbytes / static_cast<size_t>(V);
+        for (int r = 0; r < V; ++r) quant::dequant_row(emb_ti->type, esrc + static_cast<size_t>(r) * erb, emb_f.data() + static_cast<size_t>(r) * H, H);
+      }
+      auto df_rms = [](const double* x, const float* w, int D, double* y) {
+        double sq = 0.0;
+        for (int i = 0; i < D; ++i) sq += x[i] * x[i];
+        const double inv = 1.0 / std::sqrt(sq / D + 1e-6);
+        for (int i = 0; i < D; ++i) y[i] = x[i] * inv * static_cast<double>(w[i]);
+      };
+      auto df_mv = [](const float* W, int M, int K, const double* x, double* y) {
+        for (int m = 0; m < M; ++m) {
+          double s = 0.0;
+          const float* wr = W + static_cast<size_t>(m) * K;
+          for (int k = 0; k < K; ++k) s += static_cast<double>(wr[k]) * x[k];
+          y[m] = s;
+        }
+      };
+      auto df_rope = [](double* v, int hd, int pos) {
+        const int half = hd / 2;
+        for (int p = 0; p < half; ++p) {
+          const double freq = std::pow(1000000.0, -2.0 * p / static_cast<double>(hd));
+          const double ang = pos * freq;
+          const double cs = std::cos(ang), sn = std::sin(ang);
+          const double x0 = v[p], x1 = v[p + half];
+          v[p] = x0 * cs - x1 * sn;
+          v[p + half] = x1 * cs + x0 * sn;
+        }
+      };
+      const int T_ctx = static_cast<int>(prompt.size());
+      const int Q_len = 8;  // 1 root + 7 masks
+      std::vector<std::vector<double>> ctx_feat(static_cast<size_t>(T_ctx), std::vector<double>(H));
+      for (int t = 0; t < T_ctx; ++t) {
+        std::vector<double> fc_tmp(H);
+        df_mv(df_fc.data(), H, 2 * H, ref_taps[static_cast<size_t>(t)].data(), fc_tmp.data());
+        df_rms(fc_tmp.data(), df_hn.data(), H, ctx_feat[static_cast<size_t>(t)].data());
+      }
+      std::vector<int32_t> ntoks(static_cast<size_t>(Q_len), 4);
+      ntoks[0] = pf_am;
+      std::vector<std::vector<double>> dx(static_cast<size_t>(Q_len), std::vector<double>(H));
+      for (int q = 0; q < Q_len; ++q) {
+        for (int i = 0; i < H; ++i) dx[static_cast<size_t>(q)][static_cast<size_t>(i)] = emb_f[static_cast<size_t>(ntoks[static_cast<size_t>(q)]) * H + i];
+      }
+      for (int l = 0; l < 2; ++l) {
+        const auto& lw = df_lw[static_cast<size_t>(l)];
+        const bool is_sl = (l == 0);
+        const bool is_ca = (l == 0);
+        const int tot = T_ctx + Q_len;
+        std::vector<std::vector<double>> K_all(static_cast<size_t>(tot), std::vector<double>(256));
+        std::vector<std::vector<double>> V_all(static_cast<size_t>(tot), std::vector<double>(256));
+        for (int t = 0; t < T_ctx; ++t) {
+          df_mv(lw.wk.data(), 256, H, ctx_feat[static_cast<size_t>(t)].data(), K_all[static_cast<size_t>(t)].data());
+          df_mv(lw.wv.data(), 256, H, ctx_feat[static_cast<size_t>(t)].data(), V_all[static_cast<size_t>(t)].data());
+          for (int h = 0; h < 2; ++h) {
+            std::vector<double> kn_o(128);
+            df_rms(K_all[static_cast<size_t>(t)].data() + h * 128, lw.kn.data(), 128, kn_o.data());
+            df_rope(kn_o.data(), 128, t);
+            std::copy(kn_o.begin(), kn_o.end(), K_all[static_cast<size_t>(t)].begin() + h * 128);
+          }
+        }
+        std::vector<std::vector<double>> Q_all(static_cast<size_t>(Q_len), std::vector<double>(512));
+        for (int q = 0; q < Q_len; ++q) {
+          std::vector<double> xn(H);
+          df_rms(dx[static_cast<size_t>(q)].data(), lw.an.data(), H, xn.data());
+          df_mv(lw.wq.data(), 512, H, xn.data(), Q_all[static_cast<size_t>(q)].data());
+          df_mv(lw.wk.data(), 256, H, xn.data(), K_all[static_cast<size_t>(T_ctx + q)].data());
+          df_mv(lw.wv.data(), 256, H, xn.data(), V_all[static_cast<size_t>(T_ctx + q)].data());
+          for (int h = 0; h < 4; ++h) {
+            std::vector<double> qn_o(128);
+            df_rms(Q_all[static_cast<size_t>(q)].data() + h * 128, lw.qn.data(), 128, qn_o.data());
+            df_rope(qn_o.data(), 128, T_ctx + q);
+            std::copy(qn_o.begin(), qn_o.end(), Q_all[static_cast<size_t>(q)].begin() + h * 128);
+          }
+          for (int h = 0; h < 2; ++h) {
+            std::vector<double> kn_o(128);
+            df_rms(K_all[static_cast<size_t>(T_ctx + q)].data() + h * 128, lw.kn.data(), 128, kn_o.data());
+            df_rope(kn_o.data(), 128, T_ctx + q);
+            std::copy(kn_o.begin(), kn_o.end(), K_all[static_cast<size_t>(T_ctx + q)].begin() + h * 128);
+          }
+        }
+        const double sc = 1.0 / std::sqrt(128.0);
+        for (int q = 0; q < Q_len; ++q) {
+          const int qpos = T_ctx + q;
+          const int tmin = is_sl ? std::max(0, qpos - 16 + 1) : 0;
+          const int tmax = is_ca ? qpos : (T_ctx + Q_len - 1);
+          std::vector<double> ao(512, 0.0);
+          for (int hq = 0; hq < 4; ++hq) {
+            const int hkv = hq / 2;
+            double m = -1e38;
+            std::vector<double> scores;
+            scores.reserve(static_cast<size_t>(tmax - tmin + 1));
+            for (int t = tmin; t <= tmax; ++t) {
+              double dp = 0.0;
+              for (int d = 0; d < 128; ++d) dp += Q_all[static_cast<size_t>(q)][hq * 128 + d] * K_all[static_cast<size_t>(t)][hkv * 128 + d];
+              dp *= sc;
+              scores.push_back(dp);
+              m = std::max(m, dp);
+            }
+            double lsum = 0.0;
+            for (double& s : scores) { s = std::exp(s - m); lsum += s; }
+            for (int t = tmin; t <= tmax; ++t) {
+              const double w = scores[static_cast<size_t>(t - tmin)] / lsum;
+              for (int d = 0; d < 128; ++d) ao[hq * 128 + d] += w * V_all[static_cast<size_t>(t)][hkv * 128 + d];
+            }
+          }
+          std::vector<double> po(H), xn2(H), hg(512), hu(512), md(H);
+          df_mv(lw.wo.data(), H, 512, ao.data(), po.data());
+          for (int i = 0; i < H; ++i) dx[static_cast<size_t>(q)][static_cast<size_t>(i)] += po[static_cast<size_t>(i)];
+          df_rms(dx[static_cast<size_t>(q)].data(), lw.fn.data(), H, xn2.data());
+          df_mv(lw.wg.data(), 512, H, xn2.data(), hg.data());
+          df_mv(lw.wu.data(), 512, H, xn2.data(), hu.data());
+          for (int i = 0; i < 512; ++i) {
+            const double gv = hg[static_cast<size_t>(i)];
+            hg[static_cast<size_t>(i)] = (gv / (1.0 + std::exp(-gv))) * hu[static_cast<size_t>(i)];
+          }
+          df_mv(lw.wd.data(), H, 512, hg.data(), md.data());
+          for (int i = 0; i < H; ++i) dx[static_cast<size_t>(q)][static_cast<size_t>(i)] += md[static_cast<size_t>(i)];
+        }
+      }
+      std::vector<float> ref_df_logits(static_cast<size_t>(7) * V);
+      int df_am_agree = 0;
+      for (int d = 0; d < 7; ++d) {
+        std::vector<double> hf(H), lg_d(V);
+        df_rms(dx[static_cast<size_t>(1 + d)].data(), df_on.data(), H, hf.data());
+        df_mv(emb_f.data(), V, H, hf.data(), lg_d.data());
+        int32_t ref_a = 0;
+        double best_v = -1e38;
+        for (int i = 0; i < V; ++i) {
+          const double sv = 30.0 * std::tanh(lg_d[static_cast<size_t>(i)] / 30.0);
+          ref_df_logits[static_cast<size_t>(d) * V + i] = static_cast<float>(sv);
+          if (sv > best_v) { best_v = sv; ref_a = i; }
+        }
+        if (d < static_cast<int>(draft.size()) && draft[static_cast<size_t>(d)] == ref_a) ++df_am_agree;
+      }
+      const float df_err = max_diff(ref_df_logits, df_logits);
+
       std::vector<int32_t> chain = {pf_am};
       chain.insert(chain.end(), draft.begin(), draft.end());
       std::vector<ChainVerifyOut> vo;
@@ -3306,9 +3476,10 @@ int run_synthetic_kcheck(int dev) {
       prompt_plus1.push_back(pf_am);
       const std::vector<float> ref_p1 = cpu_ref_gemma4_last_logits(mf, mb, prompt_plus1);
       const float ver_err = max_diff(ref_p1, vo[0].logits[0]);
-      const bool sf_ok = (eng.has_dflash() && eng.can_dflash(sl) && draft.size() == 7 && ver_err < 2e-4f);
-      std::printf("  [gemma4-synth] HF SafeTensors DFlash dir (BF16 config.json + model.safetensors): draft=%zu ver_err=%.2e %s\n",
-                  draft.size(), ver_err, sf_ok ? "PASS" : "FAIL");
+      const bool sf_ok = (eng.has_dflash() && eng.can_dflash(sl) && draft.size() == 7 &&
+                          df_err < 2e-2f && df_am_agree == 7 && ver_err < 2e-4f);
+      std::printf("  [gemma4-synth] HF SafeTensors 2L DFlash (L0 causal SWA + L1 bidir full): draft=%zu df_err=%.2e am=%d/7 ver_err=%.2e %s\n",
+                  draft.size(), df_err, df_am_agree, ver_err, sf_ok ? "PASS" : "FAIL");
       if (!sf_ok) ++fails;
       eng.close_slot(sl);
     }

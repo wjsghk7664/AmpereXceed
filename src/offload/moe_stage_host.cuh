@@ -1024,6 +1024,12 @@ namespace vx::offload {
           }
 #endif
         }
+        if (want_mmap && cfg.tail_defer && cfg.defer_fetch) {
+          if (mmap_mode == 1) {
+            fail("s3: VX_MMAP_OFFLOAD=1 cannot be combined with tail_defer + defer_fetch (deferred GPU stream requires pinned host_ptr)");
+          }
+          want_mmap = false;
+        }
         if (want_mmap) {
           const int want_bounce = std::max(1, std::min(E, MR * NU));
           const size_t bounce_b = static_cast<size_t>(want_bounce) * static_cast<size_t>(D.slot_bytes);

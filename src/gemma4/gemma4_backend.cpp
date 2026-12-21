@@ -1545,10 +1545,21 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   const bool batch = has_opt(opt, "batch");
   const bool check_inv = has_opt(opt, "check-invariance");
   const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref") || check_inv;
-  const int default_slots = std::max<int>(2, static_cast<int>(seqs.size()));
+  const int default_slots = (batch || check_inv) ? std::max<int>(2, static_cast<int>(seqs.size())) : 2;
   const int default_ctx = static_cast<int>(longest) + std::max({gen, bench_n, 256}) + 64;
 
   Gemma4Config c = parse_gemma4_config(opt, default_slots, default_ctx, keep ? 0 : 15, nullptr, true);
+  if (check_inv) {
+    const int need_rows = std::max<int>(2, static_cast<int>(seqs.size()));
+    if (c.max_rows < need_rows) {
+      fail("gemma4 run: --check-invariance with {} prompt(s) requires --max-rows >= {} (got {})",
+           seqs.size(), need_rows, c.max_rows);
+    }
+    if (c.max_requests < need_rows) {
+      fail("gemma4 run: --check-invariance with {} prompt(s) requires --max-requests >= {} (got {})",
+           seqs.size(), need_rows, c.max_requests);
+    }
+  }
   Gemma4Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 
@@ -1782,7 +1793,7 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     } else {
       fail("gemma4 run: --check-invariance needs at least 2 prompts or --max-requests/--max-rows >= 2");
     }
-    if (seqs.size() >= 3 && c.max_rows >= 4) {
+    if (seqs.size() >= 3 && c.max_rows >= 3) {
       std::vector<size_t> three = {0, 1, 2};
       std::vector<Seq> m(seqs.begin(), seqs.begin() + 3);
       run_batched_decode(m, gen, true, nullptr, nullptr, nullptr);
@@ -1794,16 +1805,27 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     double best_tps = 0.0;
     for (int rep = 0; rep < reps; ++rep) {
       eng.reset_stats();
-      const DecodeSeqResult br =
-          run_decode_sequence(eng, seqs[0].prompt, bench_n, eff_draft, false, nullptr, nullptr, nullptr);
-      const double tps = br.gen_sec > 0.0 ? static_cast<double>(br.produced) / br.gen_sec : 0.0;
-      best_tps = std::max(best_tps, tps);
-      const EngineStats bes = eng.stats();
-      std::printf("bench #%d: %d tok in %.3f s = %.2f tok/s", rep, br.produced, br.gen_sec, tps);
-      if (bes.dflash_windows > 0) {
-        std::printf(" (E[tau]=%.2f)", 1.0 + static_cast<double>(bes.dflash_accepted) / static_cast<double>(bes.dflash_windows));
+      if (batch) {
+        std::vector<Seq> bseqs = seqs;
+        double bsec = 0.0;
+        size_t btok = 0;
+        run_batched_decode(bseqs, bench_n, false, nullptr, &bsec, &btok);
+        const double tps = bsec > 0.0 ? static_cast<double>(btok) / bsec : 0.0;
+        best_tps = std::max(best_tps, tps);
+        std::printf("bench #%d (batch N=%zu): %zu tok in %.3f s = %.2f tok/s\n",
+                    rep, bseqs.size(), btok, bsec, tps);
+      } else {
+        const DecodeSeqResult br =
+            run_decode_sequence(eng, seqs[0].prompt, bench_n, eff_draft, false, nullptr, nullptr, nullptr);
+        const double tps = br.gen_sec > 0.0 ? static_cast<double>(br.produced) / br.gen_sec : 0.0;
+        best_tps = std::max(best_tps, tps);
+        const EngineStats bes = eng.stats();
+        std::printf("bench #%d: %d tok in %.3f s = %.2f tok/s", rep, br.produced, br.gen_sec, tps);
+        if (bes.dflash_windows > 0) {
+          std::printf(" (E[tau]=%.2f)", 1.0 + static_cast<double>(bes.dflash_accepted) / static_cast<double>(bes.dflash_windows));
+        }
+        std::printf("\n");
       }
-      std::printf("\n");
     }
     if (reps > 1) std::printf("bench best-of-%d: %.2f tok/s\n", reps, best_tps);
   }
@@ -1832,17 +1854,37 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     prompts.push_back(std::move(ids));
   }
 
-  const int default_slots = std::max<int>(2, static_cast<int>(prompts.size()));
-  const int default_ctx = static_cast<int>(longest) + 64;
-  Gemma4Config c = parse_gemma4_config(opt, default_slots, default_ctx, 0, nullptr, true);
-  Gemma4Engine eng(mf, mb, c);
-  std::printf("%s", eng.info().load_report.c_str());
-
   const bool check_chunks = has_opt(opt, "check-chunks");
   const bool check_together = has_opt(opt, "check-together");
   if (check_together && prompts.size() < 2) {
     fail("gemma4 prefill: --check-together requires at least 2 prompts");
   }
+  std::vector<int> check_chunk_sizes;
+  int max_check_chunk = 0;
+  if (check_chunks) {
+    const auto entries = split_str(get_opt(opt, "check-chunks"), ',');
+    if (entries.empty()) fail("gemma4 prefill: --check-chunks requires at least one chunk size");
+    for (const auto& cs : entries) {
+      if (cs.find(':') != std::string::npos) {
+        fail("gemma4 prefill: --check-chunks '{}' does not support :sub syntax on gemma4 (use plain chunk sizes such as 64,128)", cs);
+      }
+      const int ch = cli::parse_strict_int(cs, "--check-chunks");
+      if (ch < 1) fail("gemma4 prefill: invalid chunk size '{}' in --check-chunks", cs);
+      check_chunk_sizes.push_back(ch);
+      max_check_chunk = std::max(max_check_chunk, ch);
+    }
+  }
+
+  const int default_slots = check_together ? std::max<int>(2, static_cast<int>(prompts.size())) : 2;
+  const int default_ctx = static_cast<int>(longest) + 64;
+  Gemma4Config c = parse_gemma4_config(opt, default_slots, default_ctx, 0, nullptr, true);
+  const int base_chunk = c.prefill_chunk;
+  if (max_check_chunk > c.prefill_chunk) {
+    c.prefill_chunk = max_check_chunk;  // size max_batch and SWA ring headroom for largest requested check chunk
+  }
+  Gemma4Engine eng(mf, mb, c);
+  std::printf("%s", eng.info().load_report.c_str());
+
   const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref") || check_chunks || check_together;
   int fails = 0;
 
@@ -1853,7 +1895,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const int sl = eng.open_slot();
       int32_t next_tok = -1;
       const double t0 = now_sec();
-      eng.prefill(sl, prompts[i], false, nullptr, &next_tok, true, &all_lg[i]);
+      eng.prefill(sl, prompts[i], false, nullptr, &next_tok, true, &all_lg[i], base_chunk);
       const double dt = now_sec() - t0;
       eng.close_slot(sl);
       base_next[i] = next_tok;
@@ -1911,13 +1953,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     };
 
     if (check_chunks) {
-      const auto entries = split_str(get_opt(opt, "check-chunks"), ',');
-      if (entries.empty()) fail("gemma4 prefill: --check-chunks requires at least one chunk size");
-      for (const auto& cs : entries) {
-        const auto parts = split_str(cs, ':');
-        if (parts.empty()) fail("gemma4 prefill: empty entry in --check-chunks '{}'", get_opt(opt, "check-chunks"));
-        const int ch = cli::parse_strict_int(parts[0], "--check-chunks");
-        if (ch < 1) fail("gemma4 prefill: invalid chunk size '{}' in --check-chunks", cs);
+      for (int ch : check_chunk_sizes) {
         for (size_t i = 0; i < prompts.size(); ++i) {
           const int sl = eng.open_slot();
           std::vector<std::vector<float>> lg_ch;
@@ -1928,7 +1964,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
           const bool ok = same_logits(all_lg[i], base_next[i], lg_ch, next_ch, diff, first);
           fails += !ok;
           std::printf("%s chunk invariance %s: chunk %d vs chunk %d, %zu positions, %zu with any bit difference%s\n",
-                      ok ? "ok  " : "FAIL", files[i].c_str(), ch, c.prefill_chunk, lg_ch.size(), diff,
+                      ok ? "ok  " : "FAIL", files[i].c_str(), ch, base_chunk, lg_ch.size(), diff,
                       first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str());
         }
       }
@@ -1953,7 +1989,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       std::vector<std::vector<std::vector<float>>> tog_lg(prompts.size());
       std::vector<int32_t> tog_next(prompts.size(), -1);
       std::vector<size_t> off(prompts.size(), 0);
-      const size_t step_sz = static_cast<size_t>(std::max(1, std::min(c.prefill_chunk, 64)));
+      const size_t step_sz = static_cast<size_t>(std::max(1, std::min(base_chunk, 64)));
       bool any = true;
       while (any) {
         any = false;
@@ -1965,7 +2001,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                                      prompts[ri].begin() + static_cast<std::ptrdiff_t>(off[ri] + take));
           std::vector<std::vector<float>> part_lg;
           int32_t part_next = -1;
-          eng.prefill(slots[ri], slice, false, nullptr, &part_next, true, &part_lg);
+          eng.prefill(slots[ri], slice, false, nullptr, &part_next, true, &part_lg, base_chunk);
           for (auto& r : part_lg) tog_lg[ri].push_back(std::move(r));
           tog_next[ri] = part_next;
           off[ri] += take;
@@ -1989,7 +2025,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     if (reps >= 2) {
       const int sl = eng.open_slot();
       int32_t dummy = -1;
-      eng.prefill(sl, prompts[i], false, nullptr, &dummy, false, nullptr);
+      eng.prefill(sl, prompts[i], false, nullptr, &dummy, false, nullptr, base_chunk);
       eng.close_slot(sl);
     }
     double best_tps = 0.0;
@@ -1997,7 +2033,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const int sl = eng.open_slot();
       int32_t next_tok = -1;
       const double t0 = now_sec();
-      eng.prefill(sl, prompts[i], false, nullptr, &next_tok, false, nullptr);
+      eng.prefill(sl, prompts[i], false, nullptr, &next_tok, false, nullptr, base_chunk);
       const double dt = now_sec() - t0;
       const double tps = dt > 0.0 ? static_cast<double>(prompts[i].size()) / dt : 0.0;
       best_tps = std::max(best_tps, tps);
@@ -2023,9 +2059,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const int s2 = eng.open_slot();
       std::vector<float> lg1, lg2;
       int32_t am1 = -1, am2 = -1;
-      eng.prefill(s1, p, true, &lg1, &am1, false, nullptr);
+      eng.prefill(s1, p, true, &lg1, &am1, false, nullptr, base_chunk);
       const std::vector<int32_t> head(p.begin(), p.end() - tail_n);
-      eng.prefill(s2, head, false, nullptr, nullptr, false, nullptr);
+      eng.prefill(s2, head, false, nullptr, nullptr, false, nullptr, base_chunk);
       for (size_t k = p.size() - static_cast<size_t>(tail_n); k < p.size(); ++k) {
         StepOut so;
         eng.decode_batch({StepRowIn{s2, p[k], k + 1 == p.size(), 0, {}}}, so);

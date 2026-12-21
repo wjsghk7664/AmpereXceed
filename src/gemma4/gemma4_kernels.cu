@@ -873,6 +873,10 @@ __global__ void __launch_bounds__(128) k_g4_attn_splitkv(
   if (is_swa && sliding_window > 0) {
     const int win_start = pos - sliding_window + 1;
     if (win_start > t_min) t_min = win_start;
+    if (bidirectional_block) {
+      const int win_end = pos + sliding_window - 1;
+      if (win_end < t_max) t_max = win_end;
+    }
   }
   const int total_t = (t_max >= t_min) ? (t_max - t_min + 1) : 0;
   const int per_sp = (total_t + n_splits - 1) / n_splits;

@@ -38,11 +38,12 @@ struct DFlashSpec {
   int32_t mask_token_id = 4;
   std::vector<int32_t> target_layer_ids;
   std::vector<bool> layer_is_sliding;
+  std::vector<bool> layer_is_causal;
   float rms_eps = 1e-6f;
   float rope_base = 1000000.0f;
   int sliding_window = 2048;
   float final_logit_softcap = 30.0f;
-  float input_embedding_scale = 0.0f;  // 0 = 1.0f (or target sqrt(H) if configured)
+  float input_embedding_scale = 0.0f;  // 0 = 1.0f (raw unscaled embeddings per z-lab/dflash)
 
   int q_dim() const { return n_head * head_dim; }
   int kv_dim() const { return n_head_kv * head_dim; }

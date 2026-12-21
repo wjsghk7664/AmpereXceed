@@ -4928,7 +4928,10 @@ void test_v061_cross_audit_regressions() {
     fs::create_directories(root / "fitq_ok", ec);
     fs::create_directories(root / "fitq_empty", ec);
     fs::create_directories(root / "fitq_two", ec);
+    fs::create_directories(root / "dflash_ok", ec);
+    fs::create_directories(root / "dflash_incomplete", ec);
     fs::create_directories(outside / "fitq_out", ec);
+    fs::create_directories(outside / "dflash_out", ec);
 
     auto touch = [](const fs::path& p) {
       std::ofstream f(p, std::ios::binary | std::ios::trunc);
@@ -4938,8 +4941,13 @@ void test_v061_cross_audit_regressions() {
     touch(root / "fitq_ok" / "model.fitq");
     touch(root / "fitq_two" / "a.fitq");
     touch(root / "fitq_two" / "b.fitq");
+    touch(root / "dflash_ok" / "config.json");
+    touch(root / "dflash_ok" / "model.safetensors");
+    touch(root / "dflash_incomplete" / "config.json");
     touch(outside / "escape.gguf");
     touch(outside / "fitq_out" / "model.fitq");
+    touch(outside / "dflash_out" / "config.json");
+    touch(outside / "dflash_out" / "model.safetensors");
 
     std::string err;
     check(vx::serve::validate_swap_path((root / "model.gguf").string(), "model", root, true, true, err),
@@ -4962,6 +4970,18 @@ void test_v061_cross_audit_regressions() {
     check(!vx::serve::validate_swap_path((outside / "fitq_out").string(), "model", root, true, true, err) &&
               err.find("escapes") != std::string::npos,
           "R1-P1 #5: outside FITQ directory rejected by --swap-dir");
+    // [Codex R2 P1-4] Official HF SafeTensors DFlash directory swap validation + --swap-dir containment
+    check(vx::serve::validate_swap_path((root / "dflash_ok").string(), "drafter", root, true, false, err, true),
+          "R2-P1 #4: HF SafeTensors DFlash directory inside --swap-dir accepted for drafter");
+    check(vx::serve::validate_swap_path((root / "dflash_ok").string(), "drafter", {}, true, false, err, true),
+          "R2-P1 #4: HF SafeTensors DFlash directory accepted for drafter without --swap-dir");
+    check(!vx::serve::validate_swap_path((root / "dflash_incomplete").string(), "drafter", root, true, false, err, true),
+          "R2-P1 #4: directory missing model.safetensors rejected for drafter");
+    check(!vx::serve::validate_swap_path((root / "fitq_ok").string(), "drafter", root, true, false, err, true),
+          "R2-P1 #4: FITQ directory without config.json+model.safetensors rejected for drafter");
+    check(!vx::serve::validate_swap_path((outside / "dflash_out").string(), "drafter", root, true, false, err, true) &&
+              err.find("escapes") != std::string::npos,
+          "R2-P1 #4: outside HF SafeTensors DFlash directory rejected by --swap-dir");
 
     fs::remove_all(base, ec);
   }
@@ -5464,7 +5484,8 @@ void test_v070_gemma4_spm_and_serve_protocol() {
                 j_bad["choices"][0]["finish_reason"] == "stop",
             "gemma4 strict finish_tool_call suppresses invalid call missing required key");
 
-      // HTTP 400 on unsatisfiable parameters:false and unsupported strict keyword 'pattern'
+      // HTTP 400 on unsatisfiable parameters:false, unsupported strict keyword 'pattern',
+      // and strict:true with declared properties missing additionalProperties:false (Codex R2 P1-2)
       json req_false = req_strict;
       req_false["tools"][0]["function"]["parameters"] = false;
       check(api.chat(req_false.dump()).reply.status == 400,
@@ -5473,6 +5494,14 @@ void test_v070_gemma4_spm_and_serve_protocol() {
       req_pat["tools"][0]["function"]["parameters"]["properties"]["city"]["pattern"] = "^[A-Z]+$";
       check(api.chat(req_pat.dump()).reply.status == 400,
             "gemma4 strict:true rejects unsupported JSON Schema keyword 'pattern' with HTTP 400");
+      json req_open_ap = req_strict;
+      req_open_ap["tools"][0]["function"]["parameters"].erase("additionalProperties");
+      check(api.chat(req_open_ap.dump()).reply.status == 400,
+            "R2-P1 #2: gemma4 strict:true with declared properties and omitted additionalProperties returns HTTP 400");
+      json req_true_ap = req_strict;
+      req_true_ap["tools"][0]["function"]["parameters"]["additionalProperties"] = true;
+      check(api.chat(req_true_ap.dump()).reply.status == 400,
+            "R2-P1 #2: gemma4 strict:true with declared properties and additionalProperties:true returns HTTP 400");
     }
 
     sched.stop();

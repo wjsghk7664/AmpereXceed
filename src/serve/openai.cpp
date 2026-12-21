@@ -2609,6 +2609,11 @@ struct Api::Impl {
           }
         }
 
+        if (strict && !entries.empty() && allow_extra) {
+          throw std::runtime_error(
+              "Gemma 4 strict tool schema with declared properties requires additionalProperties: false");
+        }
+
         std::string extra_pair;
         if (allow_extra) {
           if (extra_val_rule == "vxg4val") {

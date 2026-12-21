@@ -8278,7 +8278,7 @@ int main(int argc, char** argv) {
       };
       const auto sc_wddm_tpep = vx::plan::startup_candidates(in_wddm_tpep, {});
       check(!sc_wddm_tpep.empty() &&
-                std::any_of(sc_wddm_tpep.begin(), sc_wddm_tpep.end(), [](const auto& s) { return s.feasible; }),
+                std::any_of(sc_wddm_tpep.begin(), sc_wddm_tpep.end(), [](const auto& s) { return s.multi_card && s.feasible; }),
             "PASS 60: multi-card TP+EP startup_candidates respects wddm_clamped_bytes");
 
       vx::plan::Inputs in_wddm_hi = in_tcc;

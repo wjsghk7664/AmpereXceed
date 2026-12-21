@@ -576,7 +576,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 
 std::vector<int32_t> end_tokens(const Tokenizer& t) {
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>"})
     if (int32_t id = t.find(s); id >= 0) e.push_back(id);
   if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
   return e;
@@ -1137,6 +1137,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
           def_model_id = gname->s;
         }
       }
+    } else if (hp.is_gemma4()) {
+      def_model_id = (hp.n_embd == 2816 && hp.n_layer == 30) ? "gemma4-26b-a4b" : "gemma4";
+      if (hp.n_embd == 2816 && hp.n_layer == 30) c.model_meta.parameter_size = "26B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
     } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
@@ -1281,7 +1290,7 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
     if (m.mb) {
       const bool eff_tp_ep =
           (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
-          (m.mb->hp.is_mistral5() && in.cards.size() > 1);
+          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && in.cards.size() > 1);
       plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
@@ -1322,6 +1331,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   load_model(a, init_rt->m, want_gpu);
   if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
     plan::validate_mistral5_cli_opts(a.opt, sel);
+  } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
+    plan::validate_gemma4_cli_opts(a.opt, sel);
   }
   bool cached = false;
   std::optional<probe::Result> pr;
@@ -1650,6 +1661,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (next_rt->m.mb && next_rt->m.mb->hp.is_mistral5()) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_mistral5_cli_opts(next_a.opt, next_sel);
+      } else if (next_rt->m.mb && next_rt->m.mb->hp.is_gemma4()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
@@ -1861,6 +1875,9 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
     const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
                             (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const bool is_gemma4 = !is_mistral &&
+                           ((m.mb && m.mb->hp.is_gemma4()) ||
+                            (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
     static constexpr const char* kFallbackChatMl =
         "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n"
@@ -1874,7 +1891,22 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
         "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
         "{% endif %}"
         "{% endfor %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
+    static constexpr const char* kFallbackGemma4 =
+        "{{- bos_token }}"
+        "{%- if enable_thinking is defined and enable_thinking or (messages and messages[0]['role'] in ['system', 'developer']) %}"
+        "<|turn>system\n{%- if enable_thinking is defined and enable_thinking %}<|think|>\n{%- endif %}"
+        "{%- if messages and messages[0]['role'] in ['system', 'developer'] %}{{ messages[0]['content'] | trim }}{%- endif %}"
+        "<turn|>\n{%- endif %}"
+        "{%- for message in messages %}"
+        "{%- if message['role'] in ['system', 'developer'] and loop.first %}{% continue %}{% endif %}"
+        "{%- set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
+        "<|turn>{{ role }}\n{{ message['content'] }}<turn|>\n"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}<|turn>model\n"
+        "{%- if enable_thinking is defined and not enable_thinking %}<|channel>thought\n<channel|>{%- endif %}"
+        "{%- endif %}";
+    fallback_tmpl = std::make_unique<ChatTemplate>(
+        is_gemma4 ? kFallbackGemma4 : (is_mistral ? kFallbackMistral : kFallbackChatMl), bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m, backend.get());
@@ -2442,7 +2474,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.tp_ep =
-      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) || (m.mb->hp.is_mistral5() && plan_cards.size() > 1);
+      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) ||
+      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && plan_cards.size() > 1);
   if (m.mb->hp.is_mistral5()) {
     bi.drafter = mvp.mistral5_mtp_active;
     ni.mtp_found = mvp.mistral5_mtp_active;
@@ -3104,9 +3137,13 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   if (n_turns >= 2) {  // conversation reuse: turn t = previous prompt + reply + follow-up, with and without reuse
     const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
                             (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const bool is_gemma4 = !is_mistral &&
+                           ((m.mb && m.mb->hp.is_gemma4()) ||
+                            (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
     const auto fu = m.tok->encode(
-        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
-                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+                  : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                                : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {

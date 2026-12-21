@@ -37,6 +37,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
@@ -653,9 +654,9 @@ class GpuBackend final : public Backend {
           !c.prefill_allowed || std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") != c.tracks_off.end();
       const uint64_t tier_v = bgt_tier_vram_outer > 0 ? bgt_tier_vram_outer : bgt_vram_outer;
       const int plan_slots =
-          pin_slots ? slots : (auto_kv_on_outer ? std::min(slots, plan::recommended_serve_slots(tier_v)) : slots);
+          pin_slots ? slots : (auto_kv_on_outer ? plan::recommended_serve_slots(tier_v) : slots);
       const int plan_ctx =
-          pin_ctx ? c.max_context : (auto_kv_on_outer ? std::min(c.max_context, plan::recommended_serve_context(tier_v)) : c.max_context);
+          pin_ctx ? c.max_context : (auto_kv_on_outer ? plan::recommended_serve_context(tier_v) : c.max_context);
       const bool kv_cli_explicit = eff_opts.count("kv") > 0 && get(eff_opts, "kv", "") != "auto";
       const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(c.sel, initial_kv_mode, kv_cli_explicit);
       plan::ModelVramPlanOptions vp_opts{};
@@ -833,7 +834,7 @@ class GpuBackend final : public Backend {
           slots = kv_bgt.slots;
           c.max_requests = slots;
         }
-        if (!pin_ctx && kv_bgt.ctx < c.max_context) {
+        if (!pin_ctx) {
           c.max_context = kv_bgt.ctx;
         }
         if (log_summary) {
@@ -1514,6 +1515,10 @@ class GpuBackend final : public Backend {
           }
           std::fprintf(stderr,
                        "[vx serve] note: standalone VX_DFLASH2_MODEL active; skipping auto-load of unused embedded MTP drafter (saves ~0.8 GB VRAM; set VX_DFLASH2_HYBRID_MTP=1 to keep MTP)\n");
+          if (!has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram) && mb.has_embedded_mtp) {
+            std::fprintf(stderr,
+                         "[vx serve] tip: on 8-12 GB offload GPUs, DFlash2 accelerates code/structured output while built-in Native MTP (unset VX_DFLASH2_MODEL) leaves more VRAM for MoE experts on long prose\n");
+          }
         } else {
           if (d2_model_on && !d2_can_attach_topology) {
             std::fprintf(stderr,
@@ -1698,7 +1703,7 @@ class GpuBackend final : public Backend {
         if (fit.clamped) {
           const char* env_kvr = std::getenv("VX_KV_RAM");
           const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
-          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 2048) {
+          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 1024) {
             const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
             c.kv_ram_overflow = true;
@@ -1970,7 +1975,7 @@ class GpuBackend final : public Backend {
           c.max_requests = slots;
           sc.max_req = slots;
         }
-        if (!pin_ctx && c.max_context > plan::recommended_serve_context(fb_tier_vram)) {
+        if (!pin_ctx) {
           c.max_context = plan::recommended_serve_context(fb_tier_vram);
         }
       }
@@ -2074,7 +2079,7 @@ class GpuBackend final : public Backend {
         if (fit.clamped) {
           const char* env_kvr = std::getenv("VX_KV_RAM");
           const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
-          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 2048) {
+          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 1024) {
             const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
             c.kv_ram_overflow = true;
@@ -3746,6 +3751,7 @@ class GpuBackend final : public Backend {
 
 std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
   if (mb.hp.is_mistral5()) return mistral5::make_gpu_backend(mf, mb, o, notes);
+  if (mb.hp.is_gemma4()) return gemma4::make_gpu_backend(mf, mb, o, notes);
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 

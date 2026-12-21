@@ -13,6 +13,8 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -93,6 +95,10 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     "flash-dmtp": (
         "karwin7664/vx-p6-ko-dmtp",
         "Qwen3.8-Flash-Next Block-8 T1-conditioned DMTP drafter (1.23 GB)",
+    ),
+    "gemma4-26b-dflash": (
+        "z-lab/gemma-4-26B-A4B-it-DFlash",
+        "Gemma 4 26B-A4B Block-16 DFlash drafter (5L, shares target emb/lm_head)",
     ),
 }
 
@@ -600,10 +606,67 @@ def verify_local_dir(out_dir: Path) -> int:
     return 0 if bad == 0 else 1
 
 
+def detect_local_gpus() -> List[Tuple[str, float]]:
+    """Best-effort zero-dependency GPU VRAM probe via nvidia-smi."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        r = subprocess.run(
+            [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if r.returncode != 0:
+            return []
+        out: List[Tuple[str, float]] = []
+        for line in r.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    mib = float(parts[1])
+                    out.append((parts[0], mib / 1024.0))
+                except ValueError:
+                    pass
+        return out
+    except Exception:
+        return []
+
+
+def print_gpu_recommendations() -> None:
+    gpus = detect_local_gpus()
+    if gpus:
+        n = len(gpus)
+        total_gb = sum(v for _, v in gpus)
+        min_gb = min(v for _, v in gpus)
+        names = ", ".join(f"{nm} ({gb:.0f} GB)" for nm, gb in gpus)
+        print(f"Detected GPU(s): {names}")
+        if total_gb >= 60.0:
+            rec = "flash-4.2bpw + flash-dflash2  OR  qwen4-5.1bpw + qwen4-dflash2-b16"
+        elif total_gb >= 36.0:
+            rec = "qwen4-5.1bpw + qwen4-dflash2-b16  OR  flash-3.4bpw + flash-dflash2"
+        elif n >= 2 and total_gb >= 20.0:
+            rec = "qwen4-4.2bpw (auto dual-GPU TP+EP) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+        elif min_gb >= 20.0:
+            rec = "qwen4-4.2bpw (or qwen4-3.4bpw for 100% VRAM) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+        elif min_gb >= 14.0:
+            rec = "qwen4-2.2bpw (100% VRAM) or qwen4-4.2bpw (offload) + qwen4-dflash2-b16"
+        elif min_gb >= 10.0:
+            rec = "qwen4-4.2bpw (Native MTP built-in; add qwen4-dflash2-b16 for code/structured)  OR  Gemma 4 26B-A4B Q4 + gemma4-26b-dflash"
+        else:
+            rec = "Gemma 4 26B-A4B Q4/IQ4_XS (low dense footprint) + gemma4-26b-dflash  OR  qwen4-2.2bpw / qwen4-4.2bpw (8 GB offload, 1x8K OOB)"
+        print(f"Recommended for your GPU: {rec}\n")
+
+
 def print_presets() -> None:
+    print_gpu_recommendations()
     print("Curated AmpereXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
     for key, (repo, desc) in PRESETS.items():
-        print(f"  {key:<16} -> {repo:<45}  {desc}")
+        print(f"  {key:<18} -> {repo:<45}  {desc}")
+    print("\nNote: For standard Gemma 4 26B-A4B GGUFs (e.g., unsloth/gemma-4-26B-A4B-it-GGUF),")
+    print("      download a single quant file (IQ4_XS / Q4_K_M / Q8_0) and pair with `vx pull gemma4-26b-dflash`.")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -1782,6 +1782,7 @@ MoeStage::Placement MoeStage::placement() const {
     p.host_blobs.resize(impl_->hex.size(), nullptr);
     for (size_t i = 0; i < impl_->hex.size(); ++i) p.host_blobs[i] = impl_->hex[i].blob;
   }
+  p.mmap_offload = impl_->mmap_offload_active;
   return p;
 }
 void MoeStage::hold(bool on) {

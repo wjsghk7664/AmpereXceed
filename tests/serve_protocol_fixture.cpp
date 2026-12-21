@@ -5066,6 +5066,286 @@ void test_v061_cross_audit_regressions() {
   }
 }
 
+void test_v070_gemma4_spm_and_serve_protocol() {
+  static constexpr const char* kG4Tmpl =
+      "{{- bos_token }}"
+      "{% for message in messages %}"
+      "<|turn>{{ message['role'] }}\n{{ message['content'] }}<turn|>\n"
+      "{% endfor %}"
+      "{% if add_generation_prompt %}<|turn>model\n{% endif %}";
+
+  auto make_g4_vocab = [&](bool use_scores_only) {
+    vx::serve::VocabData vd;
+    vd.model = "llama";
+    vd.pre = "gemma4";
+    vd.add_bos = true;
+    vd.add_space_prefix = false;  // Gemma 4 uses prepend_scheme="never" (▁ only for actual spaces)
+    auto add_tok = [&](std::string s, vx::serve::TokenType tp, float score = -10.0f) -> int32_t {
+      const int32_t id = static_cast<int32_t>(vd.tokens.size());
+      vd.tokens.push_back(std::move(s));
+      vd.types.push_back(tp);
+      vd.scores.push_back(score);
+      return id;
+    };
+    vd.pad = add_tok("<pad>", vx::serve::kTokControl);
+    vd.eos = add_tok("<eos>", vx::serve::kTokControl);
+    vd.bos = add_tok("<bos>", vx::serve::kTokControl);
+    (void)add_tok("<unk>", vx::serve::kTokUnknown);
+    (void)add_tok("<|turn>", vx::serve::kTokControl);
+    (void)add_tok("<turn|>", vx::serve::kTokControl);
+    (void)add_tok("<|channel>", vx::serve::kTokControl);
+    (void)add_tok("<channel|>", vx::serve::kTokControl);
+    (void)add_tok("<|tool_call>", vx::serve::kTokControl);
+    (void)add_tok("<tool_call|>", vx::serve::kTokControl);
+    (void)add_tok("<|\"|>", vx::serve::kTokControl);
+    // 256 hex byte fallback tokens <0x00>..<0xFF>
+    for (int b = 0; b < 256; ++b) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+      (void)add_tok(buf, vx::serve::kTokByte, -100.0f);
+    }
+    // Metaspace ▁ (E2 96 81) and printable ASCII chars
+    const std::string meta = "\xE2\x96\x81";
+    (void)add_tok(meta, vx::serve::kTokNormal, -5.0f);
+    for (int c = 0x21; c <= 0x7E; ++c) {
+      (void)add_tok(std::string(1, static_cast<char>(c)), vx::serve::kTokNormal, -5.0f);
+    }
+    (void)add_tok("\n", vx::serve::kTokNormal, -5.0f);
+    // Merged SPM pieces
+    (void)add_tok("he", vx::serve::kTokNormal, -2.0f);
+    (void)add_tok("ll", vx::serve::kTokNormal, -2.0f);
+    (void)add_tok("hell", vx::serve::kTokNormal, -1.5f);
+    (void)add_tok("hello", vx::serve::kTokNormal, -1.0f);
+    (void)add_tok(meta + "world", vx::serve::kTokNormal, -1.0f);
+    (void)add_tok("th", vx::serve::kTokNormal, -2.0f);
+    (void)add_tok("ou", vx::serve::kTokNormal, -2.0f);
+    (void)add_tok("gh", vx::serve::kTokNormal, -2.0f);
+    (void)add_tok("thou", vx::serve::kTokNormal, -1.5f);
+    (void)add_tok("though", vx::serve::kTokNormal, -1.2f);
+    (void)add_tok("thought", vx::serve::kTokNormal, -1.0f);
+    if (!use_scores_only) {
+      vd.merges = {
+          "h e",
+          "l l",
+          "he ll",
+          "hell o",
+          "t h",
+          "o u",
+          "g h",
+          "th ou",
+          "thou gh",
+          "though t",
+      };
+      vd.scores.clear();
+    }
+    vd.chat_template = kG4Tmpl;
+    return vd;
+  };
+
+  // 1) SPM-BPE merges round-trip (ASCII + metaspace + <0xNN> Korean UTF-8 byte fallback + special tokens)
+  {
+    vx::serve::Tokenizer tok(make_g4_vocab(false));
+    const std::string ko_s = "hello \xED\x95\x9C\xEA\xB8\x80!";
+    const auto ids = tok.encode(ko_s, false);
+    check(!ids.empty(), "gemma4 SPM encodes ASCII + Korean UTF-8 byte fallback");
+    check(tok.decode(ids) == ko_s, "gemma4 SPM round-trips ASCII + Korean UTF-8 exactly");
+
+    // add_space_prefix must apply ONLY at segment 0, never after special tokens (<|turn>model\n)
+    const std::string sp_s = "<|turn>model\nhello<turn|>";
+    const auto sp_ids = tok.encode(sp_s, true);
+    check(tok.decode(sp_ids) == sp_s,
+          "gemma4 SPM preserves special tokens without injecting stray leading spaces after <|turn>");
+
+    // ProseTable::from_tokens recognizes <|channel> / <channel|> as lossless Reasoning markers
+    const auto pt = vx::spec::ProseTable::from_tokens(
+        static_cast<size_t>(tok.n_vocab()),
+        [&](size_t i) -> std::string_view { return tok.token_bytes(static_cast<int32_t>(i)); },
+        [&](size_t i) -> bool { return tok.is_special(static_cast<int32_t>(i)); });
+    const int32_t ch_open_id = tok.find("<|channel>");
+    const int32_t ch_close_id = tok.find("<channel|>");
+    check(pt && ch_open_id >= 0 && ch_close_id >= 0 &&
+              pt->think_tag[static_cast<size_t>(ch_open_id)] == 1 &&
+              pt->think_tag[static_cast<size_t>(ch_close_id)] == 2,
+          "gemma4 ProseTable::from_tokens detects <|channel> and <channel|> reasoning delimiters");
+  }
+
+  // 2) Scores-only SPM fallback when tokenizer.ggml.merges is absent
+  {
+    vx::serve::Tokenizer tok(make_g4_vocab(true));
+    const auto ids = tok.encode("hello", false);
+    check(tok.decode(ids) == "hello", "gemma4 scores-only SPM encodes and decodes cleanly");
+  }
+
+  // 3) HF tokenizer.json loader for Gemma 4 Metaspace + BPE + added_tokens
+  {
+    namespace fs = std::filesystem;
+    const fs::path tj_p = fs::temp_directory_path() / "vx_test_g4_tokenizer.json";
+    {
+      std::ofstream f(tj_p, std::ios::binary | std::ios::trunc);
+      f << R"({
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
+        "added_tokens": [
+          {"id": 0, "content": "<pad>", "special": true},
+          {"id": 1, "content": "<eos>", "special": true},
+          {"id": 2, "content": "<bos>", "special": true},
+          {"id": 4, "content": "<turn|>", "special": true}
+        ],
+        "model": {
+          "type": "BPE",
+          "vocab": {
+            "<pad>": 0, "<eos>": 1, "<bos>": 2, "\u2581": 3, "<turn|>": 4,
+            "h": 5, "i": 6, "\u2581h": 7, "\u2581hi": 8
+          },
+          "merges": [["\u2581", "h"], ["\u2581h", "i"]]
+        }
+      })";
+    }
+    const auto vd = vx::serve::load_vocab_hf_tokenizer_json(tj_p);
+    check(vd.pre == "gemma4" && vd.bos == 2 && vd.eos == 1 && vd.tokens.size() == 9 && vd.merges.size() == 2,
+          "load_vocab_hf_tokenizer_json parses Gemma 4 Metaspace BPE & added_tokens");
+    vx::serve::Tokenizer htok(vd);
+    const auto ids = htok.encode("hi", false);
+    check(ids.size() == 1 && ids[0] == 8 && htok.decode(ids) == " hi",
+          "HF tokenizer.json Metaspace prepend_scheme=always encodes 'hi' to single ▁hi token 8");
+    const auto after_sp = htok.encode("<turn|>hi", true);
+    check(after_sp.size() == 3 && after_sp[0] == 4 && htok.decode(after_sp) == "<turn|>hi",
+          "HF tokenizer.json add_space_prefix applies only at segment 0, never after special tokens");
+    std::error_code ec;
+    fs::remove(tj_p, ec);
+  }
+
+  // 4) OpenAI Gemma 4 Serving Dialect: <|channel>thought\n...<channel|> + <|tool_call>call:NAME{...}<tool_call|>
+  {
+    vx::serve::Tokenizer tok(make_g4_vocab(false));
+    vx::serve::ChatTemplate tmpl(kG4Tmpl, "<bos>", "<turn|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), 5);  // <turn|> = id 5
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "gemma4-26b-a4b";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const json tools = json::array({
+        json{{"type", "function"},
+             {"function",
+              {{"name", "get_weather"},
+               {"description", "Weather lookup"},
+               {"parameters",
+                {{"type", "object"},
+                 {"properties",
+                  {{"city", {{"type", "string"}}},
+                   {"days", {{"type", "integer"}}},
+                   {"metric", {{"type", "boolean"}}},
+                   {"tags", {{"type", "array"}}},
+                   {"meta", {{"type", "object"}}}}},
+                 {"required", {"city"}}}}}}},
+    });
+
+    const std::string scripted =
+        "<|channel>thought\nplan step 1<channel|>Checking!\n"
+        "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,days:3,metric:true,"
+        "tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],meta:{unit:<|\"|>C<|\"|>}}<tool_call|>";
+    auto script_toks = tok.encode(scripted, true);
+    script_toks.push_back(5);  // <turn|>
+
+    // 4a. Non-streaming thinking + Gemma 4 DSL tool call
+    backend.set_script(script_toks);
+    const json req_ns = {
+        {"model", "gemma4-26b-a4b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Seoul weather?"}}})},
+        {"tools", tools},
+        {"tool_choice", "auto"},
+        {"temperature", 0},
+        {"stream", false},
+    };
+    auto res_ns = api.chat(req_ns.dump());
+    check(res_ns.reply.status == 200, "gemma4 non-stream chat returns 200");
+    const json j_ns = json::parse(res_ns.reply.body);
+    check(j_ns["choices"][0]["finish_reason"] == "tool_calls", "gemma4 non-stream finish_reason=tool_calls");
+    check(j_ns["choices"][0]["message"]["reasoning_content"] == "plan step 1",
+          "gemma4 non-stream extracts <|channel>thought\\n...<channel|> into reasoning_content");
+    check(j_ns["choices"][0]["message"]["content"] == "Checking!",
+          "gemma4 non-stream extracts visible content cleanly");
+    const json& tc0 = j_ns["choices"][0]["message"]["tool_calls"][0];
+    check(tc0["function"]["name"] == "get_weather", "gemma4 non-stream parses tool function name");
+    const json args0 = json::parse(tc0["function"]["arguments"].get<std::string>());
+    check(args0["city"] == "Seoul" && args0["days"] == 3 && args0["metric"] == true &&
+              args0["tags"].size() == 2 && args0["tags"][0] == "a" && args0["tags"][1] == "b" &&
+              args0["meta"]["unit"] == "C",
+          "gemma4 non-stream parses nested strings, numbers, bools, arrays, and objects from call:NAME{...}");
+
+    // 4b. Token-by-token SSE streaming parity
+    backend.set_script(script_toks);
+    json req_st = req_ns;
+    req_st["stream"] = true;
+    auto res_st = api.chat(req_st.dump());
+    check(res_st.stream != nullptr, "gemma4 stream opens EventQueue");
+    std::string st_reason, st_content, st_name, st_args, st_fin;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!res_st.stream->pop(ev, 5000, to)) { check(!to, "gemma4 stream timed out"); break; }
+      if (ev == "[DONE]") break;
+      const json c = json::parse(ev);
+      if (!c.contains("choices") || c["choices"].empty()) continue;
+      const json& ch = c["choices"][0];
+      const json& dl = ch["delta"];
+      if (dl.contains("reasoning_content") && dl["reasoning_content"].is_string())
+        st_reason += dl["reasoning_content"].get<std::string>();
+      if (dl.contains("content") && dl["content"].is_string())
+        st_content += dl["content"].get<std::string>();
+      if (dl.contains("tool_calls") && dl["tool_calls"].is_array() && !dl["tool_calls"].empty()) {
+        const json& fn = dl["tool_calls"][0]["function"];
+        if (fn.contains("name") && fn["name"].is_string()) st_name += fn["name"].get<std::string>();
+        if (fn.contains("arguments") && fn["arguments"].is_string()) st_args += fn["arguments"].get<std::string>();
+      }
+      if (!ch["finish_reason"].is_null()) st_fin = ch["finish_reason"].get<std::string>();
+    }
+    check(st_reason == "plan step 1" && st_name == "get_weather" && st_fin == "tool_calls" &&
+              json::parse(st_args) == args0,
+          "gemma4 SSE streaming matches non-streaming reasoning + tool_calls identically");
+
+    // 4c. reasoning_budget_tokens closes <|channel>thought automatically with <channel|>
+    auto long_think = tok.encode("<|channel>thought\nabcdefghijklmnopqrstuvwxyz", true);
+    long_think.push_back(5);
+    backend.set_script(long_think);
+    json req_bud = {
+        {"model", "gemma4-26b-a4b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+        {"reasoning_budget_tokens", 4},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"stream", false},
+    };
+    auto res_bud = api.chat(req_bud.dump());
+    check(res_bud.reply.status == 200, "gemma4 reasoning_budget_tokens request returns 200");
+    const json j_bud = json::parse(res_bud.reply.body);
+    check(j_bud["choices"][0]["message"].contains("reasoning_content") &&
+              j_bud["choices"][0]["message"]["reasoning_content"] == "ab" &&
+              j_bud["choices"][0]["message"]["content"].is_string() &&
+              !j_bud["choices"][0]["message"]["content"].get<std::string>().empty(),
+          "gemma4 reasoning_budget_tokens injects <channel|> and transitions to visible content");
+
+    // 4d. Even reasoning_budget_tokens=1 preserves the "thought" channel header before injecting <channel|>
+    backend.set_script(long_think);
+    req_bud["reasoning_budget_tokens"] = 1;
+    auto res_bud1 = api.chat(req_bud.dump());
+    check(res_bud1.reply.status == 200, "gemma4 reasoning_budget_tokens=1 returns 200");
+    const json j_bud1 = json::parse(res_bud1.reply.body);
+    check(j_bud1["choices"][0]["message"]["content"].is_string() &&
+              j_bud1["choices"][0]["message"]["content"].get<std::string>().find("<|channel>") == std::string::npos &&
+              !j_bud1["choices"][0]["message"]["content"].get<std::string>().empty(),
+          "gemma4 reasoning_budget_tokens=1 does not leak <|channel> into visible content");
+
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5097,6 +5377,7 @@ int main() {
     test_pr48_r4_prefix_compat_hash_chunk_max();
     test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
     test_mistral5_tekken_and_serve_protocol();
+    test_v070_gemma4_spm_and_serve_protocol();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

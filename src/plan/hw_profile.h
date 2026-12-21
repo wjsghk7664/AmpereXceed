@@ -30,8 +30,12 @@ namespace vx::plan {
 // Defaults to 1 concurrent serving slot and 4096 context length to prevent state pool exhaustion.
 inline constexpr uint64_t kUltraLowVramBytes = 7'000'000'000ULL;
 
-// Small VRAM tier (< 13 GB / <= 12 GiB physical, e.g., 8 GiB ~ 12 GiB consumer GPUs such as RTX 3060 12GB, RTX 4070 12GB, RTX 5050 8GB, GTX 1080 Ti 11GB):
-// Defaults to 2 concurrent serving slots and 4096 context length.
+// Mid-small VRAM tier (< 10 GB physical, e.g., 8 GB consumer GPUs such as RTX 3060 Ti / RTX 3070 8GB):
+// Defaults to 1 concurrent serving slot and 8192 context length (auto-promoted to INT8/Q4 KV or KvTier::Ram as needed).
+inline constexpr uint64_t kMidSmallVramBytes = 10'000'000'000ULL;
+
+// Small VRAM tier (< 13 GB / <= 12 GiB physical, e.g., 10 GiB ~ 12 GiB consumer GPUs such as RTX 3080 10GB, RTX 3060 12GB, RTX 4070 12GB):
+// Defaults to 1 concurrent desktop slot with 16384 context (8192 on 8 GB) so long documents and agent prompts work OOB while maximizing expert VRAM residency.
 inline constexpr uint64_t kSmallVramBytes = 13'000'000'000ULL;
 
 // Tight stage VRAM threshold (<= 18 GiB, e.g., 16 GB class cards like V100 16GB, T4 16GB, RTX 4080 16GB):
@@ -79,13 +83,19 @@ inline constexpr bool is_narrow_pcie_link(double link_gbs) {
 }
 
 // Recommended default number of concurrent serving request slots based on physical card VRAM capacity.
+// Consumer desktop cards (< 13 GB: 6/8/10/12 GB) default to 1 slot so all KV headroom serves one user at long context
+// instead of splitting VRAM across idle slots and shrinking MoE expert residency. >= 16 GB cards keep 8 slots.
 inline constexpr int recommended_serve_slots(uint64_t phys_vram_b) {
-  return phys_vram_b < kUltraLowVramBytes ? 1 : (phys_vram_b < kSmallVramBytes ? 2 : 8);
+  return phys_vram_b < kSmallVramBytes ? 1 : 8;
 }
 
 // Recommended default per-request context length based on physical card VRAM capacity.
+// 6 GB -> 4096, 8 GB -> 8192, 10-12 GB -> 16384 (1 desktop slot), >= 16 GB -> 8192 (x8 concurrent slots).
 inline constexpr int recommended_serve_context(uint64_t phys_vram_b) {
-  return phys_vram_b < kSmallVramBytes ? 4096 : 8192;
+  if (phys_vram_b < kUltraLowVramBytes) return 4096;
+  if (phys_vram_b < kMidSmallVramBytes) return 8192;
+  if (phys_vram_b < kSmallVramBytes) return 16384;
+  return 8192;
 }
 
 // Recommended default engine verify-window row bucket (`max_rows`) based on multi-stage topology, physical card VRAM,
@@ -439,6 +449,7 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
       {std::min(base_slots, 2), base_ctx, false},
       {std::min(base_slots, 2), std::min(base_ctx, 4096), false},
       {1, base_ctx, false},
+      {1, std::min(base_ctx, 8192), false},
       {1, std::min(base_ctx, 4096), false},
       {1, std::min(base_ctx, 2048), false},
       {1, std::min(base_ctx, 1024), false},
@@ -693,7 +704,7 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
   }
   if (!pin_ctx) {
     while (calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv && out.ctx > 512) {
-      out.ctx = (out.ctx > 4096) ? 4096 : (out.ctx > 2048 ? 2048 : (out.ctx > 1024 ? 1024 : 512));
+      out.ctx = (out.ctx > 8192) ? 8192 : (out.ctx > 4096 ? 4096 : (out.ctx > 2048 ? 2048 : (out.ctx > 1024 ? 1024 : 512)));
       out.clamped = true;
     }
   }

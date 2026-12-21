@@ -485,8 +485,9 @@ struct Gemma4Engine::Impl {
   std::unordered_map<int64_t, SlotSnapshot> snapshots;
   int64_t next_snap_id = 1;
 
-  // Optional DFlash B=16 drafter (lives on rank 0)
+  // Optional DFlash B=16 drafter (lives on rank 0; supports both GGUF and official HF SafeTensors directory)
   std::unique_ptr<gguf::ModelFiles> dflash_mf;
+  std::filesystem::path dflash_sf_dir;
   std::unique_ptr<Gemma4DFlash> dflash;
   std::vector<int> tap_layer_to_idx;  // [n_layer]: -1 or index in [0..n_taps)
   int n_taps = 0;
@@ -624,7 +625,15 @@ struct Gemma4Engine::Impl {
     if (!df_path.empty() && !is_off(df_path) && cfg.draft_depth > 0) {
       std::error_code ec;
       const auto p = platform::utf8_path(df_path);
-      if (std::filesystem::is_regular_file(p, ec)) {
+      if (is_dflash_safetensors_dir(p)) {
+        const DFlashSpec sp = parse_dflash_safetensors_spec(p);
+        if (sp.n_embd == hp.n_embd) {
+          dflash_sf_dir = p;
+        } else if (!cfg.drafter_path.empty()) {
+          vx::fail("gemma4: DFlash SafeTensors drafter '{}' hidden_size {} != model n_embd {}",
+                   df_path, sp.n_embd, hp.n_embd);
+        }
+      } else if (std::filesystem::is_regular_file(p, ec)) {
         auto cand = std::make_unique<gguf::ModelFiles>(gguf::ModelFiles::open(p));
         if (is_dflash_gguf(*cand)) {
           const auto* emb_kv = cand->kv("dflash.embedding_length");
@@ -636,10 +645,10 @@ struct Gemma4Engine::Impl {
                      df_path, df_emb, hp.n_embd);
           }
         } else if (!cfg.drafter_path.empty()) {
-          vx::fail("gemma4: --drafter '{}' is not a valid DFlash GGUF (general.architecture != dflash)", df_path);
+          vx::fail("gemma4: --drafter '{}' is not a valid DFlash GGUF or SafeTensors directory", df_path);
         }
       } else if (!cfg.drafter_path.empty()) {
-        vx::fail("gemma4: --drafter '{}' does not exist", df_path);
+        vx::fail("gemma4: --drafter '{}' does not exist (expected DFlash .gguf or HF SafeTensors dir with config.json + model.safetensors)", df_path);
       }
     }
 
@@ -651,6 +660,13 @@ struct Gemma4Engine::Impl {
           const int lid = static_cast<int>(tids->ints[static_cast<size_t>(i)]);
           if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
         }
+      }
+    } else if (!dflash_sf_dir.empty()) {
+      const DFlashSpec sp = parse_dflash_safetensors_spec(dflash_sf_dir);
+      n_taps = static_cast<int>(sp.target_layer_ids.size());
+      for (int i = 0; i < n_taps; ++i) {
+        const int lid = sp.target_layer_ids[static_cast<size_t>(i)];
+        if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
       }
     }
 
@@ -755,9 +771,12 @@ struct Gemma4Engine::Impl {
         lg.head_dim = lg.is_swa ? hp.key_length_swa : hp.key_length;
         lg.half_rope = (lg.is_swa ? hp.rope_dim_swa : hp.rope_dim_global) / 2;
         lg.rope_base = static_cast<float>(lg.is_swa ? hp.rope_base_swa : hp.rope_base);
-        // SWA ring reserves extra slots for speculative chains so verify rollback NEVER overwrites live window!
-        lg.kv_cap = lg.is_swa ? (std::min(cfg.max_context, hp.sliding_window) + kMaxVerifyChain + 16)
-                              : (cfg.max_context + kMaxVerifyChain + 16);
+        // SWA ring reserves headroom for BOTH chunked prefill (writes full chunk before reading attention)
+        // AND speculative verify chains so ring wrap NEVER overwrites live sliding-window KV entries!
+        const int eff_pf_chunk = std::max(1, std::min(cfg.prefill_chunk, cfg.max_context));
+        const int lin_need = cfg.max_context + kMaxVerifyChain + 16;
+        const int swa_need = hp.sliding_window + std::max(kMaxVerifyChain, eff_pf_chunk) + 16;
+        lg.kv_cap = lg.is_swa ? std::min(lin_need, swa_need) : lin_need;
 
         const std::string p = "blk." + std::to_string(l) + ".";
         auto req_t = [&](const std::string& name) -> const gguf::TensorInfo& {
@@ -986,7 +1005,7 @@ struct Gemma4Engine::Impl {
       }
 
       // 4) Initialize DFlash drafter on rank 0 BEFORE sizing routed expert VRAM so DFlash fits cleanly!
-      if (rk == 0 && dflash_mf) {
+      if (rk == 0 && (dflash_mf || !dflash_sf_dir.empty())) {
         DFlashTargetHooks hooks;
         hooks.n_vocab = n_vocab;
         hooks.target_embd_scale = embd_scale;
@@ -1027,7 +1046,11 @@ struct Gemma4Engine::Impl {
             G4_CK(cudaMemcpyAsync(d_logits_out, h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice, s));
           }
         };
-        dflash = std::make_unique<Gemma4DFlash>(*dflash_mf, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+        if (dflash_mf) {
+          dflash = std::make_unique<Gemma4DFlash>(*dflash_mf, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+        } else {
+          dflash = std::make_unique<Gemma4DFlash>(dflash_sf_dir, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+        }
       }
 
       // 5) 3-Tier Routed Expert Placement (Tier 1 Static VRAM + Tier 2 Dynamic VRAM LRU + Tier 3 mmap CPU Hybrid)
@@ -1042,11 +1065,18 @@ struct Gemma4Engine::Impl {
 
       size_t max_exp_bytes = 0;
       size_t total_local_exp_bytes = 0;
+      std::vector<size_t> layer_one_tot(static_cast<size_t>(hp.n_layer), 0);
+      std::vector<size_t> layer_full_bytes(static_cast<size_t>(hp.n_layer), 0);
       for (int l = 0; l < hp.n_layer; ++l) {
         const auto& lg = rc.layers[static_cast<size_t>(l)];
-        const size_t one = lg.gate_exp_bytes + lg.up_exp_bytes + lg.down_exp_bytes + 64u;
-        max_exp_bytes = std::max(max_exp_bytes, one);
-        total_local_exp_bytes += one * static_cast<size_t>(rc.E_l);
+        const size_t one_g = (lg.gate_exp_bytes + 15u) & ~15u;
+        const size_t one_u = (lg.up_exp_bytes + 15u) & ~15u;
+        const size_t one_d = (lg.down_exp_bytes + 15u) & ~15u;
+        const size_t one_tot = one_g + one_u + one_d;
+        layer_one_tot[static_cast<size_t>(l)] = one_tot;
+        layer_full_bytes[static_cast<size_t>(l)] = one_tot * static_cast<size_t>(rc.E_l) + 64u;
+        max_exp_bytes = std::max(max_exp_bytes, one_tot + 64u);
+        total_local_exp_bytes += layer_full_bytes[static_cast<size_t>(l)];
       }
 
       size_t static_budget = avail_b;
@@ -1056,30 +1086,54 @@ struct Gemma4Engine::Impl {
         static_budget = std::min(static_budget, avail_b);
       }
 
-      const bool need_offload = (static_budget < total_local_exp_bytes);
+      std::vector<int> n_res_per_layer(static_cast<size_t>(hp.n_layer), 0);
+      const bool full_res_fits = (resident_pct_override != 0) && (static_budget >= total_local_exp_bytes);
       int n_lru_slots = 0;
-      if (need_offload && max_exp_bytes > 0) {
-        // Reserve Tier 2 LRU staging slots (minimum K_top*2 for safe batch staging, up to 128 slots if room).
-        const int min_lru = std::max(16, hp.n_expert_used * 2);
-        const size_t lru_want_b = static_cast<size_t>(min_lru) * max_exp_bytes;
-        if (avail_b >= lru_want_b) {
-          n_lru_slots = min_lru;
-          static_budget = (static_budget > lru_want_b) ? (static_budget - lru_want_b) : 0u;
-        } else {
-          n_lru_slots = std::max(1, static_cast<int>(avail_b / max_exp_bytes));
-          static_budget = 0u;
+      if (full_res_fits) {
+        // Exact full residency: every layer (even heterogeneous mixed-quant layers) gets all E_l experts!
+        std::fill(n_res_per_layer.begin(), n_res_per_layer.end(), rc.E_l);
+      } else {
+        if (max_exp_bytes > 0) {
+          // Reserve Tier 2 LRU staging slots (minimum K_top*2 for safe batch staging).
+          const int min_lru = std::max(16, hp.n_expert_used * 2);
+          const size_t lru_want_b = static_cast<size_t>(min_lru) * max_exp_bytes;
+          if (avail_b >= lru_want_b) {
+            n_lru_slots = min_lru;
+            static_budget = (static_budget > lru_want_b) ? (static_budget - lru_want_b) : 0u;
+          } else {
+            n_lru_slots = std::max(1, static_cast<int>(avail_b / max_exp_bytes));
+            static_budget = 0u;
+          }
+        }
+        // Proportional per-layer allocation weighted by each layer's byte footprint (handles mixed quants cleanly).
+        size_t rem_b = static_budget;
+        for (int l = 0; l < hp.n_layer; ++l) {
+          const size_t one_tot = layer_one_tot[static_cast<size_t>(l)];
+          if (one_tot == 0 || total_local_exp_bytes == 0) continue;
+          const double share = static_cast<double>(layer_full_bytes[static_cast<size_t>(l)]) /
+                               static_cast<double>(total_local_exp_bytes);
+          const size_t lb = std::min(rem_b, static_cast<size_t>(static_cast<double>(static_budget) * share));
+          const int nr = std::min(rc.E_l, static_cast<int>(lb / one_tot));
+          n_res_per_layer[static_cast<size_t>(l)] = nr;
+          const size_t used = static_cast<size_t>(nr) * one_tot + (nr > 0 ? 64u : 0u);
+          rem_b = (rem_b > used) ? (rem_b - used) : 0u;
+        }
+        // Guarantee non-empty LRU whenever ANY layer has non-resident experts.
+        bool any_unres = false;
+        for (int l = 0; l < hp.n_layer; ++l) {
+          if (n_res_per_layer[static_cast<size_t>(l)] < rc.E_l) { any_unres = true; break; }
+        }
+        if (any_unres && n_lru_slots == 0 && max_exp_bytes > 0) {
+          n_lru_slots = 1;
         }
       }
 
-      // Compute uniform per-layer static expert count so every layer shares VRAM evenly.
-      const size_t per_layer_budget = (hp.n_layer > 0) ? (static_budget / static_cast<size_t>(hp.n_layer)) : 0u;
       for (int l = 0; l < hp.n_layer; ++l) {
         auto& lg = rc.layers[static_cast<size_t>(l)];
         const size_t one_g = (lg.gate_exp_bytes + 15u) & ~15u;
         const size_t one_u = (lg.up_exp_bytes + 15u) & ~15u;
-        const size_t one_d = (lg.down_exp_bytes + 15u) & ~15u;
-        const size_t one_tot = one_g + one_u + one_d;
-        const int n_res = (one_tot > 0) ? std::min(rc.E_l, static_cast<int>(per_layer_budget / one_tot)) : 0;
+        const size_t one_tot = layer_one_tot[static_cast<size_t>(l)];
+        const int n_res = n_res_per_layer[static_cast<size_t>(l)];
         total_exp_all += static_cast<uint64_t>(rc.E_l);
         total_exp_res += static_cast<uint64_t>(n_res);
         if (n_res > 0) {
@@ -1207,6 +1261,9 @@ struct Gemma4Engine::Impl {
 
   // Acquire Tier 2 VRAM LRU slot for offloaded expert (layer, le) on rank `rc`, staging via H2D on miss.
   LruSlot& acquire_lru_slot(RankCtx& rc, int layer, int le, const std::vector<uint8_t>& pinned_slots) {
+    if (rc.lru.empty()) {
+      vx::fail("gemma4: internal error - non-resident expert ({}, {}) requested with 0 LRU staging slots", layer, le);
+    }
     const auto& lg = rc.layers[static_cast<size_t>(layer)];
     for (size_t i = 0; i < rc.lru.size(); ++i) {
       if (rc.lru[i].layer == layer && rc.lru[i].le == le) {
@@ -1304,7 +1361,8 @@ struct Gemma4Engine::Impl {
             R, lg.n_head_q_l, lg.n_head_kv_l, lg.head_dim,
             /*attn_scale=*/1.0f, lg.is_swa, lg.is_swa ? hp.sliding_window : 0, lg.kv_cap,
             max_kv_len, cfg.kv_mode,
-            rc.d_split_scratch, rc.split_scratch_floats, rc.d_attn_out, rc.stream);
+            rc.d_split_scratch, rc.split_scratch_floats, rc.d_attn_out, rc.stream,
+            /*bidirectional_block=*/false, 0, 0, det_mode);
         run_linear(rc, lg.wo, rc.d_attn_out, rc.d_proj_tmp, R, q_dim, H, false);
         ar_ptrs[static_cast<size_t>(rk)] = rc.d_proj_tmp;
       }
@@ -1383,10 +1441,12 @@ struct Gemma4Engine::Impl {
           }
         }
 
-        // Partition into GPU-executed experts vs CPU-hybrid cold experts
+        // Partition into GPU-executed experts vs CPU-hybrid cold experts.
+        // In det_mode (exact / reproducible), EVERY expert runs on the deterministic GPU path so outputs are
+        // 100% bit-invariant across batch size R, chunk boundaries, and LRU cache residency state.
         std::vector<int> gpu_les;
         std::vector<int> cpu_les;
-        const bool use_cpu_for_misses = cpu_hybrid && (R <= 8);
+        const bool use_cpu_for_misses = !det_mode && cpu_hybrid && (R <= 8);
         for (int le = 0; le < rc.E_l; ++le) {
           if (by_le[static_cast<size_t>(le)].empty()) continue;
           if (lg.d_gate[static_cast<size_t>(le)] != nullptr) {
@@ -1413,9 +1473,14 @@ struct Gemma4Engine::Impl {
           G4_CK(cudaStreamSynchronize(rc.stream));
         }
 
-        // Launch GPU MoE batches (chunked if offloaded experts exceed Tier 2 LRU capacity)
+        // Launch GPU MoE batches (chunked if offloaded experts exceed Tier 2 LRU capacity).
+        // In det_mode, collect all per-cell outputs across LRU waves into rc.d_moe_cell_out in strictly ascending
+        // expert order and perform ONE single deterministic reduction after the loop (bitwise batch & cache invariant!).
         const size_t lru_cap = std::max<size_t>(1, rc.lru.size());
         size_t gi = 0;
+        int det_cell_base = 0;
+        std::vector<int32_t> det_all_cell_row;
+        if (det_mode) det_all_cell_row.reserve(static_cast<size_t>(R) * static_cast<size_t>(K_top));
         while (gi < gpu_les.size()) {
           std::vector<uint64_t> pg, pu, pd;
           std::vector<int32_t> starts = {0};
@@ -1444,6 +1509,7 @@ struct Gemma4Engine::Impl {
             for (const auto& c : by_le[static_cast<size_t>(le)]) {
               cell_row.push_back(c.row);
               cell_w.push_back(c.w);
+              if (det_mode) det_all_cell_row.push_back(c.row);
             }
             starts.push_back(static_cast<int32_t>(cell_row.size()));
             ++gi;
@@ -1469,11 +1535,17 @@ struct Gemma4Engine::Impl {
                 ng, nc, hp.expert_ff, H,
                 /*atomic_out=*/!det_mode,
                 rc.d_ptrs_down, rc.d_starts, rc.d_cell_row, rc.d_cell_w,
-                rc.d_moe_act, det_mode ? rc.d_moe_cell_out : nullptr, rc.d_moe_out, rc.stream);
-            if (det_mode) {
-              kern::launch_g4_moe_reduce_cells(rc.d_moe_cell_out, rc.d_cell_row, nc, R, H, rc.d_moe_out, rc.stream);
-            }
+                rc.d_moe_act,
+                det_mode ? (rc.d_moe_cell_out + static_cast<size_t>(det_cell_base) * H) : nullptr,
+                rc.d_moe_out, rc.stream);
+            if (det_mode) det_cell_base += nc;
           }
+        }
+        if (det_mode && det_cell_base > 0) {
+          G4_CK(cudaMemcpyAsync(rc.d_cell_row, det_all_cell_row.data(),
+                                static_cast<size_t>(det_cell_base) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, rc.stream));
+          kern::launch_g4_moe_reduce_cells(rc.d_moe_cell_out, rc.d_cell_row, det_cell_base, R, H, rc.d_moe_out, rc.stream);
         }
 
         // Execute CPU-hybrid cold experts from zero-copy mmap IN PARALLEL while GPU finishes!
@@ -1772,19 +1844,32 @@ int Gemma4Engine::position(int slot) const {
 
 void Gemma4Engine::prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                            std::vector<float>* logits_out, int32_t* argmax_out,
-                           bool want_all_logits, std::vector<std::vector<float>>* all_logits_out) {
+                           bool want_all_logits, std::vector<std::vector<float>>* all_logits_out,
+                           int chunk_override) {
   if (slot < 0 || slot >= impl_->cfg.max_requests || !impl_->slot_open[static_cast<size_t>(slot)]) {
     vx::fail("gemma4: prefill on closed/invalid slot {}", slot);
   }
   if (tokens.empty()) return;
   const int cur_pos = impl_->slot_pos[static_cast<size_t>(slot)];
   if (cur_pos + static_cast<int>(tokens.size()) > impl_->cfg.max_context) {
-    vx::fail("gemma4: prefill exceeds max_context ({} + {} > {})", cur_pos, tokens.size(), impl_->cfg.max_context);
+    vx::fail_request(slot, "gemma4: prefill exceeds max_context ({} + {} > {})", cur_pos, tokens.size(), impl_->cfg.max_context);
   }
 
   const double t0 = now_ms();
   const int n_tok = static_cast<int>(tokens.size());
-  const int chunk_sz = std::max(1, std::min(impl_->cfg.prefill_chunk, impl_->ranks[0].max_batch));
+  const int req_chunk = (chunk_override > 0) ? chunk_override : impl_->cfg.prefill_chunk;
+  int safe_chunk = std::max(1, std::min(req_chunk, impl_->ranks[0].max_batch));
+  // Belt-and-suspenders SWA ring safety: never write more tokens per chunk than (kv_cap - sliding_window + 1)
+  // when a slot can wrap around the SWA ring buffer.
+  if (impl_->hp.sliding_window > 0) {
+    for (const auto& lg : impl_->ranks[0].layers) {
+      if (lg.is_swa && lg.kv_cap < impl_->cfg.max_context) {
+        const int max_safe = std::max(1, lg.kv_cap - impl_->hp.sliding_window);
+        safe_chunk = std::min(safe_chunk, max_safe);
+      }
+    }
+  }
+  const int chunk_sz = safe_chunk;
   const bool want_taps = (impl_->dflash != nullptr);
 
   if (want_all_logits && all_logits_out) all_logits_out->clear();
@@ -1846,6 +1931,10 @@ void Gemma4Engine::decode_batch(const std::vector<StepRowIn>& rows, StepOut& out
 
   const double t0 = now_ms();
   const int R = static_cast<int>(rows.size());
+  const int logit_cap = std::min(impl_->ranks[0].max_batch, std::max(impl_->cfg.max_rows, kMaxVerifyChain));
+  if (R > logit_cap) {
+    vx::fail_request(-1, "gemma4: decode_batch rows {} exceeds engine row capacity {}", R, logit_cap);
+  }
   std::vector<int32_t> toks(static_cast<size_t>(R)), slots(static_cast<size_t>(R)), pos(static_cast<size_t>(R));
   std::vector<uint8_t> wl(static_cast<size_t>(R));
   std::vector<int> wtk(static_cast<size_t>(R));
@@ -1856,7 +1945,9 @@ void Gemma4Engine::decode_batch(const std::vector<StepRowIn>& rows, StepOut& out
       vx::fail("gemma4: decode_batch on invalid/closed slot {}", sl);
     }
     const int p = impl_->slot_pos[static_cast<size_t>(sl)];
-    if (p >= impl_->cfg.max_context) vx::fail("gemma4: slot {} reached max_context {}", sl, impl_->cfg.max_context);
+    if (p >= impl_->cfg.max_context) {
+      vx::fail_request(sl, "gemma4: slot {} reached max_context {}", sl, impl_->cfg.max_context);
+    }
     toks[static_cast<size_t>(r)] = rows[static_cast<size_t>(r)].token;
     slots[static_cast<size_t>(r)] = sl;
     pos[static_cast<size_t>(r)] = p;
@@ -1927,9 +2018,9 @@ void Gemma4Engine::verify_chains(const std::vector<ChainVerifyIn>& chains, std::
     }
     const int p0 = impl_->slot_pos[static_cast<size_t>(ch.slot)];
     const int len = static_cast<int>(ch.tokens.size());
-    if (len < 1 || len > kMaxVerifyChain) vx::fail("gemma4: invalid verify chain length {}", len);
+    if (len < 1 || len > kMaxVerifyChain) vx::fail_request(ch.slot, "gemma4: invalid verify chain length {}", len);
     if (p0 + len > impl_->cfg.max_context) {
-      vx::fail("gemma4: verify_chains exceeds max_context ({} + {} > {})", p0, len, impl_->cfg.max_context);
+      vx::fail_request(ch.slot, "gemma4: verify_chains exceeds max_context ({} + {} > {})", p0, len, impl_->cfg.max_context);
     }
     for (int i = 0; i < len; ++i) {
       toks.push_back(ch.tokens[static_cast<size_t>(i)]);
@@ -1945,6 +2036,10 @@ void Gemma4Engine::verify_chains(const std::vector<ChainVerifyIn>& chains, std::
   }
 
   const int R = static_cast<int>(toks.size());
+  const int logit_cap = std::min(impl_->ranks[0].max_batch, std::max(impl_->cfg.max_rows, kMaxVerifyChain));
+  if (R > logit_cap) {
+    vx::fail_request(-1, "gemma4: verify_chains total rows {} exceeds engine row capacity {}", R, logit_cap);
+  }
   const bool capture_taps = (impl_->dflash != nullptr && chains.size() == 1);
   impl_->forward_trunk(toks.data(), slots.data(), pos.data(), R, capture_taps);
 
@@ -2897,6 +2992,325 @@ int run_synthetic_kcheck(int dev) {
 #else
       unsetenv("VX_G4_RESIDENT_PCT");
 #endif
+    }
+
+    // 4) [Codex R1 #3] Physical SWA ring buffer wrap during multi-chunk prefill (T=80 > kv_cap=64 > WIN=16)
+    {
+      std::vector<int32_t> long_prompt(80);
+      for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 29u + 7u) % static_cast<size_t>(V));
+      }
+      const std::vector<float> ref_long = cpu_ref_gemma4_last_logits(mf, mb, long_prompt);
+      Gemma4Config c;
+      c.devices = {dev};
+      c.max_requests = 1;
+      c.max_context = 96;
+      c.max_rows = 16;
+      c.prefill_chunk = 12;  // SWA kv_cap = min(96+48, 16+32+16) = 64 < 80 -> true physical ring wrap!
+      c.exact_mode = true;
+      c.draft_depth = 0;
+      Gemma4Engine eng(mf, mb, c);
+      const int sl = eng.open_slot();
+      std::vector<float> pf_lg;
+      eng.prefill(sl, long_prompt, true, &pf_lg);
+      const float err = max_diff(ref_long, pf_lg);
+      const bool ok = (err < 2e-4f);
+      std::printf("  [gemma4-synth] SWA physical ring wrap prefill (T=80, chunk=12, kv_cap=64): max_err=%.2e %s\n",
+                  err, ok ? "PASS" : "FAIL");
+      if (!ok) ++fails;
+      eng.close_slot(sl);
+    }
+
+    // 5) [Codex R1 #5] Mixed-quantization layers (L0 Q8_0 vs L1 F32, >3.7x size ratio) at 100% residency (0 LRU slots)
+    {
+      const std::filesystem::path mix_p = tmp_dir / "gemma4_synth_mixed.gguf";
+      SynthGgufBuilder mbld;
+      mbld.add_str("general.architecture", "gemma4");
+      mbld.add_str("general.name", "gemma4-synth-mixed");
+      mbld.add_u32("gemma4.block_count", 2);
+      mbld.add_u32("gemma4.embedding_length", H);
+      mbld.add_u32("gemma4.context_length", 128);
+      mbld.add_u32("gemma4.attention.head_count", Q_H);
+      mbld.add_u32_arr("gemma4.attention.head_count_kv", {KV_SWA, KV_GLOB});
+      mbld.add_u32("gemma4.attention.key_length", HD_GLOB);
+      mbld.add_u32("gemma4.attention.value_length", HD_GLOB);
+      mbld.add_u32("gemma4.attention.key_length_swa", HD_SWA);
+      mbld.add_u32("gemma4.attention.value_length_swa", HD_SWA);
+      mbld.add_u32("gemma4.attention.sliding_window", WIN);
+      mbld.add_u32_arr("gemma4.attention.sliding_window_pattern", {1, 0});
+      mbld.add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+      mbld.add_f32("gemma4.rope.freq_base", 1000000.0f);
+      mbld.add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+      mbld.add_u32("gemma4.rope.dimension_count", 128);
+      mbld.add_u32("gemma4.rope.dimension_count_swa", 256);
+      mbld.add_f32("gemma4.final_logit_softcapping", 30.0f);
+      mbld.add_u32("gemma4.feed_forward_length", S_FF);
+      mbld.add_u32("gemma4.expert_count", N_EXP);
+      mbld.add_u32("gemma4.expert_used_count", K_TOP);
+      mbld.add_u32("gemma4.expert_feed_forward_length", E_FF);
+      mbld.add_q8_0_tensor("token_embd.weight", {H, V}, rand_vec(static_cast<size_t>(V) * H, 0.08f));
+      mbld.add_f32_tensor("output_norm.weight", {H}, rand_norm(H));
+      for (int l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool swa = (l == 0);
+        const int hd = swa ? HD_SWA : HD_GLOB;
+        const int nkv = swa ? KV_SWA : KV_GLOB;
+        mbld.add_f32_tensor(p + "attn_norm.weight", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "attn_q_norm.weight", {static_cast<uint64_t>(hd)}, rand_norm(hd));
+        mbld.add_f32_tensor(p + "attn_k_norm.weight", {static_cast<uint64_t>(hd)}, rand_norm(hd));
+        mbld.add_f32_tensor(p + "post_attention_norm.weight", {H}, rand_norm(H));
+        mbld.add_q8_0_tensor(p + "attn_q.weight", {H, static_cast<uint64_t>(Q_H * hd)}, rand_vec(static_cast<size_t>(Q_H * hd) * H, 0.05f));
+        mbld.add_q8_0_tensor(p + "attn_k.weight", {H, static_cast<uint64_t>(nkv * hd)}, rand_vec(static_cast<size_t>(nkv * hd) * H, 0.05f));
+        if (swa) {
+          mbld.add_q8_0_tensor(p + "attn_v.weight", {H, static_cast<uint64_t>(nkv * hd)}, rand_vec(static_cast<size_t>(nkv * hd) * H, 0.05f));
+        }
+        mbld.add_q8_0_tensor(p + "attn_output.weight", {static_cast<uint64_t>(Q_H * hd), H}, rand_vec(static_cast<size_t>(H) * Q_H * hd, 0.05f));
+        mbld.add_f32_tensor(p + "ffn_norm.weight", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "post_ffw_norm_1.weight", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "pre_ffw_norm_2.weight", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "post_ffw_norm_2.weight", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "post_ffw_norm.weight", {H}, rand_norm(H));
+        mbld.add_q8_0_tensor(p + "ffn_gate.weight", {H, S_FF}, rand_vec(static_cast<size_t>(S_FF) * H, 0.05f));
+        mbld.add_q8_0_tensor(p + "ffn_up.weight", {H, S_FF}, rand_vec(static_cast<size_t>(S_FF) * H, 0.05f));
+        mbld.add_q8_0_tensor(p + "ffn_down.weight", {S_FF, H}, rand_vec(static_cast<size_t>(H) * S_FF, 0.05f));
+        mbld.add_f32_tensor(p + "ffn_gate_inp.weight", {H, N_EXP}, rand_vec(static_cast<size_t>(N_EXP) * H, 0.1f));
+        mbld.add_f32_tensor(p + "ffn_gate_inp.scale", {H}, rand_norm(H));
+        mbld.add_f32_tensor(p + "ffn_down_exps.scale", {N_EXP}, rand_norm(N_EXP));
+        mbld.add_f32_tensor(p + "layer_output_scale.weight", {1}, {0.95f});
+        if (l == 0) {
+          mbld.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {H, 2 * E_FF, N_EXP},
+                               rand_vec(static_cast<size_t>(N_EXP) * 2u * E_FF * H, 0.05f));
+          mbld.add_q8_0_tensor(p + "ffn_down_exps.weight", {E_FF, H, N_EXP},
+                               rand_vec(static_cast<size_t>(N_EXP) * H * E_FF, 0.05f));
+        } else {
+          // F32 experts (>3.7x larger than layer 0 Q8_0)
+          mbld.add_f32_tensor(p + "ffn_gate_up_exps.weight", {H, 2 * E_FF, N_EXP},
+                              rand_vec(static_cast<size_t>(N_EXP) * 2u * E_FF * H, 0.05f));
+          mbld.add_f32_tensor(p + "ffn_down_exps.weight", {E_FF, H, N_EXP},
+                              rand_vec(static_cast<size_t>(N_EXP) * H * E_FF, 0.05f));
+        }
+      }
+      mbld.write_to(mix_p);
+
+      const auto mix_mf = gguf::ModelFiles::open(mix_p);
+      const auto mix_mb = model::bind_model(mix_mf);
+      const std::vector<float> mix_ref = cpu_ref_gemma4_last_logits(mix_mf, mix_mb, prompt);
+      Gemma4Config c;
+      c.devices = {dev};
+      c.max_requests = 1;
+      c.max_context = 64;
+      c.max_rows = 32;
+      c.prefill_chunk = 32;
+      c.exact_mode = true;
+      c.draft_depth = 0;
+      Gemma4Engine eng(mix_mf, mix_mb, c);
+      const int sl = eng.open_slot();
+      std::vector<float> lg;
+      eng.prefill(sl, prompt, true, &lg);
+      const float err = max_diff(mix_ref, lg);
+      const bool ok = (!eng.info().offloading && eng.info().expert_residency == 1.0 && err < 2e-4f);
+      std::printf("  [gemma4-synth] mixed-quant (L0 Q8_0 + L1 F32) 100%% residency: max_err=%.2e %s\n",
+                  err, ok ? "PASS" : "FAIL");
+      if (!ok) ++fails;
+      eng.close_slot(sl);
+    }
+
+    // 6) [Codex R1 #6] Reproducible mode bitwise invariance (chunk size, solo vs batched reverse, 0% offload vs 100% resident)
+    {
+      Gemma4Config c;
+      c.devices = {dev};
+      c.max_requests = 2;
+      c.max_context = 64;
+      c.max_rows = 32;
+      c.prefill_chunk = 20;
+      c.kv_mode = KvMode::F16;
+      c.reproducible = true;
+      c.draft_depth = 0;
+      Gemma4Engine eng_res(mf, mb, c);
+
+      // 6a. Chunk invariance: chunk=20 vs chunk=7
+      std::vector<float> lg_c20, lg_c7;
+      {
+        const int s0 = eng_res.open_slot();
+        eng_res.prefill(s0, prompt, true, &lg_c20, nullptr, false, nullptr, 20);
+        eng_res.close_slot(s0);
+        const int s1 = eng_res.open_slot();
+        eng_res.prefill(s1, prompt, true, &lg_c7, nullptr, false, nullptr, 7);
+        eng_res.close_slot(s1);
+      }
+      const bool chunk_bit_ok = (lg_c20.size() == lg_c7.size() &&
+                                 std::memcmp(lg_c20.data(), lg_c7.data(), lg_c20.size() * sizeof(float)) == 0);
+
+      // 6b. Batch & reverse-order invariance: solo N=1 vs batched N=2 (reverse order)
+      std::vector<int32_t> prompt2 = {5, 19, 33, 71, 2, 108, 44, 9, 63, 12, 80, 17};
+      std::vector<float> lg_solo0, lg_solo1;
+      {
+        const int s0 = eng_res.open_slot();
+        eng_res.prefill(s0, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
+        StepOut so0;
+        eng_res.decode_batch({StepRowIn{s0, prompt.back(), true, 0, {}}}, so0);
+        lg_solo0 = std::move(so0.logits[0]);
+        eng_res.close_slot(s0);
+
+        const int s1 = eng_res.open_slot();
+        eng_res.prefill(s1, std::vector<int32_t>(prompt2.begin(), prompt2.end() - 1), false, nullptr);
+        StepOut so1;
+        eng_res.decode_batch({StepRowIn{s1, prompt2.back(), true, 0, {}}}, so1);
+        lg_solo1 = std::move(so1.logits[0]);
+        eng_res.close_slot(s1);
+      }
+      StepOut so_rev;
+      {
+        const int s0 = eng_res.open_slot();
+        const int s1 = eng_res.open_slot();
+        eng_res.prefill(s0, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
+        eng_res.prefill(s1, std::vector<int32_t>(prompt2.begin(), prompt2.end() - 1), false, nullptr);
+        eng_res.decode_batch({StepRowIn{s1, prompt2.back(), true, 0, {}}, StepRowIn{s0, prompt.back(), true, 0, {}}}, so_rev);
+        eng_res.close_slot(s0);
+        eng_res.close_slot(s1);
+      }
+      const bool batch_bit_ok =
+          (std::memcmp(lg_solo0.data(), so_rev.logits[1].data(), lg_solo0.size() * sizeof(float)) == 0 &&
+           std::memcmp(lg_solo1.data(), so_rev.logits[0].data(), lg_solo1.size() * sizeof(float)) == 0);
+
+      // 6c. Offload (0% VRAM resident) vs 100% resident bitwise invariance in reproducible mode
+#if defined(_WIN32)
+      _putenv_s("VX_G4_RESIDENT_PCT", "0");
+#else
+      setenv("VX_G4_RESIDENT_PCT", "0", 1);
+#endif
+      Gemma4Engine eng_off(mf, mb, c);
+      const int so_sl = eng_off.open_slot();
+      eng_off.prefill(so_sl, std::vector<int32_t>(prompt.begin(), prompt.end() - 1), false, nullptr);
+      StepOut so_off;
+      eng_off.decode_batch({StepRowIn{so_sl, prompt.back(), true, 0, {}}}, so_off);
+      eng_off.close_slot(so_sl);
+#if defined(_WIN32)
+      _putenv_s("VX_G4_RESIDENT_PCT", "");
+#else
+      unsetenv("VX_G4_RESIDENT_PCT");
+#endif
+      const bool off_bit_ok = (eng_off.info().offloading &&
+                               std::memcmp(lg_solo0.data(), so_off.logits[0].data(), lg_solo0.size() * sizeof(float)) == 0);
+      const bool repro_ok = chunk_bit_ok && batch_bit_ok && off_bit_ok;
+      std::printf("  [gemma4-synth] reproducible bitwise invariance (chunk=%s, batch_rev=%s, offload=%s): %s\n",
+                  chunk_bit_ok ? "ok" : "FAIL", batch_bit_ok ? "ok" : "FAIL", off_bit_ok ? "ok" : "FAIL",
+                  repro_ok ? "PASS" : "FAIL");
+      if (!repro_ok) ++fails;
+    }
+
+    // 7) [Codex R1 #9] Official HuggingFace SafeTensors DFlash directory loader (config.json + BF16 model.safetensors)
+    {
+      const std::filesystem::path hf_df_dir = tmp_dir / "gemma4_synth_dflash_hf";
+      std::filesystem::create_directories(hf_df_dir, ec);
+      {
+        std::ofstream cf(hf_df_dir / "config.json", std::ios::binary);
+        cf << "{\n"
+           << "  \"architectures\": [\"DFlashDraftModel\"],\n"
+           << "  \"block_size\": 8,\n"
+           << "  \"dflash_config\": {\"mask_token_id\": 4, \"target_layer_ids\": [0, 1]},\n"
+           << "  \"dtype\": \"bfloat16\",\n"
+           << "  \"final_logit_softcapping\": 30.0,\n"
+           << "  \"head_dim\": 128,\n"
+           << "  \"hidden_size\": " << H << ",\n"
+           << "  \"intermediate_size\": 512,\n"
+           << "  \"layer_types\": [\"sliding_attention\"],\n"
+           << "  \"num_attention_heads\": 4,\n"
+           << "  \"num_hidden_layers\": 1,\n"
+           << "  \"num_key_value_heads\": 2,\n"
+           << "  \"rms_norm_eps\": 1e-6,\n"
+           << "  \"rope_theta\": 1000000,\n"
+           << "  \"sliding_window\": 64\n"
+           << "}\n";
+      }
+      {
+        struct SfRec {
+          std::string name;
+          std::vector<int64_t> shape;
+          std::vector<uint16_t> bf16;
+        };
+        std::vector<SfRec> recs;
+        auto to_bf16 = [](const std::vector<float>& v) {
+          std::vector<uint16_t> out(v.size());
+          for (size_t i = 0; i < v.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v[i], 4);
+            bits += 0x7FFFu + ((bits >> 16) & 1u);
+            out[i] = static_cast<uint16_t>(bits >> 16);
+          }
+          return out;
+        };
+        auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v) {
+          recs.push_back({name, std::move(shape), to_bf16(v)});
+        };
+        add_bf16("fc.weight", {H, 2 * H}, rand_vec(static_cast<size_t>(H) * 2 * H, 0.05f));
+        add_bf16("hidden_norm.weight", {H}, rand_norm(H));
+        add_bf16("norm.weight", {H}, rand_norm(H));
+        add_bf16("layers.0.input_layernorm.weight", {H}, rand_norm(H));
+        add_bf16("layers.0.post_attention_layernorm.weight", {H}, rand_norm(H));
+        add_bf16("layers.0.self_attn.q_norm.weight", {128}, rand_norm(128));
+        add_bf16("layers.0.self_attn.k_norm.weight", {128}, rand_norm(128));
+        add_bf16("layers.0.self_attn.q_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
+        add_bf16("layers.0.self_attn.k_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f));
+        add_bf16("layers.0.self_attn.v_proj.weight", {256, H}, rand_vec(256ull * H, 0.05f));
+        add_bf16("layers.0.self_attn.o_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f));
+        add_bf16("layers.0.mlp.gate_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
+        add_bf16("layers.0.mlp.up_proj.weight", {512, H}, rand_vec(512ull * H, 0.05f));
+        add_bf16("layers.0.mlp.down_proj.weight", {H, 512}, rand_vec(512ull * H, 0.05f));
+
+        std::string hdr = "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < recs.size(); ++i) {
+          if (i > 0) hdr += ",";
+          const uint64_t nb = recs[i].bf16.size() * 2ull;
+          hdr += "\"" + recs[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+          for (size_t d = 0; d < recs[i].shape.size(); ++d) {
+            if (d > 0) hdr += ",";
+            hdr += std::to_string(recs[i].shape[d]);
+          }
+          hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+          off += nb;
+        }
+        hdr += "}";
+        const uint64_t hdr_len = hdr.size();
+        std::ofstream sf(hf_df_dir / "model.safetensors", std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& r : recs) {
+          sf.write(reinterpret_cast<const char*>(r.bf16.data()),
+                   static_cast<std::streamsize>(r.bf16.size() * 2ull));
+        }
+      }
+
+      Gemma4Config c;
+      c.devices = {dev};
+      c.max_requests = 1;
+      c.max_context = 64;
+      c.max_rows = 32;
+      c.prefill_chunk = 32;
+      c.exact_mode = true;
+      c.drafter_path = platform::path_to_utf8(hf_df_dir);
+      Gemma4Engine eng(mf, mb, c);
+      const int sl = eng.open_slot();
+      std::vector<float> pf_lg;
+      int32_t pf_am = -1;
+      eng.prefill(sl, prompt, true, &pf_lg, &pf_am);
+      std::vector<int32_t> draft;
+      eng.dflash_propose(sl, pf_am, 7, draft, false, nullptr);
+      std::vector<int32_t> chain = {pf_am};
+      chain.insert(chain.end(), draft.begin(), draft.end());
+      std::vector<ChainVerifyOut> vo;
+      eng.verify_chains({ChainVerifyIn{sl, chain, true, 0, {}}}, vo);
+      eng.commit_chains({ChainCommitIn{sl, chain, 1}});
+      std::vector<int32_t> prompt_plus1 = prompt;
+      prompt_plus1.push_back(pf_am);
+      const std::vector<float> ref_p1 = cpu_ref_gemma4_last_logits(mf, mb, prompt_plus1);
+      const float ver_err = max_diff(ref_p1, vo[0].logits[0]);
+      const bool sf_ok = (eng.has_dflash() && eng.can_dflash(sl) && draft.size() == 7 && ver_err < 2e-4f);
+      std::printf("  [gemma4-synth] HF SafeTensors DFlash dir (BF16 config.json + model.safetensors): draft=%zu ver_err=%.2e %s\n",
+                  draft.size(), ver_err, sf_ok ? "PASS" : "FAIL");
+      if (!sf_ok) ++fails;
+      eng.close_slot(sl);
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "  [gemma4-synth] EXCEPTION: %s\n", e.what());

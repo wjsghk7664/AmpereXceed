@@ -21,6 +21,8 @@ param(
 
   [string]$ArchLabel = "sm86",
 
+  [string]$Config = "Release",
+
   [string]$OutDir = "",
 
   [switch]$SkipTests,
@@ -55,8 +57,8 @@ $CmakeExe = Resolve-CMakeTool "cmake"
 $CtestExe = Resolve-CMakeTool "ctest"
 
 if (-not $SkipTests) {
-  Write-Host "[package] Running CTest suite in $BuildDir ..."
-  & $CtestExe --test-dir $BuildDir --output-on-failure
+  Write-Host "[package] Running CTest suite in $BuildDir (config=$Config) ..."
+  & $CtestExe --test-dir $BuildDir -C $Config --output-on-failure
   if ($LASTEXITCODE -ne 0) {
     throw "CTest failed (exit $LASTEXITCODE); aborting release packaging."
   }
@@ -74,8 +76,8 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 if (Test-Path $ShaPath) { Remove-Item -Force $ShaPath }
 
-Write-Host "[package] Installing from $BuildDir -> $StageDir ..."
-& $CmakeExe --install $BuildDir --prefix $StageDir
+Write-Host "[package] Installing from $BuildDir (config=$Config) -> $StageDir ..."
+& $CmakeExe --install $BuildDir --config $Config --prefix $StageDir
 if ($LASTEXITCODE -ne 0) {
   throw "cmake --install failed (exit $LASTEXITCODE)."
 }

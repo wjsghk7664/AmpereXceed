@@ -108,7 +108,8 @@ class Gemma4Engine {
 
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
-               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr);
+               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr,
+               int chunk_override = 0);
 
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
 

@@ -117,7 +117,8 @@ void launch_g4_attention(
     float* split_scratch, size_t split_scratch_floats,
     float* attn_out,              // [R, n_head_q * head_dim]
     cudaStream_t s,
-    bool bidirectional_block = false, int block_start_pos = 0, int block_len = 0);
+    bool bidirectional_block = false, int block_start_pos = 0, int block_len = 0,
+    bool det_mode = false);
 
 // ---- Gemma 4 Router Top-K + L1 Renorm + Per-Expert Down Scale ----
 // router_logits: [R, n_exp] FP32

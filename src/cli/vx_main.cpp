@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.6.1"
+#define VX_VERSION_STR "0.7.0"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -112,7 +112,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
@@ -2286,7 +2286,7 @@ int main(int argc, char** argv) {
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
       if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
     if (a.has("opt-in") || a.has("disable")) {

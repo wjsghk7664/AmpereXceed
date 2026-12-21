@@ -527,7 +527,7 @@ class Gemma4GpuBackend final : public serve::Backend {
       case KvMode::F32: break;
     }
 
-    // Populate EOS token ids (Gemma 4: <eos>=1, <turn|>=106) and protected control/special token mask.
+    // Populate EOS token ids (Gemma 4: <eos>=1, <turn|>=106, <|tool_response>=50) and protected control/special token mask.
     protected_tokens_.assign(static_cast<size_t>(std::max<int>(0, info_.n_vocab)), 0);
     auto mark_protected = [&](int32_t id) {
       if (id >= 0 && static_cast<size_t>(id) < protected_tokens_.size()) {
@@ -547,7 +547,8 @@ class Gemma4GpuBackend final : public serve::Backend {
         if (vd.types[i] != serve::kTokNormal) mark_protected(static_cast<int32_t>(i));
       }
       for (size_t i = 0; i < vd.tokens.size(); ++i) {
-        if (vd.tokens[i] == "<turn|>" || vd.tokens[i] == "<eos>" || vd.tokens[i] == "<end_of_turn>") {
+        if (vd.tokens[i] == "<turn|>" || vd.tokens[i] == "<eos>" ||
+            vd.tokens[i] == "<end_of_turn>" || vd.tokens[i] == "<|tool_response>") {
           const int32_t id = static_cast<int32_t>(i);
           if (std::find(info_.eos.begin(), info_.eos.end(), id) == info_.eos.end()) info_.eos.push_back(id);
           mark_protected(id);
@@ -612,7 +613,9 @@ class Gemma4GpuBackend final : public serve::Backend {
     }();
     const bool suffix_on = (spec::env_suffix_draft_mode() != 0) && !cfg_.exact_mode && !cfg_.reproducible;
     const int32_t eos_tok = info_.eos.empty() ? -1 : info_.eos[0];
-    const int max_ver_d = std::max(1, eng_->max_verify_chain_len() - 1);
+    const int max_wave_rows = std::max(1, info_.max_rows);
+    const int max_ver_d = std::min(std::max(0, eng_->max_verify_chain_len() - 1),
+                                   std::max(0, max_wave_rows - 1));
 
     struct SpecPlan {
       size_t item_idx = 0;
@@ -723,119 +726,121 @@ class Gemma4GpuBackend final : public serve::Backend {
       *st = std::move(s);
     };
 
-    // A. Plain batched decode items
+    // A. Plain batched decode items (chunked by max_wave_rows so GPU logit buffers never overflow)
     if (!plain_idx.empty()) {
-      std::vector<StepRowIn> rows;
-      rows.reserve(plain_idx.size());
-      std::vector<uint8_t> fast_greedy(plain_idx.size(), 0);
-      std::vector<uint8_t> gpu_shaped(plain_idx.size(), 0);
-      std::vector<int> row_topk(plain_idx.size(), 0);
-      bool any_plain_logits = false;
-      for (size_t k = 0; k < plain_idx.size(); ++k) {
-        const auto& it = items[plain_idx[k]];
-        const spec::SamplerConfig dflt{};
-        const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
-        const bool fg = is_unconstrained_greedy(cfg);
-        const bool want_lp = (it.want_top_logprobs >= 0);
-        fast_greedy[k] = fg ? 1 : 0;
-        StepRowIn row{};
-        row.slot = it.slot;
-        row.token = it.root;
-        int tk = 0;
-        if (fg && !want_lp) {
-          row.want_logits = false;
-        } else if (!want_lp && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
-          try {
-            const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
-            const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
-            build_logit_shape_row(cfg, cur_st, info_.n_vocab, row.shape);
-            gpu_shaped[k] = 1;
-            row_topk[k] = tk;
-            row.top_k = tk;
+      for (size_t p0 = 0; p0 < plain_idx.size(); p0 += static_cast<size_t>(max_wave_rows)) {
+        const size_t pb = std::min(static_cast<size_t>(max_wave_rows), plain_idx.size() - p0);
+        std::vector<StepRowIn> rows;
+        rows.reserve(pb);
+        std::vector<uint8_t> fast_greedy(pb, 0);
+        std::vector<uint8_t> gpu_shaped(pb, 0);
+        std::vector<int> row_topk(pb, 0);
+        bool any_plain_logits = false;
+        for (size_t k = 0; k < pb; ++k) {
+          const auto& it = items[plain_idx[p0 + k]];
+          const spec::SamplerConfig dflt{};
+          const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+          const bool fg = is_unconstrained_greedy(cfg);
+          const bool want_lp = (it.want_top_logprobs >= 0);
+          fast_greedy[k] = fg ? 1 : 0;
+          StepRowIn row{};
+          row.slot = it.slot;
+          row.token = it.root;
+          int tk = 0;
+          if (fg && !want_lp) {
             row.want_logits = false;
-          } catch (const std::exception&) {
-            row.shape = {};
+          } else if (!want_lp && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
+            try {
+              const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+              const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
+              build_logit_shape_row(cfg, cur_st, info_.n_vocab, row.shape);
+              gpu_shaped[k] = 1;
+              row_topk[k] = tk;
+              row.top_k = tk;
+              row.want_logits = false;
+            } catch (const std::exception&) {
+              row.shape = {};
+              row.want_logits = true;
+              any_plain_logits = true;
+            }
+          } else {
             row.want_logits = true;
             any_plain_logits = true;
           }
-        } else {
-          row.want_logits = true;
-          any_plain_logits = true;
+          rows.push_back(std::move(row));
         }
-        rows.push_back(std::move(row));
-      }
-      if (any_plain_logits) {
-        for (size_t k = 0; k < plain_idx.size(); ++k) {
-          if (gpu_shaped[k]) {
-            gpu_shaped[k] = 0;
-            row_topk[k] = 0;
-            rows[k].want_logits = true;
-            rows[k].top_k = 0;
-            rows[k].shape = {};
+        if (any_plain_logits) {
+          for (size_t k = 0; k < pb; ++k) {
+            if (gpu_shaped[k]) {
+              gpu_shaped[k] = 0;
+              row_topk[k] = 0;
+              rows[k].want_logits = true;
+              rows[k].top_k = 0;
+              rows[k].shape = {};
+            }
           }
         }
-      }
-      StepOut so;
-      eng_->decode_batch(rows, so);
-      for (size_t k = 0; k < plain_idx.size(); ++k) {
-        auto& it = items[plain_idx[k]];
-        const spec::SamplerConfig dflt{};
-        const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
-        try {
-          int32_t next_tok = -1;
-          const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
-          const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
-          if (fast_greedy[k]) {
-            next_tok = so.argmax[k];
-          } else if (gpu_shaped[k]) {
-            if (row_topk[k] == 0) {
-              if (so.argmax[k] < 0) fail_request(-1, "sampler: every token is masked");
+        StepOut so;
+        eng_->decode_batch(rows, so);
+        for (size_t k = 0; k < pb; ++k) {
+          auto& it = items[plain_idx[p0 + k]];
+          const spec::SamplerConfig dflt{};
+          const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+          try {
+            int32_t next_tok = -1;
+            const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+            const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
+            if (fast_greedy[k]) {
               next_tok = so.argmax[k];
+            } else if (gpu_shaped[k]) {
+              if (row_topk[k] == 0) {
+                if (so.argmax[k] < 0) fail_request(it.slot, "sampler: every token is masked");
+                next_tok = so.argmax[k];
+              } else {
+                const spec::Dist dist = make_dist_from_topk(so.topk[k], cfg);
+                spec::PhiloxDecider dec(it.seed);
+                const int32_t pos_next = eng_->position(it.slot);
+                const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
+                next_tok = dist.tok[static_cast<size_t>(idx)];
+              }
             } else {
-              const spec::Dist dist = make_dist_from_topk(so.topk[k], cfg);
-              spec::PhiloxDecider dec(it.seed);
-              const int32_t pos_next = eng_->position(it.slot);
-              const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
-              next_tok = dist.tok[static_cast<size_t>(idx)];
+              const spec::Dist dist = spec::make_dist(so.logits[k].data(), info_.n_vocab, cfg, cur_st);
+              if (cfg.greedy()) {
+                next_tok = dist.argmax();
+              } else {
+                spec::PhiloxDecider dec(it.seed);
+                const int32_t pos_next = eng_->position(it.slot);
+                const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
+                next_tok = dist.tok[static_cast<size_t>(idx)];
+              }
             }
-          } else {
-            const spec::Dist dist = spec::make_dist(so.logits[k].data(), info_.n_vocab, cfg, cur_st);
-            if (cfg.greedy()) {
-              next_tok = dist.argmax();
-            } else {
-              spec::PhiloxDecider dec(it.seed);
-              const int32_t pos_next = eng_->position(it.slot);
-              const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
-              next_tok = dist.tok[static_cast<size_t>(idx)];
+            if (it.want_top_logprobs >= 0 && !so.logits[k].empty()) {
+              std::vector<float> z_lp = so.logits[k];
+              spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
+              it.logprobs.push_back(serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
             }
+            commit_sampler_state(it.st, cfg, it.root, {});
+            append_slot_hist(it.slot, &it.root, 1);
+            it.out.push_back(next_tok);
+            it.flags = check_eos_flags(it, it.out);
+          } catch (const RequestError& re) {
+            append_slot_hist(it.slot, &it.root, 1);
+            it.error_status = re.http_status;
+            it.error_msg = re.what();
+          } catch (const std::exception& e) {
+            append_slot_hist(it.slot, &it.root, 1);
+            it.error_status = 400;
+            it.error_msg = e.what();
           }
-          if (it.want_top_logprobs >= 0 && !so.logits[k].empty()) {
-            std::vector<float> z_lp = so.logits[k];
-            spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
-            it.logprobs.push_back(serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
-          }
-          commit_sampler_state(it.st, cfg, it.root, {});
-          append_slot_hist(it.slot, &it.root, 1);
-          it.out.push_back(next_tok);
-          it.flags = check_eos_flags(it, it.out);
-        } catch (const RequestError& re) {
-          append_slot_hist(it.slot, &it.root, 1);
-          it.error_status = re.http_status;
-          it.error_msg = re.what();
-        } catch (const std::exception& e) {
-          append_slot_hist(it.slot, &it.root, 1);
-          it.error_status = 400;
-          it.error_msg = e.what();
         }
+        st_.decode_rows += pb;
       }
-      st_.decode_rows += plain_idx.size();
     }
 
     // B. Speculative items (DFlash B=16, Suffix Decoding 2.0, Grammar Jump)
     // Processed 1 chain at a time when DFlash is active so target BF16 taps stay 100% synced per slot!
     if (!spec_plans.empty()) {
       const int max_wave = eng_->has_dflash() ? 1 : std::max(1, eng_->max_verify_chains());
-      const int max_wave_rows = std::max(max_ver_d + 1, info_.max_rows);
       for (size_t w0 = 0; w0 < spec_plans.size();) {
         size_t wb = 0;
         int wave_rows = 0;
@@ -854,123 +859,143 @@ class Gemma4GpuBackend final : public serve::Backend {
         std::vector<uint8_t> fast_greedy(wb, 0);
         std::vector<uint8_t> ver_gpu_shaped(wb, 0);
         std::vector<int> ver_topk(wb, 0);
+        std::vector<uint8_t> item_failed(wb, 0);
         bool any_vin_logits = false;
+        int actual_wave_rows = 0;
 
         for (size_t k = 0; k < wb; ++k) {
           const auto& sp = spec_plans[w0 + k];
-          const auto& it = items[sp.item_idx];
+          auto& it = items[sp.item_idx];
           cfgs[k] = it.cfg ? *it.cfg : spec::SamplerConfig{};
           fast_greedy[k] = is_unconstrained_greedy(cfgs[k]) ? 1 : 0;
           decs.emplace_back(it.seed);
 
-          spec::TreePolicy pol = it.policy;
-          pol.branch = 1;
-          if (!sp.forced_toks.empty()) {
-            pol.max_nodes = static_cast<int>(sp.forced_toks.size());
-            pol.max_depth = static_cast<int>(sp.forced_toks.size());
-            pol.kind = spec::ProposalMode::Deterministic;
-            spec::TreeBuilder tb(it.root, eng_->position(it.slot), pol, decs[k]);
-            for (int32_t ftok : sp.forced_toks) {
-              if (tb.done() || tb.want().empty()) break;
-              tb.feed({spec::point_mass(ftok)});
+          try {
+            const int cur_pos = eng_->position(it.slot);
+            const int rem_ctx_now = info_.max_context - cur_pos;
+            const int rem_tok_now = (it.max_tokens_rem >= 0) ? it.max_tokens_rem : rem_ctx_now;
+            const int eff_cap = std::max(0, std::min({sp.cap, std::max(0, std::min(rem_ctx_now, rem_tok_now) - 1),
+                                                      max_ver_d, std::max(0, max_wave_rows - actual_wave_rows - 1)}));
+            if (rem_ctx_now <= 0) {
+              fail_request(it.slot, "gemma4: slot {} reached max_context {}", it.slot, info_.max_context);
             }
-            trees[k] = tb.take();
-          } else {
-            // Native DFlash B=16 single-pass parallel block proposal
-            const bool need_df_logits = !fast_greedy[k];
-            std::vector<int32_t> df_toks;
-            std::vector<float> df_logits;
-            eng_->dflash_propose(it.slot, it.root, sp.cap, df_toks,
-                                 need_df_logits, need_df_logits ? &df_logits : nullptr);
-            const int n_prop = static_cast<int>(df_toks.size());
-            pol.max_nodes = n_prop;
-            pol.max_depth = n_prop;
-            pol.kind = cfgs[k].greedy() ? spec::ProposalMode::Deterministic : spec::ProposalMode::Sampled;
-            spec::TreeBuilder tb(it.root, eng_->position(it.slot), pol, decs[k]);
-            if (!need_df_logits) {
-              for (int step = 0; step < n_prop && !tb.done() && !tb.want().empty(); ++step) {
-                tb.feed({spec::point_mass(df_toks[static_cast<size_t>(step)])});
+
+            spec::TreePolicy pol = it.policy;
+            pol.branch = 1;
+            if (!sp.forced_toks.empty()) {
+              const int use_f = std::min(static_cast<int>(sp.forced_toks.size()), eff_cap);
+              pol.max_nodes = use_f;
+              pol.max_depth = use_f;
+              pol.kind = spec::ProposalMode::Deterministic;
+              spec::TreeBuilder tb(it.root, cur_pos, pol, decs[k]);
+              for (int j = 0; j < use_f && !tb.done() && !tb.want().empty(); ++j) {
+                tb.feed({spec::point_mass(sp.forced_toks[static_cast<size_t>(j)])});
               }
+              trees[k] = tb.take();
             } else {
-              spec::SamplerState ds = it.st ? *it.st : spec::SamplerState{};
-              ds = spec::advance(ds, cfgs[k], it.root);
-              const size_t V = static_cast<size_t>(info_.n_vocab);
-              for (int step = 0; step < n_prop && !tb.done() && !tb.want().empty(); ++step) {
-                const float* row_lg = df_logits.data() + static_cast<size_t>(step) * V;
-                spec::Dist q;
-                try {
-                  q = spec::make_dist(row_lg, info_.n_vocab, cfgs[k], ds);
-                } catch (const std::exception&) {
-                  q = spec::Dist{};
+              // Native DFlash B=16 single-pass parallel block proposal
+              const bool need_df_logits = !fast_greedy[k];
+              std::vector<int32_t> df_toks;
+              std::vector<float> df_logits;
+              if (eff_cap > 0) {
+                eng_->dflash_propose(it.slot, it.root, eff_cap, df_toks,
+                                     need_df_logits, need_df_logits ? &df_logits : nullptr);
+              }
+              const int n_prop = std::min(static_cast<int>(df_toks.size()), eff_cap);
+              pol.max_nodes = n_prop;
+              pol.max_depth = n_prop;
+              pol.kind = cfgs[k].greedy() ? spec::ProposalMode::Deterministic : spec::ProposalMode::Sampled;
+              spec::TreeBuilder tb(it.root, cur_pos, pol, decs[k]);
+              if (!need_df_logits) {
+                for (int step = 0; step < n_prop && !tb.done() && !tb.want().empty(); ++step) {
+                  tb.feed({spec::point_mass(df_toks[static_cast<size_t>(step)])});
                 }
-                const size_t prev_n = tb.tree().nodes.size();
-                tb.feed({q});
-                if (tb.tree().nodes.size() > prev_n) {
-                  ds = spec::advance(ds, cfgs[k], tb.tree().nodes.back().token);
+              } else {
+                spec::SamplerState ds = it.st ? *it.st : spec::SamplerState{};
+                ds = spec::advance(ds, cfgs[k], it.root);
+                const size_t V = static_cast<size_t>(info_.n_vocab);
+                for (int step = 0; step < n_prop && !tb.done() && !tb.want().empty(); ++step) {
+                  const float* row_lg = df_logits.data() + static_cast<size_t>(step) * V;
+                  spec::Dist q;
+                  try {
+                    q = spec::make_dist(row_lg, info_.n_vocab, cfgs[k], ds);
+                  } catch (const std::exception&) {
+                    q = spec::Dist{};
+                  }
+                  const size_t prev_n = tb.tree().nodes.size();
+                  tb.feed({q});
+                  if (tb.tree().nodes.size() > prev_n) {
+                    ds = spec::advance(ds, cfgs[k], tb.tree().nodes.back().token);
+                  }
                 }
               }
+              trees[k] = tb.take();
             }
-            trees[k] = tb.take();
-          }
 
-          // Optional post-draft Grammar Jump tail extension when room remains
-          const int cur_drafts = static_cast<int>(trees[k].nodes.size()) - 1;
-          const int ext_room = max_ver_d - cur_drafts;
-          if (grammar_jump_on && cfgs[k].greedy() && cfgs[k].grammar != nullptr && ext_room > 0) {
-            spec::SamplerState gs = it.st ? *it.st : spec::SamplerState{};
-            for (const auto& nd : trees[k].nodes) gs = spec::advance(gs, cfgs[k], nd.token);
-            const std::vector<int32_t> tail_forced = cfgs[k].grammar->forced_tokens(gs.grammar_state, ext_room);
-            if (!tail_forced.empty()) {
-              spec::append_chain_suffix(trees[k], tail_forced.data(), static_cast<int>(tail_forced.size()));
-            }
-          }
-
-          vin[k].slot = it.slot;
-          vin[k].tokens.reserve(trees[k].nodes.size());
-          for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
-          st_.decode_rows += vin[k].tokens.size();
-
-          const bool use_relax = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
-          const bool want_lp = (it.want_top_logprobs >= 0);
-          int vtk = 0;
-          if (fast_greedy[k] && !use_relax && !want_lp) {
-            vin[k].want_logits = false;
-          } else if (!want_lp && can_use_gpu_shaped(cfgs[k], use_relax, false, gpu_topk_enabled_, vtk)) {
-            bool shape_ok = true;
-            const size_t nn = trees[k].nodes.size();
-            std::vector<LogitShapeRow> shs(nn);
-            std::vector<spec::SamplerState> node_states(nn);
-            const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
-            for (size_t v = 0; v < nn; ++v) {
-              const spec::SamplerState& prev =
-                  (v == 0) ? base_st : node_states[static_cast<size_t>(trees[k].nodes[v].parent)];
-              node_states[v] = spec::advance(prev, cfgs[k], trees[k].nodes[v].token);
-              try {
-                build_logit_shape_row(cfgs[k], node_states[v], info_.n_vocab, shs[v]);
-              } catch (const std::exception&) {
-                shape_ok = false;
-                break;
+            // Optional post-draft Grammar Jump tail extension strictly bounded by per-request & wave budget
+            const int cur_drafts = static_cast<int>(trees[k].nodes.size()) - 1;
+            const int ext_room = std::max(0, eff_cap - cur_drafts);
+            if (grammar_jump_on && cfgs[k].greedy() && cfgs[k].grammar != nullptr && ext_room > 0) {
+              spec::SamplerState gs = it.st ? *it.st : spec::SamplerState{};
+              for (const auto& nd : trees[k].nodes) gs = spec::advance(gs, cfgs[k], nd.token);
+              const std::vector<int32_t> tail_forced = cfgs[k].grammar->forced_tokens(gs.grammar_state, ext_room);
+              if (!tail_forced.empty()) {
+                spec::append_chain_suffix(trees[k], tail_forced.data(), static_cast<int>(tail_forced.size()));
               }
             }
-            if (shape_ok) {
-              ver_gpu_shaped[k] = 1;
-              ver_topk[k] = vtk;
+
+            vin[k].slot = it.slot;
+            vin[k].tokens.reserve(trees[k].nodes.size());
+            for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
+            actual_wave_rows += static_cast<int>(vin[k].tokens.size());
+            st_.decode_rows += vin[k].tokens.size();
+
+            const bool use_relax = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
+            const bool want_lp = (it.want_top_logprobs >= 0);
+            int vtk = 0;
+            if (fast_greedy[k] && !use_relax && !want_lp) {
               vin[k].want_logits = false;
-              vin[k].top_k = vtk;
-              vin[k].shapes = std::move(shs);
+            } else if (!want_lp && can_use_gpu_shaped(cfgs[k], use_relax, false, gpu_topk_enabled_, vtk)) {
+              bool shape_ok = true;
+              const size_t nn = trees[k].nodes.size();
+              std::vector<LogitShapeRow> shs(nn);
+              std::vector<spec::SamplerState> node_states(nn);
+              const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+              for (size_t v = 0; v < nn; ++v) {
+                const spec::SamplerState& prev =
+                    (v == 0) ? base_st : node_states[static_cast<size_t>(trees[k].nodes[v].parent)];
+                node_states[v] = spec::advance(prev, cfgs[k], trees[k].nodes[v].token);
+                try {
+                  build_logit_shape_row(cfgs[k], node_states[v], info_.n_vocab, shs[v]);
+                } catch (const std::exception&) {
+                  shape_ok = false;
+                  break;
+                }
+              }
+              if (shape_ok) {
+                ver_gpu_shaped[k] = 1;
+                ver_topk[k] = vtk;
+                vin[k].want_logits = false;
+                vin[k].top_k = vtk;
+                vin[k].shapes = std::move(shs);
+              } else {
+                vin[k].want_logits = true;
+                any_vin_logits = true;
+              }
             } else {
               vin[k].want_logits = true;
               any_vin_logits = true;
             }
-          } else {
-            vin[k].want_logits = true;
-            any_vin_logits = true;
+          } catch (const RequestError& re) {
+            item_failed[k] = 1;
+            it.error_status = re.http_status > 0 ? re.http_status : 400;
+            it.error_msg = re.what();
           }
         }
 
         if (any_vin_logits) {
           for (size_t k = 0; k < wb; ++k) {
-            if (ver_gpu_shaped[k]) {
+            if (!item_failed[k] && ver_gpu_shaped[k]) {
               ver_gpu_shaped[k] = 0;
               ver_topk[k] = 0;
               vin[k].want_logits = true;
@@ -980,14 +1005,42 @@ class Gemma4GpuBackend final : public serve::Backend {
           }
         }
 
-        std::vector<ChainVerifyOut> vout;
-        eng_->verify_chains(vin, vout);
-
-        std::vector<ChainCommitIn> commits(wb);
+        std::vector<ChainVerifyIn> active_vin;
+        std::vector<size_t> active_map;
+        active_vin.reserve(wb);
+        active_map.reserve(wb);
+        int sum_active_rows = 0;
         for (size_t k = 0; k < wb; ++k) {
+          if (item_failed[k]) continue;
+          const int ntok = static_cast<int>(vin[k].tokens.size());
+          if (ntok < 1 || ntok > eng_->max_verify_chain_len() ||
+              eng_->position(vin[k].slot) + ntok > info_.max_context ||
+              sum_active_rows + ntok > max_wave_rows) {
+            auto& it = items[spec_plans[w0 + k].item_idx];
+            item_failed[k] = 1;
+            it.error_status = 400;
+            it.error_msg = "gemma4: speculative chain exceeds context or row capacity";
+            continue;
+          }
+          sum_active_rows += ntok;
+          active_vin.push_back(vin[k]);
+          active_map.push_back(k);
+        }
+
+        if (active_vin.empty()) {
+          w0 += wb;
+          continue;
+        }
+
+        std::vector<ChainVerifyOut> vout;
+        eng_->verify_chains(active_vin, vout);
+
+        std::vector<ChainCommitIn> commits(active_vin.size());
+        for (size_t ai = 0; ai < active_map.size(); ++ai) {
+          const size_t k = active_map[ai];
           auto& it = items[spec_plans[w0 + k].item_idx];
           const auto& t = trees[k];
-          const auto& vo = vout[k];
+          const auto& vo = vout[ai];
           const bool use_relax = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
           spec::AcceptResult ar;
           try {
@@ -1022,7 +1075,7 @@ class Gemma4GpuBackend final : public serve::Backend {
               ar = spec::verify_tree(t, [&](int32_t v) -> const spec::Dist& {
                 const size_t vi = static_cast<size_t>(v);
                 if (ver_topk[k] == 0) {
-                  if (vo.argmax[vi] < 0) fail_request(-1, "sampler: every token is masked");
+                  if (vo.argmax[vi] < 0) fail_request(it.slot, "sampler: every token is masked");
                   pd[vi] = spec::point_mass(vo.argmax[vi]);
                 } else {
                   pd[vi] = make_dist_from_topk(vo.topk[vi], cfgs[k]);
@@ -1063,27 +1116,27 @@ class Gemma4GpuBackend final : public serve::Backend {
               append_slot_hist(it.slot, acc_draft_toks.data(), acc_draft_toks.size());
             }
 
-            commits[k].slot = it.slot;
-            commits[k].tokens = vin[k].tokens;
-            commits[k].n_accept_total = 1 + static_cast<int>(ar.path.size());
+            commits[ai].slot = it.slot;
+            commits[ai].tokens = active_vin[ai].tokens;
+            commits[ai].n_accept_total = 1 + static_cast<int>(ar.path.size());
 
             it.out = std::move(ar.tokens);
             it.drafted = t.draft_nodes();
             it.flags = check_eos_flags(it, it.out);
           } catch (const RequestError& re) {
             append_slot_hist(it.slot, &it.root, 1);
-            it.error_status = re.http_status;
+            it.error_status = re.http_status > 0 ? re.http_status : 400;
             it.error_msg = re.what();
-            commits[k].slot = it.slot;
-            commits[k].tokens = vin[k].tokens;
-            commits[k].n_accept_total = 1;
+            commits[ai].slot = it.slot;
+            commits[ai].tokens = active_vin[ai].tokens;
+            commits[ai].n_accept_total = 1;
           } catch (const std::exception& e) {
             append_slot_hist(it.slot, &it.root, 1);
             it.error_status = 400;
             it.error_msg = e.what();
-            commits[k].slot = it.slot;
-            commits[k].tokens = vin[k].tokens;
-            commits[k].n_accept_total = 1;
+            commits[ai].slot = it.slot;
+            commits[ai].tokens = active_vin[ai].tokens;
+            commits[ai].n_accept_total = 1;
           }
         }
         eng_->commit_chains(commits);
@@ -1437,6 +1490,11 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                 const std::map<std::string, std::string>& opt) {
+  for (const char* unsup : {"kl-dump", "dump-kv"}) {
+    if (has_opt(opt, unsup)) {
+      fail("gemma4 run: --{} is not supported by the gemma4 backend", unsup);
+    }
+  }
   std::vector<std::string> files = has_opt(opt, "prompts") ? split_str(get_opt(opt, "prompts"), ',') : std::vector<std::string>{};
   if (has_opt(opt, "prompts-list")) {
     std::ifstream lf(platform::utf8_path(get_opt(opt, "prompts-list")));
@@ -1484,7 +1542,9 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   const int reps = has_opt(opt, "reps") ? cli::parse_strict_int(get_opt(opt, "reps"), "--reps") : 1;
   if (has_bench && reps < 1) fail("gemma4: --reps must be >= 1, got {}", reps);
 
-  const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref");
+  const bool batch = has_opt(opt, "batch");
+  const bool check_inv = has_opt(opt, "check-invariance");
+  const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref") || check_inv;
   const int default_slots = std::max<int>(2, static_cast<int>(seqs.size()));
   const int default_ctx = static_cast<int>(longest) + std::max({gen, bench_n, 256}) + 64;
 
@@ -1492,7 +1552,102 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   Gemma4Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 
-  const int eff_draft = (eng.info().has_dflash && c.draft_depth > 0 && !keep) ? c.draft_depth : 0;
+  auto run_batched_decode = [&](std::vector<Seq>& batch_seqs, int max_gen, bool want_logits,
+                                const std::vector<int32_t>* stops_ptr, double* out_gen_sec, size_t* out_gen_toks) {
+    struct Active {
+      size_t idx = 0;
+      int slot = -1;
+      size_t fed = 0;
+      int produced = 0;
+      int32_t next_tok = -1;
+      bool done = false;
+    };
+    const int max_ctx = eng.info().max_context;
+    const int max_r = std::max(1, eng.info().max_rows);
+    std::vector<Active> act(batch_seqs.size());
+    struct Guard {
+      Gemma4Engine& e;
+      std::vector<Active>& a;
+      ~Guard() {
+        for (auto& x : a) {
+          if (x.slot >= 0) {
+            e.close_slot(x.slot);
+            x.slot = -1;
+          }
+        }
+      }
+    } guard{eng, act};
+    for (size_t i = 0; i < batch_seqs.size(); ++i) {
+      batch_seqs[i].gen.clear();
+      batch_seqs[i].logits.clear();
+      act[i].idx = i;
+      act[i].slot = eng.open_slot();
+      if (act[i].slot < 0) fail("gemma4: no free slot for batched run (need {} slots, max_requests={})", batch_seqs.size(), eng.info().max_requests);
+    }
+    auto is_stop = [&](int32_t tok) -> bool {
+      return stops_ptr && !stops_ptr->empty() &&
+             std::find(stops_ptr->begin(), stops_ptr->end(), tok) != stops_ptr->end();
+    };
+    double gsec = 0.0;
+    size_t gtok = 0;
+    for (;;) {
+      std::vector<size_t> live;
+      bool any_gen_step = false;
+      for (size_t i = 0; i < act.size(); ++i) {
+        if (act[i].done) continue;
+        if (act[i].fed < batch_seqs[i].prompt.size()) {
+          live.push_back(i);
+        } else {
+          if (act[i].produced >= max_gen) {
+            act[i].done = true;
+            continue;
+          }
+          if (is_stop(act[i].next_tok)) {
+            batch_seqs[i].gen.push_back(act[i].next_tok);
+            ++act[i].produced;
+            ++gtok;
+            act[i].done = true;
+            continue;
+          }
+          batch_seqs[i].gen.push_back(act[i].next_tok);
+          ++act[i].produced;
+          ++gtok;
+          if (act[i].produced >= max_gen || eng.position(act[i].slot) >= max_ctx) {
+            act[i].done = true;
+            continue;
+          }
+          live.push_back(i);
+          any_gen_step = true;
+        }
+      }
+      if (live.empty()) break;
+      const double ts0 = now_sec();
+      for (size_t w0 = 0; w0 < live.size(); w0 += static_cast<size_t>(max_r)) {
+        const size_t wb = std::min(static_cast<size_t>(max_r), live.size() - w0);
+        std::vector<StepRowIn> rows(wb);
+        for (size_t k = 0; k < wb; ++k) {
+          const auto& a = act[live[w0 + k]];
+          const int32_t tok = (a.fed < batch_seqs[a.idx].prompt.size())
+                                  ? batch_seqs[a.idx].prompt[a.fed]
+                                  : a.next_tok;
+          rows[k] = StepRowIn{a.slot, tok, want_logits, 0, {}};
+        }
+        StepOut so;
+        eng.decode_batch(rows, so);
+        for (size_t k = 0; k < wb; ++k) {
+          auto& a = act[live[w0 + k]];
+          if (a.fed < batch_seqs[a.idx].prompt.size()) ++a.fed;
+          a.next_tok = so.argmax[k];
+          if (want_logits) batch_seqs[a.idx].logits.push_back(std::move(so.logits[k]));
+        }
+      }
+      if (any_gen_step) gsec += (now_sec() - ts0);
+    }
+    if (out_gen_sec) *out_gen_sec += gsec;
+    if (out_gen_toks) *out_gen_toks += gtok;
+  };
+
+  const int eff_draft = (eng.info().has_dflash && c.draft_depth > 0 && !keep && !batch) ? c.draft_depth : 0;
   const double t_all0 = now_sec();
   double gen_sec = 0.0;
   size_t gen_toks = 0;
@@ -1500,18 +1655,23 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   const bool skip_gen_loop = has_bench && gen == 0 && !keep && !has_opt(opt, "tokens-out");
   if (!skip_gen_loop) {
     const std::vector<int32_t>* stops_ptr = stop_ids.empty() ? nullptr : &stop_ids;
-    for (auto& sq : seqs) {
-      const DecodeSeqResult dr =
-          run_decode_sequence(eng, sq.prompt, gen, eff_draft, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
-      gen_sec += dr.gen_sec;
-      gen_toks += sq.gen.size();
+    if (batch) {
+      run_batched_decode(seqs, gen, keep, stops_ptr, &gen_sec, &gen_toks);
+    } else {
+      for (auto& sq : seqs) {
+        const DecodeSeqResult dr =
+            run_decode_sequence(eng, sq.prompt, gen, eff_draft, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
+        gen_sec += dr.gen_sec;
+        gen_toks += sq.gen.size();
+      }
     }
   }
 
   const double total_sec = now_sec() - t_all0;
   const EngineStats es = eng.stats();
-  std::printf("run: %zu prompt(s), %.2f s; generation %zu tokens in %.3f s = %.2f tok/s",
-              seqs.size(), total_sec, gen_toks, gen_sec, gen_sec > 0.0 ? gen_toks / gen_sec : 0.0);
+  std::printf("run: %zu prompt(s) %s, %.2f s; generation %zu tokens in %.3f s = %.2f tok/s",
+              seqs.size(), batch ? "as concurrent requests" : "one by one",
+              total_sec, gen_toks, gen_sec, gen_sec > 0.0 ? gen_toks / gen_sec : 0.0);
   if (es.dflash_windows > 0) {
     const double etau = 1.0 + static_cast<double>(es.dflash_accepted) / static_cast<double>(es.dflash_windows);
     std::printf(" (DFlash B=%d E[tau]=%.2f accept=%llu/%llu)",
@@ -1575,6 +1735,61 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     }
   }
 
+  if (check_inv) {
+    std::vector<Seq> solo = seqs;
+    for (auto& sq : solo) {
+      (void)run_decode_sequence(eng, sq.prompt, gen, 0, true, nullptr, &sq.gen, &sq.logits);
+    }
+    auto compare = [&](const char* what, const std::vector<Seq>& multi, const std::vector<size_t>& idx) {
+      for (size_t j = 0; j < idx.size(); ++j) {
+        const Seq& a = solo[idx[j]];
+        const Seq& b = multi[j];
+        size_t diff_pos = 0, first = SIZE_MAX;
+        const size_t np = std::min(a.logits.size(), b.logits.size());
+        for (size_t p = 0; p < np; ++p) {
+          if (a.logits[p].size() != b.logits[p].size() ||
+              std::memcmp(a.logits[p].data(), b.logits[p].data(), a.logits[p].size() * sizeof(float)) != 0) {
+            ++diff_pos;
+            if (first == SIZE_MAX) first = p;
+          }
+        }
+        const bool same_tokens = (a.gen == b.gen);
+        const bool ok = (diff_pos == 0 && same_tokens && np == a.logits.size() && np == b.logits.size());
+        fails += !ok;
+        std::printf("%s invariance %s: N=1 vs %s (N=%zu), %zu positions, %zu with any bit difference%s, generated tokens %s\n",
+                    ok ? "ok  " : "FAIL", a.name.c_str(), what, multi.size(), np, diff_pos,
+                    first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str(),
+                    same_tokens ? "equal" : "differ");
+      }
+    };
+    std::vector<size_t> all(seqs.size());
+    for (size_t i = 0; i < all.size(); ++i) all[i] = i;
+    if (seqs.size() >= 2) {
+      std::vector<Seq> m = seqs;
+      run_batched_decode(m, gen, true, nullptr, nullptr, nullptr);
+      compare("all together", m, all);
+
+      std::vector<size_t> rev(all.rbegin(), all.rend());
+      std::vector<Seq> mr;
+      for (size_t i : rev) mr.push_back(seqs[i]);
+      run_batched_decode(mr, gen, true, nullptr, nullptr, nullptr);
+      compare("reverse row order", mr, rev);
+    } else if (c.max_requests >= 2 && c.max_rows >= 2) {
+      std::vector<size_t> dup = {0, 0};
+      std::vector<Seq> m = {seqs[0], seqs[0]};
+      run_batched_decode(m, gen, true, nullptr, nullptr, nullptr);
+      compare("2 repeated rows", m, dup);
+    } else {
+      fail("gemma4 run: --check-invariance needs at least 2 prompts or --max-requests/--max-rows >= 2");
+    }
+    if (seqs.size() >= 3 && c.max_rows >= 4) {
+      std::vector<size_t> three = {0, 1, 2};
+      std::vector<Seq> m(seqs.begin(), seqs.begin() + 3);
+      run_batched_decode(m, gen, true, nullptr, nullptr, nullptr);
+      compare("3 rows", m, three);
+    }
+  }
+
   if (has_bench) {
     double best_tps = 0.0;
     for (int rep = 0; rep < reps; ++rep) {
@@ -1597,6 +1812,11 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt) {
+  for (const char* unsup : {"check-mixed", "check-window", "kl-dump", "debug-layers"}) {
+    if (has_opt(opt, unsup)) {
+      fail("gemma4 prefill: --{} is not supported by the gemma4 backend", unsup);
+    }
+  }
   if (!has_opt(opt, "prompts")) {
     fail("usage: vx-prefill prefill <gemma4.gguf> --prompts FILE[,FILE..] [--bench N] [--chunk C] [options]");
   }
@@ -1612,16 +1832,23 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     prompts.push_back(std::move(ids));
   }
 
+  const int default_slots = std::max<int>(2, static_cast<int>(prompts.size()));
   const int default_ctx = static_cast<int>(longest) + 64;
-  Gemma4Config c = parse_gemma4_config(opt, 2, default_ctx, 0, nullptr, true);
+  Gemma4Config c = parse_gemma4_config(opt, default_slots, default_ctx, 0, nullptr, true);
   Gemma4Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 
-  const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref");
+  const bool check_chunks = has_opt(opt, "check-chunks");
+  const bool check_together = has_opt(opt, "check-together");
+  if (check_together && prompts.size() < 2) {
+    fail("gemma4 prefill: --check-together requires at least 2 prompts");
+  }
+  const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref") || check_chunks || check_together;
   int fails = 0;
 
+  std::vector<std::vector<std::vector<float>>> all_lg(prompts.size());
+  std::vector<int32_t> base_next(prompts.size(), -1);
   if (keep) {
-    std::vector<std::vector<std::vector<float>>> all_lg(prompts.size());
     for (size_t i = 0; i < prompts.size(); ++i) {
       const int sl = eng.open_slot();
       int32_t next_tok = -1;
@@ -1629,6 +1856,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       eng.prefill(sl, prompts[i], false, nullptr, &next_tok, true, &all_lg[i]);
       const double dt = now_sec() - t0;
       eng.close_slot(sl);
+      base_next[i] = next_tok;
       std::printf("prefill %s: %zu tok in %.3f s = %.1f tok/s, next=%d\n",
                   files[i].c_str(), prompts[i].size(), dt, dt > 0.0 ? prompts[i].size() / dt : 0.0, next_tok);
     }
@@ -1663,6 +1891,93 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
         fails += !ok;
         std::printf("%s kl-ref %s: %zu pos, KL mean %.3g max %.3g, argmax %zu/%zu\n",
                     ok ? "ok  " : "FAIL", refs[i].c_str(), n, n ? sum / static_cast<double>(n) : 0.0, mx, agree, n);
+      }
+    }
+
+    auto same_logits = [](const std::vector<std::vector<float>>& a, int32_t anext,
+                          const std::vector<std::vector<float>>& b, int32_t bnext,
+                          size_t& diff, size_t& first) -> bool {
+      diff = 0;
+      first = SIZE_MAX;
+      const size_t np = std::min(a.size(), b.size());
+      for (size_t p = 0; p < np; ++p) {
+        if (a[p].size() != b[p].size() ||
+            std::memcmp(a[p].data(), b[p].data(), a[p].size() * sizeof(float)) != 0) {
+          ++diff;
+          if (first == SIZE_MAX) first = p;
+        }
+      }
+      return diff == 0 && a.size() == b.size() && anext == bnext;
+    };
+
+    if (check_chunks) {
+      const auto entries = split_str(get_opt(opt, "check-chunks"), ',');
+      if (entries.empty()) fail("gemma4 prefill: --check-chunks requires at least one chunk size");
+      for (const auto& cs : entries) {
+        const auto parts = split_str(cs, ':');
+        if (parts.empty()) fail("gemma4 prefill: empty entry in --check-chunks '{}'", get_opt(opt, "check-chunks"));
+        const int ch = cli::parse_strict_int(parts[0], "--check-chunks");
+        if (ch < 1) fail("gemma4 prefill: invalid chunk size '{}' in --check-chunks", cs);
+        for (size_t i = 0; i < prompts.size(); ++i) {
+          const int sl = eng.open_slot();
+          std::vector<std::vector<float>> lg_ch;
+          int32_t next_ch = -1;
+          eng.prefill(sl, prompts[i], false, nullptr, &next_ch, true, &lg_ch, ch);
+          eng.close_slot(sl);
+          size_t diff = 0, first = SIZE_MAX;
+          const bool ok = same_logits(all_lg[i], base_next[i], lg_ch, next_ch, diff, first);
+          fails += !ok;
+          std::printf("%s chunk invariance %s: chunk %d vs chunk %d, %zu positions, %zu with any bit difference%s\n",
+                      ok ? "ok  " : "FAIL", files[i].c_str(), ch, c.prefill_chunk, lg_ch.size(), diff,
+                      first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str());
+        }
+      }
+    }
+
+    if (check_together) {
+      std::vector<int> slots(prompts.size(), -1);
+      struct SlotVecGuard {
+        Gemma4Engine& e;
+        std::vector<int>& s;
+        ~SlotVecGuard() {
+          for (int sl : s) {
+            if (sl >= 0) e.close_slot(sl);
+          }
+        }
+      } sguard{eng, slots};
+      for (size_t i = 0; i < prompts.size(); ++i) {
+        slots[i] = eng.open_slot();
+        if (slots[i] < 0) fail("gemma4 prefill: --check-together needs {} free slots (max_requests={})", prompts.size(), eng.info().max_requests);
+      }
+      // Interleave chunked prefill in reverse prompt order while all slots remain live concurrently.
+      std::vector<std::vector<std::vector<float>>> tog_lg(prompts.size());
+      std::vector<int32_t> tog_next(prompts.size(), -1);
+      std::vector<size_t> off(prompts.size(), 0);
+      const size_t step_sz = static_cast<size_t>(std::max(1, std::min(c.prefill_chunk, 64)));
+      bool any = true;
+      while (any) {
+        any = false;
+        for (size_t ri = prompts.size(); ri-- > 0;) {
+          if (off[ri] >= prompts[ri].size()) continue;
+          any = true;
+          const size_t take = std::min(step_sz, prompts[ri].size() - off[ri]);
+          std::vector<int32_t> slice(prompts[ri].begin() + static_cast<std::ptrdiff_t>(off[ri]),
+                                     prompts[ri].begin() + static_cast<std::ptrdiff_t>(off[ri] + take));
+          std::vector<std::vector<float>> part_lg;
+          int32_t part_next = -1;
+          eng.prefill(slots[ri], slice, false, nullptr, &part_next, true, &part_lg);
+          for (auto& r : part_lg) tog_lg[ri].push_back(std::move(r));
+          tog_next[ri] = part_next;
+          off[ri] += take;
+        }
+      }
+      for (size_t i = 0; i < prompts.size(); ++i) {
+        size_t diff = 0, first = SIZE_MAX;
+        const bool ok = same_logits(all_lg[i], base_next[i], tog_lg[i], tog_next[i], diff, first);
+        fails += !ok;
+        std::printf("%s together invariance %s: alone vs %zu prompts interleaved concurrently (reverse order), %zu positions, %zu with any bit difference%s\n",
+                    ok ? "ok  " : "FAIL", files[i].c_str(), prompts.size(), tog_lg[i].size(), diff,
+                    first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str());
       }
     }
   }

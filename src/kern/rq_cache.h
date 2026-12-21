@@ -86,7 +86,7 @@ inline bool rq_cache_try_load(const std::filesystem::path& dir, const RqCacheKey
     if (!in) return false;
     RqCacheHeader hdr{};
     in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!in || std::memcmp(hdr.magic, "VXRQ0001", 8) != 0 ||
+    if (!in || std::memcmp(hdr.magic, "VXRQ0002", 8) != 0 ||
         hdr.key_hi != k.hi || hdr.key_lo != k.lo || hdr.payload_bytes != static_cast<uint64_t>(dst_bytes)) {
       return false;
     }
@@ -109,7 +109,7 @@ inline bool rq_cache_try_store(const std::filesystem::path& dir, const RqCacheKe
     const std::filesystem::path dst_fp = dir / std::format("{:016x}_{:016x}.vxrq", k.hi, k.lo);
     const std::filesystem::path tmp_fp = dir / std::format("{:016x}_{:016x}.{}.tmp", k.hi, k.lo, id);
     RqCacheHeader hdr{};
-    std::memcpy(hdr.magic, "VXRQ0001", 8);
+    std::memcpy(hdr.magic, "VXRQ0002", 8);
     hdr.key_hi = k.hi;
     hdr.key_lo = k.lo;
     hdr.payload_bytes = static_cast<uint64_t>(bytes);

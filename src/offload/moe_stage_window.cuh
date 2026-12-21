@@ -423,6 +423,10 @@
       }
     }
     const bool win_failed = gate_err || win_demand_err || any_land_failed || invalid > 0 || cpu_fault;
+    if (mmap_offload_active && (invalid > 0 || cpu_fault)) {
+      fail("s3 mmap-offload: CPU lane fault or overflow staging exhaustion (policy_invalid={}, cpu_fault={})",
+           invalid, cpu_fault ? 1 : 0);
+    }
     std::vector<Landing> landed;
     for (int l = 0; l < NL; ++l) {
       const int ln = std::clamp(rep->land_n[l], 0, gpu::kMaxLand);

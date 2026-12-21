@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +50,10 @@ struct DFlashSpec {
 };
 
 bool is_dflash_gguf(const gguf::ModelFiles& mf);
+// Returns true if `path` is a HuggingFace DFlash SafeTensors directory (or model.safetensors file with sibling config.json),
+// e.g. `z-lab/gemma-4-26B-A4B-it-DFlash`.
+bool is_dflash_safetensors_dir(const std::filesystem::path& path);
+DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path);
 
 // Target callbacks so DFlash reuses target's token_embd & lm_head directly on GPU with zero duplicate VRAM!
 struct DFlashTargetHooks {
@@ -63,6 +68,8 @@ struct DFlashTargetHooks {
 class Gemma4DFlash {
  public:
   Gemma4DFlash(const gguf::ModelFiles& mf, int device, int max_slots, int max_context,
+               DFlashTargetHooks hooks);
+  Gemma4DFlash(const std::filesystem::path& hf_safetensors_path, int device, int max_slots, int max_context,
                DFlashTargetHooks hooks);
   ~Gemma4DFlash();
   Gemma4DFlash(const Gemma4DFlash&) = delete;

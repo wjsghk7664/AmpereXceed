@@ -752,7 +752,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ggufs:
         print(f"Next: vx serve {ggufs[0]}")
     elif (out_dir / "config.json").is_file():
-        print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
+        is_g4_df = ("gemma-4" in repo.lower()) or ("gemma4" in repo.lower())
+        if not is_g4_df:
+            try:
+                cfg_j = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+                is_g4_df = (cfg_j.get("num_target_layers") == 30 and cfg_j.get("hidden_size") == 2816)
+            except Exception:
+                pass
+        if is_g4_df:
+            print(f"Next: vx serve <gemma4-26b-a4b.gguf> --drafter {out_dir}")
+            print(f"  (or set VX_G4_DFLASH={out_dir})")
+        else:
+            print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
     return 0
 
 

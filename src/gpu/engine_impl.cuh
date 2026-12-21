@@ -1338,9 +1338,13 @@ struct Engine::Impl {
             std::error_code ec;
             const auto ftime = std::filesystem::last_write_time(sh_info.path, ec);
             const int64_t mtime_ns = ec ? 0LL : static_cast<int64_t>(ftime.time_since_epoch().count());
+            std::error_code ec_cp;
+            const auto canon_p = std::filesystem::weakly_canonical(sh_info.path, ec_cp);
+            const std::string path_id = platform::path_to_utf8(ec_cp ? sh_info.path : canon_p);
             rq_key = std::format(
-                "VXRQ1|{}|{}|{}|{}|{}|{}|{}|{}:{}:{}:{}:{}|{}x{}|{}|{}",
-                platform::path_to_utf8(sh_info.path.filename()), sh_info.file_size, mtime_ns,
+                "VXRQ2|{}|{}|{}|tp={}/{}|gdn={}:{}:{}:{}|{}|{}|{}|{}|{}:{}:{}:{}:{}|{}x{}|{}|{}",
+                path_id, sh_info.file_size, mtime_ns,
+                tp_rank, tp_world, D.k_heads, D_full.k_heads, D.vd, g_ratio,
                 t->name, t->abs_offset, t->nbytes, t->type,
                 static_cast<int>(sh.kind), sh.a, sh.b, sh.base_row, sh.sub_rows,
                 nr, nc, rq, rq_bytes);

@@ -639,6 +639,8 @@ inline DpReplicaChoice select_optimal_dp_replicas(int n_cards, int eff_conc, uin
 struct ServeSafetyFit {
   int slots = 1;
   int ctx = 4096;
+  int vram_ctx = 4096;               // physical context per slot that fits in VRAM (may be < ctx when pin_ctx=true)
+  bool vram_ctx_shortfall = false;   // true when vram_ctx < ctx (caller may enable KvTier::Ram overflow)
   bool disable_auto_mtp = false;
   bool disable_s4_prefill = false;
   bool clamped = false;
@@ -669,6 +671,7 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
     return include_extra ? (base + extra_kv.bytes_for(s, c)) : base;
   };
   if (eff_vram_b == 0) {
+    out.vram_ctx = out.ctx;
     out.fixed_no_kv_bytes = stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b;
     out.kv_total_bytes = calc_kv(out.slots, out.ctx, true);
     return out;
@@ -702,11 +705,14 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
       out.clamped = true;
     }
   }
-  if (!pin_ctx) {
-    while (calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv && out.ctx > 512) {
-      out.ctx = (out.ctx > 8192) ? 8192 : (out.ctx > 4096 ? 4096 : (out.ctx > 2048 ? 2048 : (out.ctx > 1024 ? 1024 : 512)));
-      out.clamped = true;
-    }
+  out.vram_ctx = out.ctx;
+  while (calc_kv(out.slots, out.vram_ctx, extra_active) > avail_for_kv && out.vram_ctx > 512) {
+    out.vram_ctx = (out.vram_ctx > 8192) ? 8192 : (out.vram_ctx > 4096 ? 4096 : (out.vram_ctx > 2048 ? 2048 : (out.vram_ctx > 1024 ? 1024 : 512)));
+  }
+  out.vram_ctx_shortfall = (out.vram_ctx < out.ctx);
+  if (!pin_ctx && out.vram_ctx_shortfall) {
+    out.ctx = out.vram_ctx;
+    out.clamped = true;
   }
   out.kv_total_bytes = calc_kv(out.slots, out.ctx, extra_active);
   return out;

@@ -187,14 +187,14 @@ const std::set<std::string> kValueOpts = {
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
-    "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
+    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
-    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
+    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "dflash", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "http-write-timeout-s", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
@@ -265,6 +265,20 @@ Args parse(int argc, char** argv, int from) {
     } else {
       a.pos.push_back(s);
     }
+  }
+  if (a.opt.count("dflash")) {
+    if (a.opt.count("drafter") && a.opt["drafter"] != a.opt["dflash"]) {
+      fail("conflicting options --drafter and --dflash (use only one)");
+    }
+    a.opt["drafter"] = a.opt["dflash"];
+    a.opt.erase("dflash");
+  }
+  if (a.opt.count("reasoning-budget-tokens")) {
+    if (a.opt.count("max-think-tokens") && a.opt["max-think-tokens"] != a.opt["reasoning-budget-tokens"]) {
+      fail("conflicting options --max-think-tokens and --reasoning-budget-tokens (use only one)");
+    }
+    a.opt["max-think-tokens"] = a.opt["reasoning-budget-tokens"];
+    a.opt.erase("reasoning-budget-tokens");
   }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
@@ -576,7 +590,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 
 std::vector<int32_t> end_tokens(const Tokenizer& t) {
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>", "<|tool_response>"})
     if (int32_t id = t.find(s); id >= 0) e.push_back(id);
   if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
   return e;

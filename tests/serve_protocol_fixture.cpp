@@ -100,6 +100,7 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::vector<size_t> script_idx;
   std::vector<bool> in_use;
   std::vector<int32_t> last_prompt;
+  std::shared_ptr<const vx::spec::Grammar> last_grammar;
   vx::serve::BackendStats st;
   bool throw_fault = false;
 
@@ -173,6 +174,7 @@ struct ScriptedBackend final : vx::serve::Backend {
     ++st.windows;
     for (auto& it : items) {
       ++st.decode_rows;
+      if (it.cfg && it.cfg->grammar) last_grammar = it.cfg->grammar;
       pos_by_slot[static_cast<size_t>(it.slot)] += 1;
       size_t& idx = script_idx[static_cast<size_t>(it.slot)];
       const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
@@ -5097,6 +5099,7 @@ void test_v070_gemma4_spm_and_serve_protocol() {
     (void)add_tok("<channel|>", vx::serve::kTokControl);
     (void)add_tok("<|tool_call>", vx::serve::kTokControl);
     (void)add_tok("<tool_call|>", vx::serve::kTokControl);
+    (void)add_tok("<|tool_response>", vx::serve::kTokControl);
     (void)add_tok("<|\"|>", vx::serve::kTokControl);
     // 256 hex byte fallback tokens <0x00>..<0xFF>
     for (int b = 0; b < 256; ++b) {
@@ -5220,6 +5223,9 @@ void test_v070_gemma4_spm_and_serve_protocol() {
     vx::serve::ChatTemplate tmpl(kG4Tmpl, "<bos>", "<turn|>");
     auto trie = make_trie(tok);
     ScriptedBackend backend(tok.n_vocab(), 5);  // <turn|> = id 5
+    const int32_t g4_tr_eos = tok.find("<|tool_response>");
+    check(g4_tr_eos >= 0, "gemma4 test vocab contains <|tool_response>");
+    backend.bi.eos = {tok.data().eos, 5, g4_tr_eos};
     vx::serve::SchedConfig sc;
     sc.park_slots = 0;
     sc.max_snapshots = 0;
@@ -5341,6 +5347,133 @@ void test_v070_gemma4_spm_and_serve_protocol() {
               j_bud1["choices"][0]["message"]["content"].get<std::string>().find("<|channel>") == std::string::npos &&
               !j_bud1["choices"][0]["message"]["content"].get<std::string>().empty(),
           "gemma4 reasoning_budget_tokens=1 does not leak <|channel> into visible content");
+
+    // 4e. [Codex R1 #7] <|tool_response> terminates Gemma 4 tool generation in both non-stream & SSE stream with zero trailing leak
+    {
+      auto tr_toks = tok.encode("<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>}<tool_call|><|tool_response>LEAKED_AFTER_TR", true);
+      tr_toks.push_back(5);
+      backend.set_script(tr_toks);
+      auto res_tr = api.chat(req_ns.dump());
+      check(res_tr.reply.status == 200, "gemma4 <|tool_response> EOS non-stream returns 200");
+      const json j_tr = json::parse(res_tr.reply.body);
+      const auto& msg_tr = j_tr["choices"][0]["message"];
+      check(j_tr["choices"][0]["finish_reason"] == "tool_calls" &&
+                msg_tr["tool_calls"].size() == 1 &&
+                msg_tr["tool_calls"][0]["function"]["name"] == "get_weather" &&
+                (msg_tr["content"].is_null() || msg_tr["content"].get<std::string>().find("LEAKED_AFTER_TR") == std::string::npos),
+            "gemma4 <|tool_response> stops non-stream cleanly with finish_reason=tool_calls and no trailing text");
+
+      backend.set_script(tr_toks);
+      json req_tr_st = req_ns;
+      req_tr_st["stream"] = true;
+      auto res_tr_st = api.chat(req_tr_st.dump());
+      check(res_tr_st.stream != nullptr, "gemma4 <|tool_response> SSE stream opens EventQueue");
+      std::string tr_content, tr_name, tr_fin;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!res_tr_st.stream->pop(ev, 5000, to)) { check(!to, "gemma4 <|tool_response> stream timed out"); break; }
+        if (ev == "[DONE]") break;
+        const json c = json::parse(ev);
+        if (!c.contains("choices") || c["choices"].empty()) continue;
+        const json& ch = c["choices"][0];
+        const json& dl = ch["delta"];
+        if (dl.contains("content") && dl["content"].is_string()) tr_content += dl["content"].get<std::string>();
+        if (dl.contains("tool_calls") && dl["tool_calls"].is_array() && !dl["tool_calls"].empty()) {
+          const json& fn = dl["tool_calls"][0]["function"];
+          if (fn.contains("name") && fn["name"].is_string()) tr_name += fn["name"].get<std::string>();
+        }
+        if (!ch["finish_reason"].is_null()) tr_fin = ch["finish_reason"].get<std::string>();
+      }
+      check(tr_fin == "tool_calls" && tr_name == "get_weather" && tr_content.find("LEAKED_AFTER_TR") == std::string::npos,
+            "gemma4 <|tool_response> stops SSE stream cleanly with finish_reason=tool_calls and no trailing leak");
+    }
+
+    // 4f. [Codex R1 #8] strict:true Gemma 4 per-function schema GBNF + runtime validation + unsupported schema HTTP 400
+    {
+      const json strict_tools = json::array({
+          json{{"type", "function"},
+               {"function",
+                {{"name", "get_weather"},
+                 {"strict", true},
+                 {"parameters",
+                  {{"type", "object"},
+                   {"properties",
+                    {{"city", {{"type", "string"}}},
+                     {"days", {{"type", "integer"}}},
+                     {"unit", {{"type", "string"}, {"enum", {"C", "F"}}}}}},
+                   {"required", {"city"}},
+                   {"additionalProperties", false}}}}}},
+      });
+
+      auto valid_call_toks = tok.encode(
+          "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,days:3,unit:<|\"|>C<|\"|>}<tool_call|>", true);
+      valid_call_toks.push_back(g4_tr_eos);
+      backend.last_grammar.reset();
+      backend.set_script(valid_call_toks);
+      const json req_strict = {
+          {"model", "gemma4-26b-a4b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Seoul weather?"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "required"},
+          {"temperature", 0},
+          {"stream", false},
+      };
+      auto res_strict = api.chat(req_strict.dump());
+      check(res_strict.reply.status == 200, "gemma4 strict:true tool_choice=required returns 200");
+      const json j_strict = json::parse(res_strict.reply.body);
+      check(j_strict["choices"][0]["finish_reason"] == "tool_calls" &&
+                j_strict["choices"][0]["message"]["tool_calls"].size() == 1,
+            "gemma4 strict:true valid call emits tool_calls");
+      const auto g_strict = backend.last_grammar;
+      check(g_strict != nullptr, "gemma4 strict:true tool_choice=required attaches compiled GBNF grammar");
+
+      auto compiled_accepts = [&](const std::shared_ptr<const vx::spec::Grammar>& gr, const std::string& text) -> bool {
+        auto st = gr->start();
+        const auto ids = tok.encode(text, true);
+        std::vector<uint8_t> allow(static_cast<size_t>(tok.n_vocab()), 0);
+        for (int32_t tid : ids) {
+          gr->allowed(st, allow);
+          if (tid < 0 || static_cast<size_t>(tid) >= allow.size() || allow[static_cast<size_t>(tid)] == 0) return false;
+          st = gr->advance(st, tid);
+        }
+        gr->allowed(st, allow);
+        return allow[static_cast<size_t>(g4_tr_eos)] != 0;
+      };
+      check(compiled_accepts(g_strict, "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>}<tool_call|>"),
+            "gemma4 strict GBNF accepts required-only valid call");
+      check(compiled_accepts(g_strict, "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,days:3,unit:<|\"|>F<|\"|>}<tool_call|>"),
+            "gemma4 strict GBNF accepts valid required+optional+enum call");
+      check(!compiled_accepts(g_strict, "<|tool_call>call:get_weather{}<tool_call|>"),
+            "gemma4 strict GBNF rejects call missing required 'city'");
+      check(!compiled_accepts(g_strict, "<|tool_call>call:get_weather{city:123}<tool_call|>"),
+            "gemma4 strict GBNF rejects wrong type (integer for string 'city')");
+      check(!compiled_accepts(g_strict, "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,unit:<|\"|>K<|\"|>}<tool_call|>"),
+            "gemma4 strict GBNF rejects value outside enum ['C','F']");
+      check(!compiled_accepts(g_strict, "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,extra:1}<tool_call|>"),
+            "gemma4 strict GBNF rejects undeclared property under additionalProperties=false");
+
+      // Defense-in-depth: even if backend ignores grammar mask and emits invalid call, Router::finish_tool_call rejects it
+      auto bad_call_toks = tok.encode("<|tool_call>call:get_weather{}<tool_call|>", true);
+      bad_call_toks.push_back(g4_tr_eos);
+      backend.set_script(bad_call_toks);
+      auto res_bad = api.chat(req_strict.dump());
+      check(res_bad.reply.status == 200, "gemma4 strict post-parse guard completes without crash");
+      const json j_bad = json::parse(res_bad.reply.body);
+      check(!j_bad["choices"][0]["message"].contains("tool_calls") &&
+                j_bad["choices"][0]["finish_reason"] == "stop",
+            "gemma4 strict finish_tool_call suppresses invalid call missing required key");
+
+      // HTTP 400 on unsatisfiable parameters:false and unsupported strict keyword 'pattern'
+      json req_false = req_strict;
+      req_false["tools"][0]["function"]["parameters"] = false;
+      check(api.chat(req_false.dump()).reply.status == 400,
+            "gemma4 rejects unsatisfiable parameters:false with HTTP 400");
+      json req_pat = req_strict;
+      req_pat["tools"][0]["function"]["parameters"]["properties"]["city"]["pattern"] = "^[A-Z]+$";
+      check(api.chat(req_pat.dump()).reply.status == 400,
+            "gemma4 strict:true rejects unsupported JSON Schema keyword 'pattern' with HTTP 400");
+    }
 
     sched.stop();
   }

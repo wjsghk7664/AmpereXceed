@@ -74,18 +74,18 @@ AmpereXceed includes a dedicated native Ampere (`sm_80` + `sm_86`) execution eng
   - Supports **all 7 KV precision modes** (`--kv f32|f16|k32|k16v8|i8|k8v4|q4|auto`) with fixed-cap SWA ring KV (`min(ctx, 1024) + verify_guard`) on 25 layers and linear Global KV on 5 layers (`20,480 B/tok` at `F16`).
 - **3-Tier Offload, Multi-GPU `TP+EP` & Native `DFlash B=16`**:
   - Fits `Q4_K_M` (~16.5 GB) 100% All-VRAM on `1× 24 GB` (`RTX 3090`) or `2× 12 GB` (`2× RTX 3060` PCIe `TP+EP`), and streams cold experts seamlessly on `8–12 GB` cards via **Tier-1 Static VRAM + Tier-2 Dynamic VRAM LRU + Tier-3 Zero-Copy `mmap` CPU-Hybrid (`VX_G4_CPU_HYBRID=auto`)**.
-  - Pairs natively with **`z-lab/gemma-4-26B-A4B-it-DFlash`** (`B=16`, `vx pull gemma4-26b-dflash`, pass via `--drafter <dflash.gguf>` or `VX_G4_DFLASH=<path>`), sharing target `token_embd` and `lm_head` for 100% lossless `T=0.0` and `T>0` block-diffusion speculative decoding alongside **Lossless Grammar Jump** and **Suffix Decoding 2.0**.
+  - Pairs natively with **`z-lab/gemma-4-26B-A4B-it-DFlash`** (`B=16`, `vx pull gemma4-26b-dflash`, pass via `--drafter <dflash-dir-or-gguf>` or `VX_G4_DFLASH=<path>` — natively loads both official HuggingFace SafeTensors directories containing `config.json` + `model.safetensors` and DFlash GGUF files), sharing target `token_embd` and `lm_head` for 100% lossless `T=0.0` and `T>0` block-diffusion speculative decoding alongside **Lossless Grammar Jump** and **Suffix Decoding 2.0**.
 - **Serving Dialect**:
   - Full SentencePiece-BPE tokenizer (`▁` metaspace, `<0xNN>` byte fallback, merges/scores, and HuggingFace `tokenizer.json`), `<|channel>thought\n...<channel|>` reasoning extraction with `--max-think-tokens` / `reasoning_budget_tokens`, and `<|tool_call>call:NAME{...}<tool_call|>` OpenAI tool-calling parser & GBNF grammar. (Text-only MoE engine: `--mmproj` and `image_url` fail cleanly; Dense Gemma 4 E2B/E4B/31B models require AmpereXceed-Dense.)
 
 ```bash
-# 24 GB All-VRAM or 12 GB Offload (RTX 3060/3090) + DFlash B=16
+# 24 GB All-VRAM or 12 GB Offload (RTX 3060/3090) + DFlash B=16 (HF SafeTensors dir or .gguf)
 ./build-ampere/vx serve /path/to/gemma-4-26B-A4B-it-Q4_K_M.gguf \
-  --drafter /path/to/gemma-4-26B-A4B-it-DFlash.gguf --host 127.0.0.1 --port 8080
+  --drafter /path/to/gemma-4-26B-A4B-it-DFlash --host 127.0.0.1 --port 8080
 
 # 2× RTX 3060 12 GB PCIe TP+EP (All-VRAM)
 ./build-ampere/vx serve /path/to/gemma-4-26B-A4B-it-Q4_K_M.gguf \
-  --stages 0,1 --drafter /path/to/gemma-4-26B-A4B-it-DFlash.gguf --host 127.0.0.1 --port 8080
+  --stages 0,1 --drafter /path/to/gemma-4-26B-A4B-it-DFlash --host 127.0.0.1 --port 8080
 ```
 
 ---

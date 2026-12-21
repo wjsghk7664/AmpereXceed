@@ -8539,6 +8539,7 @@ int main(int argc, char** argv) {
       }
 
       // Track B: Consumer 8-12 GB OOB defaults (6GB -> 1x4096, 8GB -> 1x8192, 10-12GB -> 1x16384, 16GB+ -> 8x8192)
+      // plus reachable 1,024-token KvTier::Ram rescue when --ctx is pinned above physical VRAM KV fit (Codex #11).
       {
         check(vx::plan::recommended_serve_slots(6ULL << 30) == 1 && vx::plan::recommended_serve_context(6ULL << 30) == 4096,
               "PASS 61: 6 GiB OOB default is 1x4096");
@@ -8550,30 +8551,55 @@ int main(int argc, char** argv) {
               "PASS 61: 12 GiB OOB default is 1x16384");
         check(vx::plan::recommended_serve_slots(16ULL << 30) == 8 && vx::plan::recommended_serve_context(16ULL << 30) == 8192,
               "PASS 61: 16 GiB+ OOB default remains 8x8192");
+
+        // Codex R1 #11: pinned --ctx 16384 when VRAM fits only 1,024 tokens after dense + state must report
+        // vram_ctx == 1024 and vram_ctx_shortfall == true so KvTier::Ram activates with 16 pages (1,024 tokens).
+        const uint64_t kv_bpt = 163840ULL;      // ~160 KB/tok
+        const uint64_t state_slot = 100'000'000ULL;
+        const uint64_t fixed_b = 7'000'000'000ULL;
+        const uint64_t eff_vram_1k = fixed_b + state_slot + 1500ULL * kv_bpt;  // fits 1024 tok, not 2048 tok
+        const auto fit_pin = vx::plan::resolve_kv_budget(
+            eff_vram_1k, fixed_b, 0ULL, 0ULL, 0ULL, kv_bpt, state_slot,
+            /*slots_in=*/1, /*ctx_in=*/16384, /*pin_slots=*/true, /*pin_ctx=*/true, /*pin_prefill=*/true);
+        const int ram_vram_pages = std::max<int>(16, (fit_pin.slots * fit_pin.vram_ctx + 63) / 64);
+        check(fit_pin.ctx == 16384 && fit_pin.vram_ctx == 1024 && fit_pin.vram_ctx_shortfall && ram_vram_pages == 16,
+              "PASS 61: pinned --ctx 16384 with 1,024-tok VRAM room triggers reachable KvTier::Ram rescue (16 pages)");
       }
 
-      // Track C: VX_RQ_CACHE persistent disk cache round-trip + corrupt-file graceful miss fallback
+      // Track C: VX_RQ_CACHE persistent disk cache round-trip, TP-rank key isolation (Codex #1), and corrupt/v1 rejection
       {
         const fs::path rq_dir = tmp_dir / "rq_cache";
-        const auto k = vx::kern::dense::rq_cache_hash_key("gemma4_test_tensor|q4_k|nr=4|nc=256");
-        std::vector<uint8_t> payload(576);
-        for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
-        std::vector<uint8_t> out(payload.size(), 0);
-        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k, out.data(), out.size()),
+        const auto k0 = vx::kern::dense::rq_cache_hash_key(
+            "VXRQ2|model_a.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=0/2|kh=4/8|vd=128|gr=2");
+        const auto k1 = vx::kern::dense::rq_cache_hash_key(
+            "VXRQ2|model_a.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=1/2|kh=4/8|vd=128|gr=2");
+        const auto k_other = vx::kern::dense::rq_cache_hash_key(
+            "VXRQ2|model_b.gguf|blk.0.ssm_in.weight|8|0|0|0|0|4|256|q4_k|tp=0/2|kh=4/8|vd=128|gr=2");
+        check((k0.hi != k1.hi || k0.lo != k1.lo) && (k0.hi != k_other.hi || k0.lo != k_other.lo),
+              "PASS 61: VXRQ2 cache keys strictly separate TP ranks and source model paths");
+        std::vector<uint8_t> payload0(576), payload1(576);
+        for (size_t i = 0; i < payload0.size(); ++i) {
+          payload0[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+          payload1[i] = static_cast<uint8_t>((i * 53u + 71u) & 0xFFu);
+        }
+        std::vector<uint8_t> out0(payload0.size(), 0), out1(payload1.size(), 0);
+        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()),
               "PASS 61: rq_cache cold lookup returns false");
-        check(vx::kern::dense::rq_cache_try_store(rq_dir, k, payload.data(), payload.size()),
-              "PASS 61: rq_cache store succeeds");
-        check(vx::kern::dense::rq_cache_try_load(rq_dir, k, out.data(), out.size()) && out == payload,
-              "PASS 61: rq_cache warm lookup returns exact stored bytes");
-        // Corrupt header magic -> graceful miss (never throws or reads stale bytes)
-        const fs::path fp = rq_dir / std::format("{:016x}_{:016x}.vxrq", k.hi, k.lo);
+        check(vx::kern::dense::rq_cache_try_store(rq_dir, k0, payload0.data(), payload0.size()) &&
+                  vx::kern::dense::rq_cache_try_store(rq_dir, k1, payload1.data(), payload1.size()),
+              "PASS 61: rq_cache stores independent TP-0 and TP-1 payloads");
+        check(vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()) && out0 == payload0 &&
+                  vx::kern::dense::rq_cache_try_load(rq_dir, k1, out1.data(), out1.size()) && out1 == payload1,
+              "PASS 61: rq_cache warm lookup returns exact per-TP-rank bytes without collision");
+        // Legacy VXRQ0001 header magic -> graceful miss (never loads stale pre-VXRQ2 cache)
+        const fs::path fp = rq_dir / std::format("{:016x}_{:016x}.vxrq", k0.hi, k0.lo);
         {
           std::fstream f(fp, std::ios::in | std::ios::out | std::ios::binary);
-          const char bad[8] = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'};
-          f.write(bad, 8);
+          const char old_magic[8] = {'V', 'X', 'R', 'Q', '0', '0', '0', '1'};
+          f.write(old_magic, 8);
         }
-        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k, out.data(), out.size()),
-              "PASS 61: rq_cache rejects corrupted header magic cleanly");
+        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()),
+              "PASS 61: rq_cache rejects legacy VXRQ0001 / corrupted header magic cleanly");
       }
 
 #if defined(VX_HAVE_CUDA)

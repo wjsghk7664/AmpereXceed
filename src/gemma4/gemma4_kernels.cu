@@ -1283,10 +1283,11 @@ void launch_g4_attention(
     int max_kv_len, KvMode kv_mode,
     float* split_scratch, size_t split_scratch_floats,
     float* attn_out, cudaStream_t s,
-    bool bidirectional_block, int block_start_pos, int block_len) {
+    bool bidirectional_block, int block_start_pos, int block_len,
+    bool det_mode) {
   if (R <= 0) return;
   int n_splits = 1;
-  if (split_scratch != nullptr && R <= 16 && max_kv_len >= 128) {
+  if (!det_mode && split_scratch != nullptr && R <= 16 && max_kv_len >= 128) {
     const int eff_len = (is_swa && sliding_window > 0) ? std::min(max_kv_len, sliding_window) : max_kv_len;
     const int want = std::clamp(eff_len / 64, 1, 32);
     const size_t per_sp = static_cast<size_t>(R) * n_head_q * static_cast<size_t>(head_dim + 2);

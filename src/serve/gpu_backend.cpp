@@ -1700,20 +1700,20 @@ class GpuBackend final : public Backend {
                        static_cast<double>(fit_vram) / 1e9);
           c.prefill_allowed = false;
         }
-        if (fit.clamped) {
+        if (fit.clamped || (pin_ctx && fit.vram_ctx_shortfall)) {
           const char* env_kvr = std::getenv("VX_KV_RAM");
           const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
-          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 1024) {
-            const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
+          if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
+            const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
             c.kv_ram_overflow = true;
             std::fprintf(stderr,
                          "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow (VRAM KV capped to %d pages = %dx%d tokens, %.2f GB VRAM budget)\n",
-                         c.max_context, c.kv_pool_pages, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
+                         c.max_context, c.kv_pool_pages, fit.slots, fit.vram_ctx, static_cast<double>(fit_vram) / 1e9);
             slots = fit.slots;
             c.max_requests = slots;
             sc.max_req = slots;
-          } else {
+          } else if (fit.clamped) {
             std::fprintf(stderr,
                          "[vx serve] note: clamped serving KV budget from %dx%d to %dx%d to fit %.2f GB VRAM budget\n",
                          slots, c.max_context, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
@@ -2076,17 +2076,20 @@ class GpuBackend final : public Backend {
           drafter_was_auto = false;
         }
         if (fit.disable_s4_prefill && !pin_prefill) c.prefill_allowed = false;
-        if (fit.clamped) {
+        if (fit.clamped || (pin_ctx && fit.vram_ctx_shortfall)) {
           const char* env_kvr = std::getenv("VX_KV_RAM");
           const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
-          if (pin_ctx && kv_ram_ok && fit.ctx < c.max_context && fit.ctx >= 1024) {
-            const int vram_pool_pg = std::max<int>(64, (fit.slots * fit.ctx + 63) / 64);
+          if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
+            const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
             c.kv_ram_overflow = true;
+            std::fprintf(stderr,
+                         "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow on fallback GPU (VRAM KV capped to %d pages = %dx%d tokens, %.2f GB VRAM budget)\n",
+                         c.max_context, c.kv_pool_pages, fit.slots, fit.vram_ctx, static_cast<double>(fb_eff_vram) / 1e9);
             slots = fit.slots;
             c.max_requests = slots;
             sc.max_req = slots;
-          } else {
+          } else if (fit.clamped) {
             slots = fit.slots;
             c.max_requests = slots;
             sc.max_req = slots;

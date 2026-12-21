@@ -220,6 +220,9 @@ struct Dev {
   int tail_rank, tail_where, tail_mode, tail_vram;
   int tail_depth, tail_depth_rank, tail_depth_vram_rank, union_cap;
   int no_demand_land;
+  int mmap_offload;           // VX_MMAP_OFFLOAD=1: zero-copy mmap experts; overflow link_misses stage into mmap_bounce_dev
+  uint64_t mmap_bounce_dev;   // device-mapped pinned host bounce buffer [n_mmap_bounce * slot_bytes]
+  int n_mmap_bounce;
   float mass_k;
   float route_tau;
   int global_layer_begin;
@@ -1604,6 +1607,14 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
           const int st_idx = atomicAdd(&s_stage_used, 1);
           if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
         }
+        if (D.mmap_offload && !hsrc && !ssd_pend && !dst) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_mmap_bounce) {
+            dst = D.mmap_bounce_dev + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+          } else {
+            atomicAdd(&D.st[l].policy_invalid, 1u);
+          }
+        }
         if (dst) {
           const int pj = atomicAdd(D.n_pulls, 1);
           PullJob pjb;
@@ -1761,7 +1772,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
     for (int r = 0; r < R; ++r)
       for (int i = e; i < D.H; i += blockDim.x)
         D.xdef[(static_cast<int64_t>(sl) * D.MR + r) * D.H + i] = mixed[static_cast<int64_t>(r) * D.H + i];
-  if (k > 0) __threadfence_system();  // the area's words and activations, before the publication below (k uniform)
+  if (k > 0 || D.mmap_offload) __threadfence_system();  // the area's words and activations (and mmap pulls), before publication/host-cb
   __syncthreads();
   if (pts) plan_phase_ns[6] = gtime();
   if (e == 0) {
@@ -2621,6 +2632,14 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
           const int st_idx = atomicAdd(&s_stage_used, 1);
           if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
         }
+        if (D.mmap_offload && !hsrc && !dst) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_mmap_bounce) {
+            dst = D.mmap_bounce_dev + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+          } else {
+            atomicAdd(&D.st[l].policy_invalid, 1u);
+          }
+        }
         if (dst) {
           const int pj = atomicAdd(D.n_pulls, 1);
           PullJob pjb;
@@ -2673,7 +2692,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
         else
           for (int i = e; i < D.H; i += blockDim.x) xd[i] = mixed[static_cast<int64_t>(r) * D.H + i];
       }
-  if (k > 0) __threadfence_system();  // the area's words and activations, before the publication below (k uniform)
+  if (k > 0 || D.mmap_offload) __threadfence_system();  // the area's words and activations (and mmap pulls), before publication/host-cb
   __syncthreads();
   if (pts) plan_phase_ns[6] = gtime();
   if (e == 0) {
@@ -3206,6 +3225,7 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
     const ItemDev it = D.items[a * kMaxItems + j];
     const uint8_t* src = reinterpret_cast<const uint8_t*>(D.host_ptr[static_cast<int64_t>(l) * D.E + it.expert]);
     if (!src) {
+      if (threadIdx.x == 0) atomicAdd(&D.st[l].policy_invalid, 1u);
       for (int r = 0; r < it.n_rows; ++r)
         for (int i = threadIdx.x; i < H; i += blockDim.x)
           D.gpu_partial[(((static_cast<int64_t>(j) * D.IR + r) * NC) + c) * H + i] = 0.0;

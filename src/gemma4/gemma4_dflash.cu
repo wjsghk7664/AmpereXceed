@@ -7,11 +7,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "core/error.h"
+#include "core/ggml_types.h"
 #include "gguf/gguf.h"
+#include "platform/platform.h"
 #include "quant/dequant.h"
 
 namespace vx::gemma4 {
@@ -107,6 +114,199 @@ DFlashSpec parse_spec(const gguf::ModelFiles& mf) {
   return s;
 }
 
+// ---- Official HuggingFace SafeTensors (`z-lab/gemma-4-26B-A4B-it-DFlash`) Support ----
+struct SfTensorEntry {
+  uint32_t ggml_type = 0;  // 0=F32, 1=F16, 30=BF16
+  size_t elem_bytes = 2;
+  std::vector<int64_t> shape;
+  uint64_t off_begin = 0;
+  uint64_t off_end = 0;
+};
+
+struct SfArchive {
+  std::filesystem::path config_path;
+  std::filesystem::path st_path;
+  uint64_t data_base = 0;
+  uint64_t file_size = 0;
+  std::unordered_map<std::string, SfTensorEntry> tensors;
+};
+
+bool resolve_sf_paths(const std::filesystem::path& p, std::filesystem::path& cfg_out, std::filesystem::path& st_out) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(p, ec) && !ec) {
+    cfg_out = p / "config.json";
+    st_out = p / "model.safetensors";
+    return std::filesystem::is_regular_file(cfg_out, ec) && !ec &&
+           std::filesystem::is_regular_file(st_out, ec) && !ec;
+  }
+  if (std::filesystem::is_regular_file(p, ec) && !ec && p.extension() == ".safetensors") {
+    st_out = p;
+    cfg_out = p.parent_path() / "config.json";
+    return std::filesystem::is_regular_file(cfg_out, ec) && !ec;
+  }
+  return false;
+}
+
+DFlashSpec parse_spec_from_json_file(const std::filesystem::path& cfg_path) {
+  std::ifstream f(cfg_path, std::ios::binary);
+  if (!f) vx::fail("gemma4 DFlash: cannot open '{}'", platform::path_to_utf8(cfg_path));
+  const nlohmann::json j = nlohmann::json::parse(f);
+  if (!j.is_object()) vx::fail("gemma4 DFlash: config.json must be a JSON object");
+
+  const nlohmann::json* df_cfg = (j.contains("dflash_config") && j["dflash_config"].is_object())
+                                     ? &j["dflash_config"]
+                                     : nullptr;
+  auto get_i = [&](const char* k, int def) -> int {
+    if (df_cfg && df_cfg->contains(k) && (*df_cfg)[k].is_number_integer()) return (*df_cfg)[k].get<int>();
+    if (j.contains(k) && j[k].is_number_integer()) return j[k].get<int>();
+    return def;
+  };
+  auto get_f = [&](const char* k, float def) -> float {
+    if (df_cfg && df_cfg->contains(k) && (*df_cfg)[k].is_number()) return (*df_cfg)[k].get<float>();
+    if (j.contains(k) && j[k].is_number()) return j[k].get<float>();
+    return def;
+  };
+
+  DFlashSpec s{};
+  s.name = platform::path_to_utf8(cfg_path.parent_path().filename());
+  if (s.name.empty()) s.name = "gemma4-dflash-safetensors";
+  s.n_layer = get_i("num_hidden_layers", 5);
+  s.n_embd = get_i("hidden_size", 2816);
+  s.n_ff = get_i("intermediate_size", 5632);
+  s.n_head = get_i("num_attention_heads", 32);
+  s.n_head_kv = get_i("num_key_value_heads", 8);
+  s.head_dim = get_i("head_dim", 128);
+  s.block_size = std::clamp(get_i("block_size", 16), 2, kDfMaxBlock);
+  s.mask_token_id = static_cast<int32_t>(get_i("mask_token_id", 4));
+  s.rms_eps = get_f("rms_norm_eps", 1e-6f);
+  s.rope_base = get_f("rope_theta", 1000000.0f);
+  s.sliding_window = get_i("sliding_window", 2048);
+  s.final_logit_softcap = get_f("final_logit_softcapping", 30.0f);
+  s.input_embedding_scale = get_f("input_embedding_scale", 0.0f);
+
+  const nlohmann::json* tids = nullptr;
+  if (df_cfg && df_cfg->contains("target_layer_ids") && (*df_cfg)["target_layer_ids"].is_array()) {
+    tids = &(*df_cfg)["target_layer_ids"];
+  } else if (j.contains("target_layer_ids") && j["target_layer_ids"].is_array()) {
+    tids = &j["target_layer_ids"];
+  }
+  if (!tids || tids->empty()) vx::fail("gemma4 DFlash: config.json missing dflash_config.target_layer_ids");
+  for (const auto& v : *tids) {
+    if (!v.is_number_integer()) vx::fail("gemma4 DFlash: non-integer target_layer_ids entry");
+    s.target_layer_ids.push_back(v.get<int32_t>());
+  }
+
+  s.layer_is_sliding.assign(static_cast<size_t>(s.n_layer), false);
+  if (j.contains("layer_types") && j["layer_types"].is_array()) {
+    const auto& lt = j["layer_types"];
+    for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < lt.size(); ++l) {
+      if (lt[static_cast<size_t>(l)].is_string()) {
+        s.layer_is_sliding[static_cast<size_t>(l)] = (lt[static_cast<size_t>(l)].get<std::string>() == "sliding_attention");
+      }
+    }
+  }
+  return s;
+}
+
+SfArchive open_safetensors(const std::filesystem::path& cfg_path, const std::filesystem::path& st_path) {
+  SfArchive ar{};
+  ar.config_path = cfg_path;
+  ar.st_path = st_path;
+  std::error_code ec;
+  ar.file_size = std::filesystem::file_size(st_path, ec);
+  if (ec || ar.file_size < 16) vx::fail("gemma4 DFlash: invalid safetensors file '{}'", platform::path_to_utf8(st_path));
+  std::ifstream f(st_path, std::ios::binary);
+  if (!f) vx::fail("gemma4 DFlash: cannot open '{}'", platform::path_to_utf8(st_path));
+  uint64_t hdr_len = 0;
+  f.read(reinterpret_cast<char*>(&hdr_len), 8);
+  if (!f || hdr_len == 0 || hdr_len > (64ULL << 20) || 8ULL + hdr_len > ar.file_size) {
+    vx::fail("gemma4 DFlash: corrupt safetensors header length {}", hdr_len);
+  }
+  std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
+  f.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+  if (!f) vx::fail("gemma4 DFlash: truncated safetensors header");
+  ar.data_base = 8ULL + hdr_len;
+
+  const nlohmann::json j = nlohmann::json::parse(hdr_str);
+  if (!j.is_object()) vx::fail("gemma4 DFlash: safetensors header is not a JSON object");
+  for (auto it = j.begin(); it != j.end(); ++it) {
+    if (it.key() == "__metadata__" || !it.value().is_object()) continue;
+    const auto& obj = it.value();
+    const std::string dt = obj.value("dtype", std::string());
+    SfTensorEntry e{};
+    if (dt == "BF16") { e.ggml_type = 30u; e.elem_bytes = 2u; }
+    else if (dt == "F16") { e.ggml_type = 1u; e.elem_bytes = 2u; }
+    else if (dt == "F32") { e.ggml_type = 0u; e.elem_bytes = 4u; }
+    else continue;
+    if (!obj.contains("shape") || !obj["shape"].is_array() ||
+        !obj.contains("data_offsets") || !obj["data_offsets"].is_array() || obj["data_offsets"].size() != 2) {
+      continue;
+    }
+    for (const auto& d : obj["shape"]) e.shape.push_back(d.get<int64_t>());
+    e.off_begin = obj["data_offsets"][0].get<uint64_t>();
+    e.off_end = obj["data_offsets"][1].get<uint64_t>();
+    if (e.off_end < e.off_begin || ar.data_base + e.off_end > ar.file_size) {
+      vx::fail("gemma4 DFlash: safetensors tensor '{}' offsets out of bounds", it.key());
+    }
+    ar.tensors.emplace(it.key(), std::move(e));
+  }
+  return ar;
+}
+
+const SfTensorEntry& find_sf_tensor(const SfArchive& ar, const std::vector<std::string>& names) {
+  for (const auto& nm : names) {
+    auto it = ar.tensors.find(nm);
+    if (it != ar.tensors.end()) return it->second;
+  }
+  vx::fail("gemma4 DFlash: missing safetensors tensor '{}'", names.empty() ? "" : names[0]);
+}
+
+float* upload_sf_f32_1d(const SfArchive& ar, std::ifstream& f, const std::vector<std::string>& names, int expected) {
+  const auto& e = find_sf_tensor(ar, names);
+  int64_t elems = 1;
+  for (int64_t d : e.shape) elems *= d;
+  if (elems != expected) {
+    vx::fail("gemma4 DFlash: safetensors '{}' elems {} != {}", names[0], elems, expected);
+  }
+  const size_t nbytes = static_cast<size_t>(e.off_end - e.off_begin);
+  if (nbytes != static_cast<size_t>(expected) * e.elem_bytes) {
+    vx::fail("gemma4 DFlash: safetensors '{}' byte size mismatch", names[0]);
+  }
+  std::vector<uint8_t> raw(nbytes);
+  f.seekg(static_cast<std::streamoff>(ar.data_base + e.off_begin), std::ios::beg);
+  f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+  if (!f) vx::fail("gemma4 DFlash: short read for safetensors '{}'", names[0]);
+  std::vector<float> host(static_cast<size_t>(expected));
+  quant::dequant_row(e.ggml_type, raw.data(), host.data(), expected);
+  float* d = nullptr;
+  G4DF_CK(cudaMalloc(&d, static_cast<size_t>(expected) * sizeof(float)));
+  G4DF_CK(cudaMemcpy(d, host.data(), static_cast<size_t>(expected) * sizeof(float), cudaMemcpyHostToDevice));
+  return d;
+}
+
+DevWeight upload_sf_2d(const SfArchive& ar, std::ifstream& f, const std::vector<std::string>& names, int rows, int cols) {
+  const auto& e = find_sf_tensor(ar, names);
+  if (e.shape.size() != 2 || e.shape[0] != rows || e.shape[1] != cols) {
+    vx::fail("gemma4 DFlash: safetensors '{}' shape mismatch (expected [{}, {}])", names[0], rows, cols);
+  }
+  const size_t nbytes = static_cast<size_t>(e.off_end - e.off_begin);
+  const size_t expect_b = static_cast<size_t>(rows) * static_cast<size_t>(cols) * e.elem_bytes;
+  if (nbytes != expect_b) vx::fail("gemma4 DFlash: safetensors '{}' byte size mismatch", names[0]);
+  std::vector<uint8_t> raw(nbytes);
+  f.seekg(static_cast<std::streamoff>(ar.data_base + e.off_begin), std::ios::beg);
+  f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+  if (!f) vx::fail("gemma4 DFlash: short read for safetensors '{}'", names[0]);
+  DevWeight w{};
+  w.type = e.ggml_type;
+  w.nrows = rows;
+  w.ncols = cols;
+  w.row_bytes = static_cast<size_t>(cols) * e.elem_bytes;
+  G4DF_CK(cudaMalloc(&w.ptr, nbytes + 64));
+  G4DF_CK(cudaMemset(w.ptr + nbytes, 0, 64));
+  G4DF_CK(cudaMemcpy(w.ptr, raw.data(), nbytes, cudaMemcpyHostToDevice));
+  return w;
+}
+
 }  // namespace
 
 bool is_dflash_gguf(const gguf::ModelFiles& mf) {
@@ -114,6 +314,36 @@ bool is_dflash_gguf(const gguf::ModelFiles& mf) {
   if (!a) return false;
   const std::string s = a->as_string();
   return s == "dflash" || s == "dflash2";
+}
+
+bool is_dflash_safetensors_dir(const std::filesystem::path& path) {
+  std::filesystem::path cfg_p, st_p;
+  if (!resolve_sf_paths(path, cfg_p, st_p)) return false;
+  try {
+    std::ifstream f(cfg_p, std::ios::binary);
+    if (!f) return false;
+    const nlohmann::json j = nlohmann::json::parse(f);
+    if (!j.is_object()) return false;
+    if (j.contains("dflash_config") && j["dflash_config"].is_object() &&
+        j["dflash_config"].contains("target_layer_ids")) {
+      return true;
+    }
+    if (j.contains("architectures") && j["architectures"].is_array()) {
+      for (const auto& a : j["architectures"]) {
+        if (a.is_string() && a.get<std::string>().find("DFlash") != std::string::npos) return true;
+      }
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path) {
+  std::filesystem::path cfg_p, st_p;
+  if (!resolve_sf_paths(path, cfg_p, st_p)) {
+    vx::fail("gemma4 DFlash: '{}' does not contain config.json + model.safetensors", platform::path_to_utf8(path));
+  }
+  return parse_spec_from_json_file(cfg_p);
 }
 
 struct Gemma4DFlash::Impl {
@@ -169,48 +399,25 @@ struct Gemma4DFlash::Impl {
       : spec(parse_spec(mf)), device(dev), max_slots(std::max(1, ms)),
         max_context(std::max(64, mctx)), hooks(std::move(hk)) {
     try {
-      init(mf);
+      init_gguf(mf);
     } catch (...) {
       cleanup();
       throw;
     }
   }
 
-  void init(const gguf::ModelFiles& mf) {
-    G4DF_CK(cudaSetDevice(device));
-    kern::cublas_init(cublas, device, nullptr);
-    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : hooks.target_embd_scale;
-
-    w_fc = upload_2d(mf, "fc.weight", spec.n_embd, spec.concat_tap_dim());
-    d_hidden_norm = upload_f32_1d(mf, "hidden_norm.weight", spec.n_embd);
-    d_output_norm = upload_f32_1d(mf, "output_norm.weight", spec.n_embd);
-
-    layers.resize(static_cast<size_t>(spec.n_layer));
-    for (int l = 0; l < spec.n_layer; ++l) {
-      auto& lg = layers[static_cast<size_t>(l)];
-      const std::string p = "blk." + std::to_string(l) + ".";
-      lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && spec.sliding_window > 0;
-      lg.kv_cap = lg.is_sliding ? (spec.sliding_window + kDfMaxBlock + 16) : (max_context + kDfMaxBlock + 16);
-
-      lg.d_attn_norm = upload_f32_1d(mf, p + "attn_norm.weight", spec.n_embd);
-      lg.d_ffn_norm = upload_f32_1d(mf, p + "ffn_norm.weight", spec.n_embd);
-      lg.d_q_norm = upload_f32_1d(mf, p + "attn_q_norm.weight", spec.head_dim);
-      lg.d_k_norm = upload_f32_1d(mf, p + "attn_k_norm.weight", spec.head_dim);
-      lg.wq = upload_2d(mf, p + "attn_q.weight", spec.q_dim(), spec.n_embd);
-      lg.wk = upload_2d(mf, p + "attn_k.weight", spec.kv_dim(), spec.n_embd);
-      lg.wv = upload_2d(mf, p + "attn_v.weight", spec.kv_dim(), spec.n_embd);
-      lg.wo = upload_2d(mf, p + "attn_output.weight", spec.n_embd, spec.q_dim());
-      lg.wgate = upload_2d(mf, p + "ffn_gate.weight", spec.n_ff, spec.n_embd);
-      lg.wup = upload_2d(mf, p + "ffn_up.weight", spec.n_ff, spec.n_embd);
-      lg.wdown = upload_2d(mf, p + "ffn_down.weight", spec.n_embd, spec.n_ff);
-
-      const size_t kv_b = static_cast<size_t>(max_slots) * lg.kv_cap * spec.kv_dim() * sizeof(__half);
-      G4DF_CK(cudaMalloc(&lg.d_k_cache, kv_b));
-      G4DF_CK(cudaMalloc(&lg.d_v_cache, kv_b));
-      G4DF_CK(cudaMemset(lg.d_k_cache, 0, kv_b));
-      G4DF_CK(cudaMemset(lg.d_v_cache, 0, kv_b));
+  Impl(const std::filesystem::path& sf_path, int dev, int ms, int mctx, DFlashTargetHooks hk)
+      : spec(parse_dflash_safetensors_spec(sf_path)), device(dev), max_slots(std::max(1, ms)),
+        max_context(std::max(64, mctx)), hooks(std::move(hk)) {
+    try {
+      init_safetensors(sf_path);
+    } catch (...) {
+      cleanup();
+      throw;
     }
+  }
 
+  void init_common_buffers() {
     committed.assign(static_cast<size_t>(max_slots), 0);
 
     const size_t ic = static_cast<size_t>(kDfIngestChunk);
@@ -243,6 +450,86 @@ struct Gemma4DFlash::Impl {
     G4DF_CK(cudaDeviceSynchronize());
   }
 
+  void alloc_layer_kv(Layer& lg) {
+    const int swa_need = spec.sliding_window + std::max(kDfMaxBlock, kDfIngestChunk) + 16;
+    const int lin_need = max_context + kDfMaxBlock + 16;
+    lg.kv_cap = lg.is_sliding ? std::min(lin_need, swa_need) : lin_need;
+    const size_t kv_b = static_cast<size_t>(max_slots) * lg.kv_cap * spec.kv_dim() * sizeof(__half);
+    G4DF_CK(cudaMalloc(&lg.d_k_cache, kv_b));
+    G4DF_CK(cudaMalloc(&lg.d_v_cache, kv_b));
+    G4DF_CK(cudaMemset(lg.d_k_cache, 0, kv_b));
+    G4DF_CK(cudaMemset(lg.d_v_cache, 0, kv_b));
+  }
+
+  void init_gguf(const gguf::ModelFiles& mf) {
+    G4DF_CK(cudaSetDevice(device));
+    kern::cublas_init(cublas, device, nullptr);
+    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : hooks.target_embd_scale;
+
+    w_fc = upload_2d(mf, "fc.weight", spec.n_embd, spec.concat_tap_dim());
+    d_hidden_norm = upload_f32_1d(mf, "hidden_norm.weight", spec.n_embd);
+    d_output_norm = upload_f32_1d(mf, "output_norm.weight", spec.n_embd);
+
+    layers.resize(static_cast<size_t>(spec.n_layer));
+    for (int l = 0; l < spec.n_layer; ++l) {
+      auto& lg = layers[static_cast<size_t>(l)];
+      const std::string p = "blk." + std::to_string(l) + ".";
+      lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && spec.sliding_window > 0;
+      lg.d_attn_norm = upload_f32_1d(mf, p + "attn_norm.weight", spec.n_embd);
+      lg.d_ffn_norm = upload_f32_1d(mf, p + "ffn_norm.weight", spec.n_embd);
+      lg.d_q_norm = upload_f32_1d(mf, p + "attn_q_norm.weight", spec.head_dim);
+      lg.d_k_norm = upload_f32_1d(mf, p + "attn_k_norm.weight", spec.head_dim);
+      lg.wq = upload_2d(mf, p + "attn_q.weight", spec.q_dim(), spec.n_embd);
+      lg.wk = upload_2d(mf, p + "attn_k.weight", spec.kv_dim(), spec.n_embd);
+      lg.wv = upload_2d(mf, p + "attn_v.weight", spec.kv_dim(), spec.n_embd);
+      lg.wo = upload_2d(mf, p + "attn_output.weight", spec.n_embd, spec.q_dim());
+      lg.wgate = upload_2d(mf, p + "ffn_gate.weight", spec.n_ff, spec.n_embd);
+      lg.wup = upload_2d(mf, p + "ffn_up.weight", spec.n_ff, spec.n_embd);
+      lg.wdown = upload_2d(mf, p + "ffn_down.weight", spec.n_embd, spec.n_ff);
+      alloc_layer_kv(lg);
+    }
+    init_common_buffers();
+  }
+
+  void init_safetensors(const std::filesystem::path& path) {
+    std::filesystem::path cfg_p, st_p;
+    if (!resolve_sf_paths(path, cfg_p, st_p)) {
+      vx::fail("gemma4 DFlash: '{}' missing config.json or model.safetensors", platform::path_to_utf8(path));
+    }
+    const SfArchive ar = open_safetensors(cfg_p, st_p);
+    std::ifstream f(st_p, std::ios::binary);
+    if (!f) vx::fail("gemma4 DFlash: cannot open '{}'", platform::path_to_utf8(st_p));
+
+    G4DF_CK(cudaSetDevice(device));
+    kern::cublas_init(cublas, device, nullptr);
+    eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : hooks.target_embd_scale;
+
+    w_fc = upload_sf_2d(ar, f, {"fc.weight", "model.fc.weight"}, spec.n_embd, spec.concat_tap_dim());
+    d_hidden_norm = upload_sf_f32_1d(ar, f, {"hidden_norm.weight", "model.hidden_norm.weight"}, spec.n_embd);
+    d_output_norm = upload_sf_f32_1d(ar, f, {"norm.weight", "output_norm.weight", "model.norm.weight"}, spec.n_embd);
+
+    layers.resize(static_cast<size_t>(spec.n_layer));
+    for (int l = 0; l < spec.n_layer; ++l) {
+      auto& lg = layers[static_cast<size_t>(l)];
+      const std::string p1 = "layers." + std::to_string(l) + ".";
+      const std::string p2 = "model.layers." + std::to_string(l) + ".";
+      lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && spec.sliding_window > 0;
+      lg.d_attn_norm = upload_sf_f32_1d(ar, f, {p1 + "input_layernorm.weight", p2 + "input_layernorm.weight"}, spec.n_embd);
+      lg.d_ffn_norm = upload_sf_f32_1d(ar, f, {p1 + "post_attention_layernorm.weight", p2 + "post_attention_layernorm.weight"}, spec.n_embd);
+      lg.d_q_norm = upload_sf_f32_1d(ar, f, {p1 + "self_attn.q_norm.weight", p2 + "self_attn.q_norm.weight"}, spec.head_dim);
+      lg.d_k_norm = upload_sf_f32_1d(ar, f, {p1 + "self_attn.k_norm.weight", p2 + "self_attn.k_norm.weight"}, spec.head_dim);
+      lg.wq = upload_sf_2d(ar, f, {p1 + "self_attn.q_proj.weight", p2 + "self_attn.q_proj.weight"}, spec.q_dim(), spec.n_embd);
+      lg.wk = upload_sf_2d(ar, f, {p1 + "self_attn.k_proj.weight", p2 + "self_attn.k_proj.weight"}, spec.kv_dim(), spec.n_embd);
+      lg.wv = upload_sf_2d(ar, f, {p1 + "self_attn.v_proj.weight", p2 + "self_attn.v_proj.weight"}, spec.kv_dim(), spec.n_embd);
+      lg.wo = upload_sf_2d(ar, f, {p1 + "self_attn.o_proj.weight", p2 + "self_attn.o_proj.weight"}, spec.n_embd, spec.q_dim());
+      lg.wgate = upload_sf_2d(ar, f, {p1 + "mlp.gate_proj.weight", p2 + "mlp.gate_proj.weight"}, spec.n_ff, spec.n_embd);
+      lg.wup = upload_sf_2d(ar, f, {p1 + "mlp.up_proj.weight", p2 + "mlp.up_proj.weight"}, spec.n_ff, spec.n_embd);
+      lg.wdown = upload_sf_2d(ar, f, {p1 + "mlp.down_proj.weight", p2 + "mlp.down_proj.weight"}, spec.n_embd, spec.n_ff);
+      alloc_layer_kv(lg);
+    }
+    init_common_buffers();
+  }
+
   void cleanup() noexcept {
     (void)cudaSetDevice(device);
     kern::cublas_destroy(cublas);
@@ -267,6 +554,10 @@ struct Gemma4DFlash::Impl {
 Gemma4DFlash::Gemma4DFlash(const gguf::ModelFiles& mf, int device, int max_slots, int max_context,
                            DFlashTargetHooks hooks)
     : impl_(std::make_unique<Impl>(mf, device, max_slots, max_context, std::move(hooks))) {}
+
+Gemma4DFlash::Gemma4DFlash(const std::filesystem::path& hf_safetensors_path, int device, int max_slots, int max_context,
+                           DFlashTargetHooks hooks)
+    : impl_(std::make_unique<Impl>(hf_safetensors_path, device, max_slots, max_context, std::move(hooks))) {}
 
 Gemma4DFlash::~Gemma4DFlash() = default;
 

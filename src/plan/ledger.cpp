@@ -247,9 +247,10 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   b.ple_per_request = static_cast<uint64_t>(std::max(s.ple_slots, 0)) * static_cast<uint64_t>(std::max(s.hch, 0)) * 4;
   uint64_t swa_ring_b = 0;
   if (s.n_swa > 0 && s.swa_kv_heads > 0 && s.swa_window > 0) {
-    const uint64_t swa_cap = std::min<uint64_t>(
-        static_cast<uint64_t>(s.swa_window),
-        ctx > 0 ? ctx : static_cast<uint64_t>(s.swa_window));
+    // SWA ring allocates sliding_window + prefill_chunk/verify headroom (528) when ctx > sliding_window so
+    // chunked prefill & speculative chains never overwrite live window positions before attention reads them.
+    const uint64_t swa_with_headroom = static_cast<uint64_t>(s.swa_window) + 528ULL;
+    const uint64_t swa_cap = (ctx > 0) ? std::min<uint64_t>(ctx + 48ULL, swa_with_headroom) : swa_with_headroom;
     const uint64_t swa_per_tok =
         static_cast<uint64_t>(s.n_swa) * static_cast<uint64_t>(s.swa_kv_heads) *
         kv_head_bytes(static_cast<uint64_t>(std::max(s.swa_key_len, 0)),

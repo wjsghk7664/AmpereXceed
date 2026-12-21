@@ -173,7 +173,7 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help"};
+    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -197,7 +197,7 @@ const std::set<std::string> kValueOpts = {
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "http-write-timeout-s", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
-    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
+    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens"};
 
@@ -1000,6 +1000,18 @@ std::vector<std::unique_ptr<Backend>> make_backends(const Args& a, ModelCtx& m, 
 SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nullptr) {
   SchedConfig c;
   if (m && m->mf) c.prose = spec::ProseTable::from_model(*m->mf);
+  if (!c.prose && m && m->tok && m->tok->n_vocab() > 0) {
+    // Fallback for FITQ 1.0 / Mistral Tekken v15 containers whose vocab is loaded outside GGUF KV tables.
+    std::vector<std::string> pieces(static_cast<size_t>(m->tok->n_vocab()));
+    for (int32_t i = 0; i < m->tok->n_vocab(); ++i) pieces[static_cast<size_t>(i)] = m->tok->token_bytes(i);
+    c.prose = spec::ProseTable::from_tokens(
+        pieces.size(),
+        [&](size_t i) -> std::string_view { return pieces[i]; },
+        [&](size_t i) -> bool {
+          const int32_t tid = static_cast<int32_t>(i);
+          return m->tok->is_special(tid) || m->tok->type(tid) == kTokUnused;
+        });
+  }
   c.max_active = a.geti("max-active", 0);
   c.max_queue = a.geti("max-queue", 0);
   c.queue_timeout_s = a.getd("queue-timeout-s", 0.0);
@@ -1456,8 +1468,52 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   HttpServer http(*rt->api, hc);
   // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
   // and roll back to `cur_args` if backend/scheduler/API construction fails after teardown.
+  // On non-loopback binds, hot-swap is opt-in via --enable-swap or --swap-dir (or VX_SWAP_DIR).
+  auto is_loopback_bind = [](std::string_view h) {
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+  };
+  std::string swap_dir_str = a.get("swap-dir", "");
+  if (swap_dir_str.empty()) {
+    if (const auto env_sd = platform::env_utf8("VX_SWAP_DIR"); env_sd && !env_sd->empty()) swap_dir_str = *env_sd;
+  }
+  fs::path swap_root;
+  if (!swap_dir_str.empty()) {
+    std::error_code ec;
+    swap_root = fs::weakly_canonical(utf8_path(swap_dir_str), ec);
+    if (ec || !fs::is_directory(swap_root, ec)) {
+      fail("--swap-dir '{}': must be an existing directory", swap_dir_str);
+    }
+  }
+  const bool allow_swap = is_loopback_bind(hc.host) || a.has("enable-swap") || !swap_root.empty();
+  auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out) -> bool {
+    std::error_code ec;
+    const fs::path p = utf8_path(raw);
+    if (!swap_root.empty()) {
+      const fs::path canon = fs::weakly_canonical(p, ec);
+      if (ec) {
+        err_out = std::format("invalid {} path", kind);
+        return false;
+      }
+      auto [ri, ci] = std::mismatch(swap_root.begin(), swap_root.end(), canon.begin(), canon.end());
+      if (ri != swap_root.end()) {
+        err_out = std::format("{} path escapes configured --swap-dir", kind);
+        return false;
+      }
+      if (!fs::is_regular_file(canon, ec)) {
+        err_out = std::format("invalid {} path", kind);
+        return false;
+      }
+      return true;
+    }
+    if (!fs::is_regular_file(p, ec)) {
+      err_out = is_loopback_bind(hc.host) ? std::format("{} file not found or not a regular file: {}", kind, raw)
+                                          : std::format("invalid {} path", kind);
+      return false;
+    }
+    return true;
+  };
   Args cur_args = a_serve;
-  http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
+  if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
     const auto t0 = std::chrono::steady_clock::now();
     auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
       return HttpReply{status, "application/json",
@@ -1475,8 +1531,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       return swap_err(400, "swap requires non-empty string 'model'", "invalid_request_error");
     }
     const std::string new_model = j["model"].get<std::string>();
-    if (want_gpu && !fs::exists(utf8_path(new_model))) {
-      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
+    if (want_gpu) {
+      std::string perr;
+      if (!validate_swap_file(new_model, "model", perr)) {
+        return swap_err(400, perr, "invalid_request_error");
+      }
     }
     Args next_a = cur_args;
     next_a.opt.erase("model");
@@ -1513,8 +1572,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("drafter");
         next_a.opt["no-drafter"] = "1";
       } else {
-        if (want_gpu && !spec::is_embedded_drafter_spec(d) && !fs::exists(utf8_path(d))) {
-          return swap_err(400, std::format("drafter file not found: {}", d), "invalid_request_error");
+        if (want_gpu && !spec::is_embedded_drafter_spec(d)) {
+          std::string perr;
+          if (!validate_swap_file(d, "drafter", perr)) {
+            return swap_err(400, perr, "invalid_request_error");
+          }
         }
         next_a.opt.erase("no-drafter");
         next_a.opt["drafter"] = d;
@@ -1552,8 +1614,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         if (sp.path.empty()) {
           return swap_err(400, std::format("invalid 'lora' spec '{}': empty path", sp_raw), "invalid_request_error");
         }
-        if (want_gpu && !fs::exists(utf8_path(sp.path))) {
-          return swap_err(400, std::format("lora file not found: {}", sp.path), "invalid_request_error");
+        if (want_gpu) {
+          std::string perr;
+          if (!validate_swap_file(sp.path, "lora", perr)) {
+            return swap_err(400, perr, "invalid_request_error");
+          }
         }
         if (!joined.empty()) joined += ",";
         joined += sp_raw;
@@ -1627,6 +1692,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
     const std::vector<LoraAdapterState> prev_lora =
         (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
+    if (g_stop.load(std::memory_order_relaxed)) {
+      return swap_err(503, "server is shutting down", "server_error");
+    }
     publish(nullptr);
     if (rt) {
       if (rt->sched) rt->sched->stop();
@@ -1666,7 +1734,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   });
   http.start();
-  std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
+  const std::string display_host =
+      (hc.host.find(':') != std::string::npos && (hc.host.empty() || hc.host.front() != '['))
+          ? ("[" + hc.host + "]")
+          : hc.host;
+  std::printf("listening on http://%s:%d/v1 (%s)\n", display_host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
   if (want_gpu && !rt->backends[0]->info().drafter && !a.has("no-drafter") &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
@@ -1694,8 +1766,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::signal(SIGTERM, on_signal);
   while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
   std::printf("stopping\n");
-  if (rt && rt->sched) rt->sched->stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
-  http.stop();
+  // Safely unpublishes new requests/swaps, stops active scheduler while pinned against concurrent swap teardown,
+  // and joins all HTTP worker threads before main destroys `rt`.
+  http.begin_shutdown([&]() {
+    if (rt && rt->sched) rt->sched->stop();
+  });
   return 0;
 }
 

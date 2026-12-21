@@ -13,6 +13,8 @@
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
+#include "spec/prose.h"
+#include "spec/sampler.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -96,6 +98,7 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::vector<size_t> pos_by_slot;
   std::vector<size_t> script_idx;
   std::vector<bool> in_use;
+  std::vector<int32_t> last_prompt;
   vx::serve::BackendStats st;
   bool throw_fault = false;
 
@@ -152,6 +155,7 @@ struct ScriptedBackend final : vx::serve::Backend {
     std::lock_guard lk(mu);
     if (throw_fault) throw std::runtime_error("CUDA illegal memory access during prefill");
     for (auto& it : items) {
+      last_prompt = it.tokens;
       pos_by_slot[static_cast<size_t>(it.slot)] += it.tokens.size();
       st.prefill_tokens += it.tokens.size();
       if (it.want_logits) {
@@ -4544,35 +4548,183 @@ void test_configurable_http_limits() {
   sched.stop();
 }
 
+void test_v061_cross_audit_regressions() {
+  // 1) [P1-A1] ProseTable::from_tokens recognizes Mistral 5 [THINK]/[/THINK] and JSON braces for FITQ models
+  {
+    const std::vector<std::string> toks = {"hello", "[THINK]", "[/THINK]", "{", "}", "world"};
+    auto pt = vx::spec::ProseTable::from_tokens(
+        toks.size(),
+        [&](size_t i) -> std::string_view { return toks[i]; },
+        [&](size_t i) -> bool { return i == 1 || i == 2; });
+    check(pt != nullptr && pt->think_tag[1] == 1 && pt->think_tag[2] == 2 && pt->br[3] == 1 && pt->br[4] == -1,
+          "v0.6.1 P1-A1: ProseTable::from_tokens classifies [THINK]/[/THINK] and JSON braces");
+    vx::spec::ProseState ps(pt);
+    ps.push(1);  // [THINK]
+    check(ps.domain(false) == vx::spec::RelaxDomain::Reasoning &&
+              vx::spec::domain_relax_threshold(ps.domain(false), 0.30f, 0.10f) == 0.f,
+          "v0.6.1 P1-A1: inside [THINK] forces strictly lossless Reasoning domain (R=0)");
+    ps.push(2);  // [/THINK]
+    ps.push(3);  // {
+    check(ps.domain(false) == vx::spec::RelaxDomain::Json &&
+              vx::spec::domain_relax_threshold(ps.domain(false), 0.30f, 0.10f) == 0.f,
+          "v0.6.1 P1-A1: inside JSON braces forces strictly lossless Json domain (R=0)");
+  }
+
+  // 2) [P1-A2] Lazy [TOOL_CALLS] GBNF stays dormant inside [THINK]...[/THINK] and activates only after [/THINK]
+  {
+    const std::vector<std::string> gtoks = {"<eos>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "{", "}", "\"", "a", ":", "1"};
+    auto gtrie = vx::serve::build_vocab_trie(gtoks, {0, 1, 2, 3});
+    vx::serve::GrammarSpec spec;
+    spec.gbnf = "root ::= \"{\" \"\\\"a\\\"\" \":\" \"1\" \"}\"";
+    spec.trigger = 3;         // [TOOL_CALLS]
+    spec.think_open = 1;      // [THINK]
+    spec.think_close = 2;     // [/THINK]
+    spec.start_in_think = true;
+    spec.end_tokens = {0};
+    auto g = vx::serve::make_grammar(spec, gtrie);
+    uint64_t st = g->start();
+    // Emit [TOOL_CALLS] inside [THINK]: must stay waiting-in-think and still allow [/THINK]
+    st = g->advance(st, 3);
+    std::vector<uint8_t> mask;
+    g->allowed(st, mask);
+    check(mask.size() == gtoks.size() && mask[2] == 1 && mask[7] == 1,
+          "v0.6.1 P1-A2: [TOOL_CALLS] inside [THINK] does not prematurely activate strict grammar");
+    // Emit [/THINK], then [TOOL_CALLS]: now strict grammar activates and requires '{' (token 4)
+    st = g->advance(st, 2);
+    st = g->advance(st, 3);
+    g->allowed(st, mask);
+    check(mask.size() == gtoks.size() && mask[4] == 1 && mask[7] == 0,
+          "v0.6.1 P1-A2: [TOOL_CALLS] after [/THINK] activates strict grammar");
+  }
+
+  // 3) [P1-A5 / P1-A7] tool_choice:"none" omits tools, empty arguments:"" replays cleanly, Ollama keeps tool_calls[].id
+  {
+    static constexpr const char* kTmpl =
+        "{% for m in messages %}{{ m['role'] }}:{{ m['content'] }}"
+        "{% if m.get('tool_calls') %}{% for tc in m['tool_calls'] %}[TC:{{ tc['id'] }}:{{ tc['function']['name'] }}:{{ tc['function']['arguments'] }}]{% endfor %}{% endif %}\n"
+        "{% endfor %}{% if tools %}TOOLS_PRESENT{% endif %}";
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "m-test";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // 3a) tool_choice: "none" must not inject tools into the rendered template
+    const std::string req_none =
+        R"({"model":"m-test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"none","max_tokens":2,"temperature":0})";
+    auto r_none = api.chat(req_none);
+    check(!r_none.stream && r_none.reply.status == 200, "v0.6.1 P1-A5: tool_choice=none returns 200");
+    const std::string rendered_none = tok.decode(backend.last_prompt);
+    check(rendered_none.find("TOOLS_PRESENT") == std::string::npos,
+          "v0.6.1 P1-A5: tool_choice=none suppresses tool definitions in rendered prompt");
+
+    // 3b) Assistant message with empty string arguments "" is accepted (normalized to "{}")
+    const std::string req_empty_args =
+        R"({"model":"m-test","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_custom_42","type":"function","function":{"name":"ping","arguments":""}}]},{"role":"tool","tool_call_id":"call_custom_42","content":"ok"}],"max_tokens":2,"temperature":0})";
+    auto r_ea = api.chat(req_empty_args);
+    check(!r_ea.stream && r_ea.reply.status == 200,
+          "v0.6.1 P1-A7: multi-turn assistant tool_call with empty arguments string succeeds");
+
+    // 3c) Ollama chat preserves existing tool_calls[].id on multi-turn replay
+    const std::string req_oll =
+        R"({"model":"m-test","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"orig_id_99","function":{"name":"ping","arguments":{}}}]},{"role":"tool","tool_call_id":"orig_id_99","content":"ok"}]})";
+    auto r_oll = vx::serve::ollama_chat(api, req_oll, "m-test");
+    check(!r_oll.stream && r_oll.reply.status == 200, "v0.6.1 P1-A7: Ollama multi-turn with tool_calls[].id returns 200");
+    const std::string rendered_oll = tok.decode(backend.last_prompt);
+    check(rendered_oll.find("orig_id_99") != std::string::npos,
+          "v0.6.1 P1-A7: Ollama chat preserves existing tool_calls[].id instead of overwriting with call_0");
+
+    // 3d) [P0-4] HttpServer::begin_shutdown + JSON-escaped swap exception
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    vx::serve::HttpServer svr(api, hc);
+    svr.set_swap_handler([](const std::string&, std::function<void(vx::serve::Api*)>) -> vx::serve::HttpReply {
+      throw std::runtime_error("quoted \"err\"\nline2");
+    });
+    svr.start();
+    httplib::Client cli("127.0.0.1", svr.port());
+    auto r_sw_err = cli.Post("/v1/models/swap", R"({"model":"x"})", "application/json");
+    check(r_sw_err && r_sw_err->status == 500, "v0.6.1 P0-4/P1-C7: swap throw returns 500");
+    bool valid_err_json = false;
+    try {
+      const json ej = json::parse(r_sw_err->body);
+      valid_err_json = ej.contains("error") && ej["error"]["message"].get<std::string>().find("quoted \"err\"") != std::string::npos;
+    } catch (...) {}
+    check(valid_err_json, "v0.6.1 P0-4/P1-C7: swap exception message is properly JSON-escaped");
+    svr.begin_shutdown([&]() { sched.stop(); });
+    svr.stop();
+  }
+
+  // 4) [P1-C8] Sampler O(W) penalties with penalty_last_n=-1 & restrict_to zero-mass guard (no NaN)
+  {
+    vx::spec::SamplerConfig sc;
+    sc.repeat_penalty = 1.25f;
+    sc.presence_penalty = 0.2f;
+    sc.frequency_penalty = 0.1f;
+    sc.penalty_last_n = -1;
+    sc.dry_multiplier = 0.8f;
+    sc.dry_base = 1.75f;
+    sc.dry_allowed_length = 2;
+    vx::spec::SamplerState st;
+    st.base = std::make_shared<std::vector<int32_t>>();
+    st.base->reserve(4096);
+    for (int i = 0; i < 4096; ++i) st.base->push_back(i % 256);
+    st.nbase = st.base->size();
+    std::vector<float> z(512, 2.0f);
+    vx::spec::apply_mask_and_penalties(z, sc, st);
+    // Token 0 appears 16 times in [0..4095]: 2.0/1.25 - 16*0.1 - 0.2 = -0.2 (plus DRY if suffix repeats)
+    check(std::isfinite(z[0]) && z[0] < z[300] && std::fabs(z[300] - 2.0f) < 1e-6f,
+          "v0.6.1 P1-C8: O(W) repeat/frequency/presence/DRY penalties compute finite exact deltas");
+
+    vx::spec::Dist d;
+    d.tok = {1, 2};
+    d.p = {0.5, 0.5};
+    std::vector<uint8_t> keep(10, 0);
+    const vx::spec::Dist empty_r = vx::spec::restrict_to(d, keep);
+    check(empty_r.empty(), "v0.6.1 P1-C8: restrict_to with zero kept mass returns empty Dist without NaN");
+  }
+}
+
 }  // namespace
 
 int main() {
-  test_think_without_prefill_and_budget();
-  test_streaming_tool_calls_json_fallback_and_gbnf();
-  test_http_endpoints_and_metadata();
-  test_configurable_http_limits();
-  test_dmtp_policy_host();
-  test_parse_util_and_env_registry();
-  test_grammar_fast_helpers_exact_parity();
-  test_mode_presets_and_selection_opts();
-  test_v042_jump_forward_and_anthropic_api();
-  test_v050_m3_hicache_radix_l2_l3();
-  test_v050_m4_async_cpu_overlap();
-  test_v050_m6_lora_and_model_hotswap();
-  test_pr48_p0_01_prefix_disk_cache_ownership();
-  test_pr48_p1_03_no_reuse_blocks_shared_prefix_and_lcp();
-  test_pr48_p1_05_l3_promotion_respects_ram_cap();
-  test_pr48_p1_08_lora_conflict_while_active();
-  test_pr48_p1_12_draft_explicit_zero();
-  test_pr48_p1_15_anthropic_stream_input_and_cache_tokens();
-  test_pr48_r2_l1_to_l2_eviction_respects_ram_cap();
-  test_pr48_r2_atomic_lora_batch_and_multireplica();
-  test_pr48_r2_ko_en_penalty_force_propagation();
-  test_pr48_r3_sleep_lora_concurrent_request();
-  test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
-  test_pr48_r4_prefix_compat_hash_chunk_max();
-  test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
-  test_mistral5_tekken_and_serve_protocol();
-  std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
-  return 0;
+  try {
+    test_think_without_prefill_and_budget();
+    test_streaming_tool_calls_json_fallback_and_gbnf();
+    test_http_endpoints_and_metadata();
+    test_configurable_http_limits();
+    test_v061_cross_audit_regressions();
+    test_dmtp_policy_host();
+    test_parse_util_and_env_registry();
+    test_grammar_fast_helpers_exact_parity();
+    test_mode_presets_and_selection_opts();
+    test_v042_jump_forward_and_anthropic_api();
+    test_v050_m3_hicache_radix_l2_l3();
+    test_v050_m4_async_cpu_overlap();
+    test_v050_m6_lora_and_model_hotswap();
+    test_pr48_p0_01_prefix_disk_cache_ownership();
+    test_pr48_p1_03_no_reuse_blocks_shared_prefix_and_lcp();
+    test_pr48_p1_05_l3_promotion_respects_ram_cap();
+    test_pr48_p1_08_lora_conflict_while_active();
+    test_pr48_p1_12_draft_explicit_zero();
+    test_pr48_p1_15_anthropic_stream_input_and_cache_tokens();
+    test_pr48_r2_l1_to_l2_eviction_respects_ram_cap();
+    test_pr48_r2_atomic_lora_batch_and_multireplica();
+    test_pr48_r2_ko_en_penalty_force_propagation();
+    test_pr48_r3_sleep_lora_concurrent_request();
+    test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
+    test_pr48_r4_prefix_compat_hash_chunk_max();
+    test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
+    test_mistral5_tekken_and_serve_protocol();
+    std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "serve_protocol_fixture uncaught exception: " << e.what() << std::endl;
+    return 1;
+  }
 }

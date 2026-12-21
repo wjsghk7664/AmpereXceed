@@ -8232,6 +8232,42 @@ int main(int argc, char** argv) {
       std::puts("PASS 59 Mistral 5 CLI --mode/--kv/--draft/--mmproj option parsing checks verified");
     }
 
+    // PASS 60: v0.6.1 WDDM VRAM ledger deduplication & UTF-8 path round-trip
+    {
+      vx::plan::Inputs in_tcc{};
+      in_tcc.dense = 2'000'000'000ULL;
+      in_tcc.routed_expert = 20'000'000'000ULL;
+      in_tcc.n_layer = 40;
+      in_tcc.n_moe_layer = 40;
+      in_tcc.n_expert = 256;
+      in_tcc.n_expert_used = 8;
+      in_tcc.kv_bytes_per_token = 65536;
+      in_tcc.ctx = 4096;
+      in_tcc.requests = 1;
+      in_tcc.per_card_fixed = 1'100'000'000ULL;
+      in_tcc.cards = {{11'300'000'000ULL, "GPU 0 WDDM-test", false, 0ULL}};
+      in_tcc.ram_total = 64'000'000'000ULL;
+      in_tcc.ram_available = 48'000'000'000ULL;
+      const auto r_no_credit = vx::plan::compute(in_tcc);
+
+      vx::plan::Inputs in_wddm = in_tcc;
+      in_wddm.cards[0].wddm_clamped_bytes = 600'000'000ULL;
+      const auto r_credit = vx::plan::compute(in_wddm);
+      check(r_credit.expert_vram == r_no_credit.expert_vram + 600'000'000ULL,
+            "PASS 60: WDDM clamped bytes credited against per_card_fixed without double-deduction");
+
+      vx::plan::Inputs in_wddm_hi = in_tcc;
+      in_wddm_hi.cards[0].wddm_clamped_bytes = 2'000'000'000ULL;
+      const auto r_floor = vx::plan::compute(in_wddm_hi);
+      check(r_floor.expert_vram == r_no_credit.expert_vram + (1'100'000'000ULL - 384'000'000ULL),
+            "PASS 60: WDDM credit respects 384 MB CUDA context/workspace floor");
+
+      const std::string ko_u8 = "\xEB\xAA\xA8\xEB\x8D\xB8_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8/qwen4.gguf";
+      const auto p_ko = vx::platform::utf8_path(ko_u8);
+      check(vx::platform::path_to_utf8(p_ko) == ko_u8, "PASS 60: UTF-8 Korean path round-trips without ACP loss");
+      std::puts("PASS 60 v0.6.1 WDDM deduplication and UTF-8 path round-trip verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

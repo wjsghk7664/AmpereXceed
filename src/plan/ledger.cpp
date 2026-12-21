@@ -23,11 +23,19 @@ uint64_t eff_usable_ram(const Inputs& in, uint64_t ram_res) {
   if (in.ram_available && in.ram_available < ram) ram = in.ram_available;
   return ram;
 }
-uint64_t eff_card_fixed(uint64_t per_card_fixed, uint64_t card_vram) {
+uint64_t eff_card_fixed(uint64_t per_card_fixed, uint64_t card_vram, uint64_t wddm_clamped_bytes = 0) {
   // Scale per-card fixed context/workspace estimate smoothly on small VRAM cards (< 9.2 GB) without any step jump.
-  if (card_vram == 0) return per_card_fixed;
+  // When Windows WDDM process cap already deducted headroom from card_vram, credit that deduction against per_card_fixed
+  // down to the 384 MB CUDA context/workspace floor so WDDM headroom is never double-deducted.
+  uint64_t base = per_card_fixed;
+  if (wddm_clamped_bytes > 0) {
+    constexpr uint64_t kWddmFixedFloor = 384000000ull;
+    const uint64_t floor_b = std::min(base, kWddmFixedFloor);
+    base = (base > wddm_clamped_bytes) ? std::max(floor_b, base - wddm_clamped_bytes) : floor_b;
+  }
+  if (card_vram == 0) return base;
   const uint64_t cap = std::max<uint64_t>(std::min<uint64_t>(384000000ull, card_vram / 3), card_vram / 4);
-  return std::min<uint64_t>(per_card_fixed, cap);
+  return std::min<uint64_t>(base, cap);
 }
 uint64_t eff_per_card_kv_per_token(const Inputs& in, bool include_mtp) {
   if (!in.tp_ep || in.cards.size() <= 1) return 0ULL;
@@ -326,7 +334,7 @@ Result compute(const Inputs& in) {
   for (size_t i = 0; i < in.cards.size(); ++i) {
     const auto& c = in.cards[i];
     if (c.integrated) any_integrated = true;
-    const uint64_t c_fixed = eff_card_fixed(in.per_card_fixed, c.vram);
+    const uint64_t c_fixed = eff_card_fixed(in.per_card_fixed, c.vram, c.wddm_clamped_bytes);
     fixed_sum += c_fixed;
     const uint64_t c_mandatory = c_fixed + per_card_kv;
     if (per_card_kv > 0 && c_mandatory > c.vram) any_card_kv_overflow = true;

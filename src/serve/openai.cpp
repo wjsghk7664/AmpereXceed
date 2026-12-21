@@ -272,7 +272,8 @@ class Router {
         return true;
       }
       if (state_ == State::Reasoning) {
-        tool_triggered_ = true;
+        // Inside [THINK]...[/THINK], mentioning [TOOL_CALLS] is reasoning prose, not a real tool call:
+        // do NOT consume `tool_triggered_` so the real post-[/THINK] [TOOL_CALLS] token still triggers cleanly.
         return feed("[TOOL_CALLS]");
       }
       tool_triggered_ = true;
@@ -765,8 +766,13 @@ class Router {
               if (rb_.empty()) return;
               static const std::string close_p = "</parameter>";
               static const std::string nl_close_p = "\n</parameter>";
+              static const std::string close_fn = "</function>";
               const size_t ve = rb_.find(close_p);
-              if (ve != std::string::npos) {
+              const size_t fn_e = rb_.find(close_fn);
+              const size_t tc_e = rb_.find(close_tc);
+              if (ve != std::string::npos &&
+                  (fn_e == std::string::npos || ve < fn_e) &&
+                  (tc_e == std::string::npos || ve < tc_e)) {
                 std::string chunk = rb_.substr(0, ve);
                 if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
                 emit_tool_arg_delta(json_escape_inner(chunk));
@@ -775,7 +781,29 @@ class Router {
                 tool_phase_ = ToolPhase::ParamWait;
                 continue;
               }
-              const size_t hold = std::max(held_prefix(rb_, nl_close_p), held_prefix(rb_, close_p));
+              if (fn_e != std::string::npos && (tc_e == std::string::npos || fn_e < tc_e)) {
+                std::string chunk = rb_.substr(0, fn_e);
+                if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
+                emit_tool_arg_delta(json_escape_inner(chunk));
+                emit_tool_arg_delta("\"");
+                rb_.erase(0, fn_e + close_fn.size());
+                tool_phase_ = ToolPhase::AfterFunc;
+                continue;
+              }
+              if (tc_e != std::string::npos) {
+                std::string chunk = rb_.substr(0, tc_e);
+                if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
+                emit_tool_arg_delta(json_escape_inner(chunk));
+                emit_tool_arg_delta("\"");
+                rb_.erase(0, tc_e + close_tc.size());
+                emit_tool_arg_delta("}");
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              const size_t hold = std::max({held_prefix(rb_, nl_close_p), held_prefix(rb_, close_p),
+                                            held_prefix(rb_, close_fn), held_prefix(rb_, close_tc)});
               const size_t safe = rb_.size() - hold;
               if (safe > 0) {
                 emit_tool_arg_delta(json_escape_inner(std::string_view(rb_.data(), safe)));
@@ -785,13 +813,37 @@ class Router {
             }
             case ToolPhase::ParamNonString: {
               static const std::string close_p = "</parameter>";
+              static const std::string close_fn = "</function>";
               const size_t ve = rb_.find(close_p);
-              if (ve == std::string::npos) return;
-              std::string v = rb_.substr(0, ve);
-              rb_.erase(0, ve + close_p.size());
-              emit_non_string_value(std::move(v));
-              tool_phase_ = ToolPhase::ParamWait;
-              continue;
+              const size_t fn_e = rb_.find(close_fn);
+              const size_t tc_e = rb_.find(close_tc);
+              if (ve != std::string::npos &&
+                  (fn_e == std::string::npos || ve < fn_e) &&
+                  (tc_e == std::string::npos || ve < tc_e)) {
+                std::string v = rb_.substr(0, ve);
+                rb_.erase(0, ve + close_p.size());
+                emit_non_string_value(std::move(v));
+                tool_phase_ = ToolPhase::ParamWait;
+                continue;
+              }
+              if (fn_e != std::string::npos && (tc_e == std::string::npos || fn_e < tc_e)) {
+                std::string v = rb_.substr(0, fn_e);
+                rb_.erase(0, fn_e + close_fn.size());
+                emit_non_string_value(std::move(v));
+                tool_phase_ = ToolPhase::AfterFunc;
+                continue;
+              }
+              if (tc_e != std::string::npos) {
+                std::string v = rb_.substr(0, tc_e);
+                rb_.erase(0, tc_e + close_tc.size());
+                emit_non_string_value(std::move(v));
+                emit_tool_arg_delta("}");
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
             }
             case ToolPhase::AfterFunc: {
               size_t k = 0;
@@ -1915,6 +1967,9 @@ struct Api::Impl {
       gs.root = root;
     }
     gs.trigger = (trigger_override != -2) ? trigger_override : (lazy ? think_end : -1);
+    gs.think_open = think_start;
+    gs.think_close = think_end;
+    gs.start_in_think = lazy;
     gs.end_tokens = s.backend().info().eos;
     try {
       return make_grammar(gs, trie);
@@ -2131,16 +2186,28 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (!j.contains("messages") || !j["messages"].is_array() || j["messages"].empty())
       throw ApiError(400, "messages must be a non-empty array", "invalid_request_error", "messages");
     const json tools = validate_tools(j);
+    const bool tools_suppressed =
+        j.contains("tool_choice") && j["tool_choice"].is_string() && j["tool_choice"].get<std::string>() == "none";
     const json kw = chat_kwargs(j);
     json msgs = j["messages"];
 
     // Collect multimodal image parts and assign unique per-image sentinel markers guaranteed absent from inputs.
+    constexpr size_t kMaxImagesPerRequest = 16u;
     std::vector<std::vector<uint8_t>> raw_images;
     std::string img_pfx;
-    const std::string pre_dump = msgs.dump(-1, ' ', false, json::error_handler_t::replace);
-    do {
-      img_pfx = "__VXIMG_" + random_hex(16) + "_";
-    } while (pre_dump.find(img_pfx) != std::string::npos || tmpl->source().find(img_pfx) != std::string::npos);
+    bool has_array_content = false;
+    for (const auto& m : msgs) {
+      if (m.is_object() && m.contains("content") && m["content"].is_array()) {
+        has_array_content = true;
+        break;
+      }
+    }
+    if (has_array_content) {
+      const std::string pre_dump = msgs.dump(-1, ' ', false, json::error_handler_t::replace);
+      do {
+        img_pfx = "__VXIMG_" + random_hex(16) + "_";
+      } while (pre_dump.find(img_pfx) != std::string::npos || tmpl->source().find(img_pfx) != std::string::npos);
+    }
 
     for (auto& m : msgs) {
       if (!m.is_object()) throw ApiError(400, "each message must be an object", "invalid_request_error", "messages");
@@ -2181,6 +2248,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
               throw ApiError(400, "vision model (mmproj) is not loaded; start server with --mmproj <file.gguf>",
                              "invalid_request_error", "messages");
             }
+            if (raw_images.size() >= kMaxImagesPerRequest) {
+              throw ApiError(400, std::format("too many images in one request (max {})", kMaxImagesPerRequest),
+                             "invalid_request_error", "messages");
+            }
             std::vector<uint8_t> raw_bytes;
             try {
               raw_bytes = vision::decode_data_uri_or_base64(url);
@@ -2215,10 +2286,17 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (!fn.contains("name") || !fn["name"].is_string() || fn["name"].get<std::string>().empty())
             throw ApiError(400, "tool_call function.name must be a non-empty string", "invalid_request_error", "messages");
           if (fn.contains("arguments") && fn["arguments"].is_string()) {
-            try {
-              fn["arguments"] = parse_json_bounded(fn["arguments"].get<std::string>());
-            } catch (const std::exception&) {
-              throw ApiError(400, "tool call arguments are not valid JSON", "invalid_request_error", "messages");
+            const std::string& raw_args = fn["arguments"].get_ref<const std::string&>();
+            const bool ws_only = std::all_of(raw_args.begin(), raw_args.end(),
+                                             [](unsigned char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; });
+            if (ws_only) {
+              fn["arguments"] = json::object();
+            } else {
+              try {
+                fn["arguments"] = parse_json_bounded(raw_args);
+              } catch (const std::exception&) {
+                throw ApiError(400, "tool call arguments are not valid JSON", "invalid_request_error", "messages");
+              }
             }
           }
           if (fn.contains("arguments") && !fn["arguments"].is_null() && !fn["arguments"].is_object())
@@ -2244,7 +2322,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
     }
 
-    json tools_esc = tools;
+    json tools_esc = tools_suppressed ? json() : tools;
     if (!tools_esc.is_null()) esc.escape_json(tools_esc);
     json kw_esc = kw;
     if (!kw_esc.is_null()) esc.escape_json(kw_esc);
@@ -2521,9 +2599,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       g.sampler.relax_r_prose = -1.f;
       g.sampler.relax_domain = false;
     }
-    // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
+    // Probe for model-emitted leading <think>/[THINK] whenever no non-lazy grammar constrains token 0
+    // (even when enable_thinking=false, so unexpected leading thought blocks still route cleanly to reasoning_content
+    // while mid-content literal "<think>" remains untouched).
+    (void)thinking_enabled;
     const bool gbnf_is_lazy = (gbnf_trigger >= 0) || (reasoning && think_end >= 0);
-    const bool allow_think_open = !reasoning && thinking_enabled && (gbnf.empty() || gbnf_is_lazy);
+    const bool allow_think_open = !reasoning && (gbnf.empty() || gbnf_is_lazy);
     g.detect_think_start = allow_think_open;
     const bool tools_active = !tools.is_null() && choice != "none";
     const bool strict_tools_active =
@@ -2534,10 +2615,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                      "invalid_request_error", "stop");
     }
     const int32_t require_tool_tok = (choice == "auto" && strict_tools_active && gbnf_trigger >= 0) ? gbnf_trigger : -1;
+    // Keep Router synchronized with ANY lazy think_end-triggered grammar (response_format JSON, required/function tools)
+    // so literal "</think>" text emitted as normal BPE tokens never exits Reasoning before GBNF activates.
     const int32_t require_think_end_tok =
-        ((choice == "required" || choice == "function") && strict_tools_active && reasoning && think_end >= 0)
-            ? think_end
-            : -1;
+        (g.sampler.grammar != nullptr && reasoning && think_end >= 0 && gbnf_trigger == -2) ? think_end : -1;
     g.has_tools = tools_active;
     Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
                   strict_tools_active, require_tool_tok, require_think_end_tok);

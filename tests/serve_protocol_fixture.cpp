@@ -3,6 +3,7 @@
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
+#include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/http_server.h"
 #include "serve/ollama.h"
@@ -4687,6 +4688,381 @@ void test_v061_cross_audit_regressions() {
     std::vector<uint8_t> keep(10, 0);
     const vx::spec::Dist empty_r = vx::spec::restrict_to(d, keep);
     check(empty_r.empty(), "v0.6.1 P1-C8: restrict_to with zero kept mass returns empty Dist without NaN");
+  }
+
+  // 5) [Codex R1-P1 #2] XML tool-call parser preserves inner `</function>` / `</tool_call>` payloads
+  //    in non-streaming, chunked SSE streaming, non-string JSON params, and strict mode, while still
+  //    recovering genuine missing `</parameter>` at EOF or before a subsequent `<tool_call>`.
+  {
+    static constexpr const char* kTmpl =
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "qwen4-xml-test";
+    ac.thinking_default = false;
+    ac.reuse = false;
+    ac.share_system_prompt = false;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const json tools = json::array({json{
+        {"type", "function"},
+        {"function",
+         {{"name", "write_file"},
+          {"description", "Write a file"},
+          {"parameters",
+           {{"type", "object"},
+            {"properties",
+             {{"body", {{"type", "string"}}},
+              {"path", {{"type", "string"}}},
+              {"meta", {{"type", "object"}}},
+              {"count", {{"type", "integer"}}}}},
+            {"required", json::array({"body"})}}}}}}});
+
+    // 5a) Valid XML containing inner `<function>run</function>` followed by another parameter (non-streaming + SSE streaming)
+    const std::string xml_with_fn =
+        "<tool_call>\n<function=write_file>\n"
+        "<parameter=body>\n<root><function>run</function></root>\n</parameter>\n"
+        "<parameter=path>\na.xml\n</parameter>\n"
+        "<parameter=meta>\n{\"xml\":\"<function>run</function>\"}\n</parameter>\n"
+        "</function>\n</tool_call>";
+    auto toks_5a = tok.encode(xml_with_fn, true);
+    toks_5a.push_back(tok.data().eos);
+
+    const json req_ns = {
+        {"model", "qwen4-xml-test"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "write xml"}}})},
+        {"tools", tools},
+        {"temperature", 0},
+        {"stream", false},
+    };
+    backend.set_script(toks_5a);
+    auto res_ns = api.chat(req_ns.dump());
+    check(res_ns.reply.status == 200, "R1-P1 #2: non-stream XML with inner </function> status 200");
+    const json j_ns = json::parse(res_ns.reply.body);
+    check(j_ns["choices"][0]["finish_reason"] == "tool_calls", "R1-P1 #2: non-stream finish_reason tool_calls");
+    const json args_ns = json::parse(j_ns["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+    check(args_ns["body"] == "<root><function>run</function></root>",
+          "R1-P1 #2: non-stream preserves inner </function> inside string parameter");
+    check(args_ns["path"] == "a.xml", "R1-P1 #2: non-stream preserves subsequent parameter after inner </function>");
+    check(args_ns["meta"]["xml"] == "<function>run</function>",
+          "R1-P1 #2: non-stream preserves inner </function> inside non-string JSON parameter");
+
+    // 1-byte-per-token incremental SSE streaming check (make_test_vocab tokenizes byte-by-byte)
+    backend.set_script(toks_5a);
+    json req_st = req_ns;
+    req_st["stream"] = true;
+    auto res_st = api.chat(req_st.dump());
+    check(res_st.stream != nullptr, "R1-P1 #2: stream returns EventQueue");
+    std::string st_args;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!res_st.stream->pop(ev, 5000, to)) { check(!to, "R1-P1 #2: stream timed out"); break; }
+      if (ev == "[DONE]") break;
+      const json c = json::parse(ev);
+      if (!c.contains("choices") || c["choices"].empty()) continue;
+      const json& dl = c["choices"][0]["delta"];
+      if (dl.contains("tool_calls") && dl["tool_calls"].is_array() && !dl["tool_calls"].empty()) {
+        const json& fn = dl["tool_calls"][0]["function"];
+        if (fn.contains("arguments") && fn["arguments"].is_string()) st_args += fn["arguments"].get<std::string>();
+      }
+    }
+    const json args_st = json::parse(st_args);
+    check(args_st == args_ns, "R1-P1 #2: byte-chunked SSE streaming matches non-streaming XML payload identically");
+
+    // 5b) Nested `<tool_call><function=a></function></tool_call>` inside `<parameter=body>...</parameter>`
+    const std::string xml_nested_tc =
+        "<tool_call>\n<function=write_file>\n"
+        "<parameter=body>\nExample:\n<tool_call><function=a></function></tool_call>\nEnd.\n</parameter>\n"
+        "</function>\n</tool_call>";
+    auto toks_5b = tok.encode(xml_nested_tc, true);
+    toks_5b.push_back(tok.data().eos);
+    backend.set_script(toks_5b);
+    auto res_5b = api.chat(req_ns.dump());
+    check(res_5b.reply.status == 200, "R1-P1 #2: nested <tool_call>...</tool_call> inside param status 200");
+    const json args_5b = json::parse(
+        json::parse(res_5b.reply.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+    check(args_5b["body"] == "Example:\n<tool_call><function=a></function></tool_call>\nEnd.",
+          "R1-P1 #2: nested </function></tool_call> inside valid parameter preserved verbatim");
+
+    // 5c) Missing `</parameter>` before `</function></tool_call>` at EOS recovers cleanly in non-strict mode
+    const std::string xml_missing_close =
+        "<tool_call>\n<function=write_file>\n"
+        "<parameter=body>\nhello world\n</function>\n</tool_call>";
+    auto toks_5c = tok.encode(xml_missing_close, true);
+    toks_5c.push_back(tok.data().eos);
+    backend.set_script(toks_5c);
+    auto res_5c = api.chat(req_ns.dump());
+    check(res_5c.reply.status == 200, "R1-P1 #2: missing </parameter> at EOS status 200");
+    const json args_5c = json::parse(
+        json::parse(res_5c.reply.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+    check(args_5c["body"] == "hello world", "R1-P1 #2: missing </parameter> at EOS strips trailing </function></tool_call>");
+
+    // 5d) Missing `</parameter>` between two consecutive tool calls recovers BOTH calls cleanly
+    const std::string xml_two_calls =
+        "<tool_call>\n<function=write_file>\n<parameter=body>\nfirst\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=write_file>\n<parameter=body>\nsecond\n</parameter>\n</function>\n</tool_call>";
+    auto toks_5d = tok.encode(xml_two_calls, true);
+    toks_5d.push_back(tok.data().eos);
+    backend.set_script(toks_5d);
+    auto res_5d = api.chat(req_ns.dump());
+    const json tcs_5d = json::parse(res_5d.reply.body)["choices"][0]["message"]["tool_calls"];
+    check(tcs_5d.is_array() && tcs_5d.size() == 2 &&
+              json::parse(tcs_5d[0]["function"]["arguments"].get<std::string>())["body"] == "first" &&
+              json::parse(tcs_5d[1]["function"]["arguments"].get<std::string>())["body"] == "second",
+          "R1-P1 #2: missing </parameter> before next <tool_call> recovers both calls cleanly");
+
+    // 5e) Strict mode preserves inner </function> when </parameter> is present, and drops missing </parameter>
+    json strict_tools = tools;
+    strict_tools[0]["function"]["strict"] = true;
+    json req_strict = req_ns;
+    req_strict["tools"] = strict_tools;
+    req_strict["tool_choice"] = "required";
+    backend.set_script(toks_5a);
+    auto res_5e_ok = api.chat(req_strict.dump());
+    check(res_5e_ok.reply.status == 200, "R1-P1 #2: strict tool mode valid XML status 200");
+    const json args_5e = json::parse(
+        json::parse(res_5e_ok.reply.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+    check(args_5e["body"] == "<root><function>run</function></root>",
+          "R1-P1 #2: strict tool mode preserves inner </function> inside valid </parameter>");
+
+    backend.set_script(toks_5c);
+    auto res_5e_drop = api.chat(req_strict.dump());
+    check(res_5e_drop.reply.status == 200, "R1-P1 #2: strict missing </parameter> returns 200 without crashing");
+    const json j_5e_drop = json::parse(res_5e_drop.reply.body);
+    check(!j_5e_drop["choices"][0]["message"].contains("tool_calls") &&
+              j_5e_drop["choices"][0]["finish_reason"] != "tool_calls",
+          "R1-P1 #2: strict mode drops tool call with missing </parameter> instead of recovering");
+
+    // 5f) Non-string parameter with missing </parameter> at EOS recovers cleanly in non-strict mode
+    const std::string xml_nonstring_eof =
+        "<tool_call>\n<function=write_file>\n<parameter=count>\n7\n</function>\n</tool_call>";
+    auto toks_5f = tok.encode(xml_nonstring_eof, true);
+    toks_5f.push_back(tok.data().eos);
+    backend.set_script(toks_5f);
+    auto res_5f = api.chat(req_ns.dump());
+    const json args_5f = json::parse(
+        json::parse(res_5f.reply.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+    check(args_5f["count"] == 7, "R1-P1 #2: non-string parameter with missing </parameter> recovers cleanly at EOS");
+
+    sched.stop();
+  }
+
+  // 6) [Codex R1-P1 #3] Plain-text requests with identical system prompt populate shared_prefix & reuse snapshots
+  {
+    static constexpr const char* kTmpl =
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.salt = 0x6103ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = false;
+    sc.park_slots = 0;
+    sc.max_snapshots = 4;
+    sc.min_reuse_tokens = 4;
+    vx::serve::Scheduler sched(*backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "plain-reuse-test";
+    ac.thinking_default = false;
+    ac.reuse = true;
+    ac.share_system_prompt = true;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const std::string sys_text = "You are a concise system assistant following fixed policy rules.";
+    const std::string r1_body = json{
+        {"model", "plain-reuse-test"},
+        {"messages", json::array({json{{"role", "system"}, {"content", sys_text}},
+                                  json{{"role", "user"}, {"content", "alpha question"}}})},
+        {"max_tokens", 2},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump();
+    const std::string r2_body = json{
+        {"model", "plain-reuse-test"},
+        {"messages", json::array({json{{"role", "system"}, {"content", sys_text}},
+                                  json{{"role", "user"}, {"content", "beta completely different"}}})},
+        {"max_tokens", 2},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump();
+    auto r1 = api.chat(r1_body);
+    check(r1.reply.status == 200, "R1-P1 #3: first plain-text chat succeeds");
+    check(sched.stats().snapshots >= 1,
+          "R1-P1 #3: first plain-text request snapshots shared system prompt (img_pfx empty regression)");
+    auto r2 = api.chat(r2_body);
+    check(r2.reply.status == 200, "R1-P1 #3: second plain-text chat succeeds");
+    check(r2.reused_tokens && r2.reused_tokens->load() > 0,
+          "R1-P1 #3: second plain-text request reuses shared system prompt tokens");
+    sched.stop();
+  }
+
+  // 7) [Codex R1-P1 #4 & #5] validate_swap_path accepts FITQ model directories & enforces --swap-dir containment
+  {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "vx_test_v061_swap_path";
+    const fs::path root = base / "allowed";
+    const fs::path outside = base / "outside";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(root / "fitq_ok", ec);
+    fs::create_directories(root / "fitq_empty", ec);
+    fs::create_directories(root / "fitq_two", ec);
+    fs::create_directories(outside / "fitq_out", ec);
+
+    auto touch = [](const fs::path& p) {
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      f << "FITQ";
+    };
+    touch(root / "model.gguf");
+    touch(root / "fitq_ok" / "model.fitq");
+    touch(root / "fitq_two" / "a.fitq");
+    touch(root / "fitq_two" / "b.fitq");
+    touch(outside / "escape.gguf");
+    touch(outside / "fitq_out" / "model.fitq");
+
+    std::string err;
+    check(vx::serve::validate_swap_path((root / "model.gguf").string(), "model", root, true, true, err),
+          "R1-P1 #4: regular GGUF inside --swap-dir accepted");
+    check(vx::serve::validate_swap_path((root / "fitq_ok").string(), "model", root, true, true, err),
+          "R1-P1 #4: FITQ model directory inside --swap-dir accepted for model");
+    check(vx::serve::validate_swap_path((root / "fitq_ok").string(), "model", {}, true, true, err),
+          "R1-P1 #4: FITQ model directory accepted without --swap-dir");
+    check(!vx::serve::validate_swap_path((root / "fitq_ok").string(), "lora", root, true, false, err),
+          "R1-P1 #4: FITQ directory rejected for lora (regular file only)");
+    check(!vx::serve::validate_swap_path((root / "fitq_ok").string(), "drafter", {}, true, false, err),
+          "R1-P1 #4: FITQ directory rejected for drafter (regular file only)");
+    check(!vx::serve::validate_swap_path((root / "fitq_empty").string(), "model", root, true, true, err),
+          "R1-P1 #4: empty directory rejected for model");
+    check(!vx::serve::validate_swap_path((root / "fitq_two").string(), "model", root, true, true, err),
+          "R1-P1 #4: ambiguous 2-.fitq directory rejected for model");
+    check(!vx::serve::validate_swap_path((outside / "escape.gguf").string(), "model", root, true, true, err) &&
+              err.find("escapes") != std::string::npos,
+          "R1-P1 #5: outside GGUF rejected by --swap-dir");
+    check(!vx::serve::validate_swap_path((outside / "fitq_out").string(), "model", root, true, true, err) &&
+              err.find("escapes") != std::string::npos,
+          "R1-P1 #5: outside FITQ directory rejected by --swap-dir");
+
+    fs::remove_all(base, ec);
+  }
+
+  // 8) [Codex R1-P1 #6] publish(nullptr) drains in-flight POST /v1/lora before swap snapshots prev_lora
+  {
+    struct SlowLoraBackend final : public vx::serve::Backend {
+      std::unique_ptr<vx::serve::Backend> inner;
+      std::atomic<float> scale{1.0f};
+      std::mutex gate_mu;
+      std::condition_variable gate_cv;
+      bool lora_entered = false;
+      bool allow_lora_finish = false;
+      explicit SlowLoraBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+      const vx::serve::BackendInfo& info() const override { return inner->info(); }
+      int open() override { return inner->open(); }
+      void close(int slot) override { inner->close(slot); }
+      int position(int slot) const override { return inner->position(slot); }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+      vx::serve::BackendStats stats() const override { return inner->stats(); }
+      std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override {
+        return {vx::serve::LoraAdapterState{"a0", "", scale.load(), 16.0f, 4}};
+      }
+      std::string lora_json() const override { return R"({"adapters":[{"index":0,"name":"a0"}]})"; }
+      bool set_lora_scale(const std::string& id, float s) override {
+        if (id != "0" && id != "a0") return false;
+        {
+          std::unique_lock lk(gate_mu);
+          lora_entered = true;
+          gate_cv.notify_all();
+          gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return allow_lora_finish; });
+        }
+        scale.store(s);
+        return true;
+      }
+    };
+
+    static constexpr const char* kTmpl =
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 2;
+    mc.max_context = 128;
+    mc.max_rows = 2;
+    mc.salt = 0x6106ULL;
+    SlowLoraBackend backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "lora-race-test";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    vx::serve::HttpServer svr(api, hc);
+    float snap_after_drain = -1.f;
+    svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      publish(nullptr);
+      const auto st = sched.lora_adapters_state();
+      if (!st.empty()) snap_after_drain = st[0].scale;
+      publish(&api);
+      return vx::serve::HttpReply{500, "application/json", R"({"error":{"message":"simulated rollback"}})"};
+    });
+    svr.start();
+
+    std::atomic<int> lora_status{0};
+    std::thread t_lora([&] {
+      httplib::Client c("127.0.0.1", svr.port());
+      auto r = c.Post("/v1/lora", R"({"name":"a0","scale":0.5})", "application/json");
+      if (r) lora_status.store(r->status);
+    });
+    {
+      std::unique_lock lk(backend.gate_mu);
+      backend.gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return backend.lora_entered; });
+    }
+    std::atomic<int> swap_status{0};
+    std::thread t_swap([&] {
+      httplib::Client c("127.0.0.1", svr.port());
+      auto r = c.Post("/v1/models/swap", R"({"model":"x"})", "application/json");
+      if (r) swap_status.store(r->status);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+      std::lock_guard lk(backend.gate_mu);
+      backend.allow_lora_finish = true;
+      backend.gate_cv.notify_all();
+    }
+    t_lora.join();
+    t_swap.join();
+    check(lora_status.load() == 200 && swap_status.load() == 500,
+          "R1-P1 #6: concurrent POST /v1/lora (200) and failing swap (500) both complete");
+    check(std::fabs(snap_after_drain - 0.5f) < 1e-5f,
+          "R1-P1 #6: prev_lora snapshot after publish(nullptr) observes completed POST /v1/lora scale 0.5");
+
+    svr.stop();
+    sched.stop();
   }
 }
 

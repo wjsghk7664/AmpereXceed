@@ -8256,6 +8256,31 @@ int main(int argc, char** argv) {
       check(r_credit.expert_vram == r_no_credit.expert_vram + 600'000'000ULL,
             "PASS 60: WDDM clamped bytes credited against per_card_fixed without double-deduction");
 
+      // Codex R1-P1 #1 regression: evaluate() and startup_candidates() must credit wddm_clamped_bytes identically to compute()
+      const auto cands_wddm = vx::plan::candidates(in_wddm);
+      check(!cands_wddm.empty(), "PASS 60: candidates(in_wddm) non-empty");
+      for (const auto& c : cands_wddm) {
+        const auto ev = vx::plan::evaluate(in_wddm, c);
+        check(ev.vram_need <= ev.vram_have,
+              "PASS 60: evaluate(in_wddm, c) agrees with compute() without VRAM over-reporting");
+      }
+      const auto sc_wddm = vx::plan::startup_candidates(in_wddm, {});
+      check(!sc_wddm.empty() && std::any_of(sc_wddm.begin(), sc_wddm.end(), [](const auto& s) { return s.feasible; }),
+            "PASS 60: startup_candidates(in_wddm, {}) yields feasible plans under WDDM credit");
+
+      // Multi-card TP+EP WDDM cap parity
+      vx::plan::Inputs in_wddm_tpep = in_wddm;
+      in_wddm_tpep.tp_ep = true;
+      in_wddm_tpep.kv_heads = 4;
+      in_wddm_tpep.cards = {
+          {11'300'000'000ULL, "GPU 0 WDDM-tpep", false, 600'000'000ULL},
+          {11'300'000'000ULL, "GPU 1 WDDM-tpep", false, 600'000'000ULL},
+      };
+      const auto sc_wddm_tpep = vx::plan::startup_candidates(in_wddm_tpep, {});
+      check(!sc_wddm_tpep.empty() &&
+                std::any_of(sc_wddm_tpep.begin(), sc_wddm_tpep.end(), [](const auto& s) { return s.feasible; }),
+            "PASS 60: multi-card TP+EP startup_candidates respects wddm_clamped_bytes");
+
       vx::plan::Inputs in_wddm_hi = in_tcc;
       in_wddm_hi.cards[0].wddm_clamped_bytes = 2'000'000'000ULL;
       const auto r_floor = vx::plan::compute(in_wddm_hi);

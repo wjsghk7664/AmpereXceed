@@ -177,7 +177,8 @@ uint64_t random_seed() {
 }
 
 // Length of the longest proper prefix of `marker` that `s` ends with (text to hold back while it may grow into it).
-size_t held_prefix(const std::string& s, const std::string& marker) {
+size_t held_prefix(std::string_view s, std::string_view marker) {
+  if (marker.empty()) return 0;
   const size_t m = std::min(s.size(), marker.size() - 1);
   for (size_t k = m; k > 0; --k)
     if (s.compare(s.size() - k, k, marker, 0, k) == 0) return k;
@@ -433,6 +434,7 @@ class Router {
     cur_param_name_.clear();
     cur_param_type_.clear();
     cur_strip_leading_nl_ = false;
+    cur_param_saw_open_tc_ = false;
   }
 
   void reset_tool_state() {
@@ -444,6 +446,7 @@ class Router {
     cur_param_name_.clear();
     cur_param_type_.clear();
     cur_strip_leading_nl_ = false;
+    cur_param_saw_open_tc_ = false;
     m_json_depth_ = 0;
     m_json_started_ = false;
     m_json_in_str_ = false;
@@ -495,6 +498,108 @@ class Router {
     } catch (const std::exception&) {
       return false;
     }
+  }
+
+  enum class ParamCloseKind : uint8_t { None, ParamTag, OuterClose };
+  struct ParamCloseMatch {
+    ParamCloseKind kind = ParamCloseKind::None;
+    size_t value_end = std::string::npos;
+    size_t consume_end = std::string::npos;
+    size_t hold_from = std::string::npos;
+  };
+
+  static bool is_xml_ws(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  }
+
+  static size_t skip_xml_ws(const std::string& s, size_t i) {
+    while (i < s.size() && is_xml_ws(s[i])) ++i;
+    return i;
+  }
+
+  static size_t strip_opt_nl_pos(const std::string& s, size_t pos) {
+    return (pos > 0 && s[pos - 1] == '\n') ? (pos - 1) : pos;
+  }
+
+  // Unified parameter-close scanner shared by ParamStringStream, ParamNonString, and flush_tool().
+  // Explicit `</parameter>` always takes precedence over inner XML tags (e.g. `<function>...</function>`).
+  // Missing-`</parameter>` recovery never runs in `strict_tools_` mode; in non-strict mode it triggers
+  // only on a confirmed outer closing boundary (`</function>\s*</tool_call>\s*<tool_call>` or
+  // `</tool_call>\s*<tool_call>` when no `<tool_call>` was opened inside the parameter value) or at EOF.
+  ParamCloseMatch scan_param_close(bool eof) const {
+    static const std::string close_p = "</parameter>";
+    static const std::string close_fn = "</function>";
+    static const std::string close_tc = "</tool_call>";
+    static const std::string open_tc = "<tool_call>";
+
+    const size_t ve = rb_.find(close_p);
+    if (strict_tools_) {
+      if (ve != std::string::npos) {
+        return {ParamCloseKind::ParamTag, ve, ve + close_p.size(), std::string::npos};
+      }
+      return {};
+    }
+
+    const size_t limit = (ve != std::string::npos) ? ve : rb_.size();
+    const size_t first_open_tc = cur_param_saw_open_tc_ ? 0 : rb_.find(open_tc);
+    size_t hold_from = std::string::npos;
+
+    size_t pos = 0;
+    while (pos < limit) {
+      const size_t fn_e = rb_.find(close_fn, pos);
+      const size_t tc_e = rb_.find(close_tc, pos);
+      const size_t p = std::min(fn_e, tc_e);
+      if (p == std::string::npos || p >= limit) break;
+
+      const bool has_inner_open_tc = cur_param_saw_open_tc_ || (first_open_tc != std::string::npos && first_open_tc < p);
+      if (p == fn_e) {
+        const size_t after_fn = skip_xml_ws(rb_, p + close_fn.size());
+        if (after_fn == rb_.size()) {
+          if (eof) return {ParamCloseKind::OuterClose, p, after_fn, std::string::npos};
+          if (hold_from == std::string::npos) hold_from = strip_opt_nl_pos(rb_, p);
+          break;
+        }
+        if (rb_.compare(after_fn, close_tc.size(), close_tc) == 0) {
+          const size_t after_tc = skip_xml_ws(rb_, after_fn + close_tc.size());
+          if (!has_inner_open_tc &&
+              after_tc + open_tc.size() <= rb_.size() &&
+              rb_.compare(after_tc, open_tc.size(), open_tc) == 0) {
+            return {ParamCloseKind::OuterClose, p, after_tc, std::string::npos};
+          }
+          if (eof && (!has_inner_open_tc || after_tc == rb_.size())) {
+            return {ParamCloseKind::OuterClose, p, after_tc, std::string::npos};
+          }
+          if (hold_from == std::string::npos) hold_from = strip_opt_nl_pos(rb_, p);
+          pos = after_fn + close_tc.size();
+          continue;
+        }
+        if (!eof && rb_.size() - after_fn < close_tc.size() &&
+            close_tc.compare(0, rb_.size() - after_fn, rb_, after_fn, rb_.size() - after_fn) == 0) {
+          if (hold_from == std::string::npos) hold_from = strip_opt_nl_pos(rb_, p);
+          break;
+        }
+        pos = p + close_fn.size();
+        continue;
+      } else {
+        const size_t after_tc = skip_xml_ws(rb_, p + close_tc.size());
+        if (!has_inner_open_tc &&
+            after_tc + open_tc.size() <= rb_.size() &&
+            rb_.compare(after_tc, open_tc.size(), open_tc) == 0) {
+          return {ParamCloseKind::OuterClose, p, after_tc, std::string::npos};
+        }
+        if (eof && (!has_inner_open_tc || after_tc == rb_.size())) {
+          return {ParamCloseKind::OuterClose, p, after_tc, std::string::npos};
+        }
+        if (hold_from == std::string::npos) hold_from = strip_opt_nl_pos(rb_, p);
+        pos = p + close_tc.size();
+        continue;
+      }
+    }
+
+    if (ve != std::string::npos) {
+      return {ParamCloseKind::ParamTag, ve, ve + close_p.size(), std::string::npos};
+    }
+    return {ParamCloseKind::None, std::string::npos, std::string::npos, hold_from};
   }
 
   void flush_tool() {
@@ -549,9 +654,33 @@ class Router {
           if (rb_[0] == '\n') rb_.erase(0, 1);
           cur_strip_leading_nl_ = false;
         }
+        const ParamCloseMatch m = scan_param_close(/*eof=*/true);
+        if (m.kind == ParamCloseKind::OuterClose) {
+          std::string chunk = rb_.substr(0, m.value_end);
+          if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
+          if (!chunk.empty()) emit_tool_arg_delta(json_escape_inner(chunk));
+          emit_tool_arg_delta("\"");
+          emit_tool_arg_delta("}");
+          const std::string trailing = (m.consume_end < rb_.size()) ? rb_.substr(m.consume_end) : std::string();
+          finish_tool_call();
+          reset_tool_state();
+          if (!trailing.empty()) emit(Part::Content, trailing);
+          return;
+        }
         if (!rb_.empty()) emit_tool_arg_delta(json_escape_inner(rb_));
         emit_tool_arg_delta("\"");
       } else if (tool_phase_ == ToolPhase::ParamNonString) {
+        const ParamCloseMatch m = scan_param_close(/*eof=*/true);
+        if (m.kind == ParamCloseKind::OuterClose) {
+          std::string v = rb_.substr(0, m.value_end);
+          const std::string trailing = (m.consume_end < rb_.size()) ? rb_.substr(m.consume_end) : std::string();
+          emit_non_string_value(std::move(v));
+          emit_tool_arg_delta("}");
+          finish_tool_call();
+          reset_tool_state();
+          if (!trailing.empty()) emit(Part::Content, trailing);
+          return;
+        }
         emit_non_string_value(rb_);
       }
       emit_tool_arg_delta("}");
@@ -733,6 +862,7 @@ class Router {
                 key_pfx += ":";
                 ++cur_param_idx_;
                 cur_strip_leading_nl_ = true;
+                cur_param_saw_open_tc_ = false;
                 if (cur_param_type_.empty() || cur_param_type_ == "string") {
                   key_pfx += "\"";
                   emit_tool_arg_delta(key_pfx);
@@ -767,75 +897,65 @@ class Router {
               static const std::string close_p = "</parameter>";
               static const std::string nl_close_p = "\n</parameter>";
               static const std::string close_fn = "</function>";
-              const size_t ve = rb_.find(close_p);
-              const size_t fn_e = rb_.find(close_fn);
-              const size_t tc_e = rb_.find(close_tc);
-              if (ve != std::string::npos &&
-                  (fn_e == std::string::npos || ve < fn_e) &&
-                  (tc_e == std::string::npos || ve < tc_e)) {
-                std::string chunk = rb_.substr(0, ve);
+              static const std::string nl_close_fn = "\n</function>";
+              static const std::string nl_close_tc = "\n</tool_call>";
+              static const std::string open_tc = "<tool_call>";
+              const ParamCloseMatch m = scan_param_close(/*eof=*/false);
+              if (m.kind == ParamCloseKind::ParamTag) {
+                std::string chunk = rb_.substr(0, m.value_end);
                 if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
                 emit_tool_arg_delta(json_escape_inner(chunk));
                 emit_tool_arg_delta("\"");
-                rb_.erase(0, ve + close_p.size());
+                rb_.erase(0, m.consume_end);
+                cur_param_saw_open_tc_ = false;
                 tool_phase_ = ToolPhase::ParamWait;
                 continue;
               }
-              if (fn_e != std::string::npos && (tc_e == std::string::npos || fn_e < tc_e)) {
-                std::string chunk = rb_.substr(0, fn_e);
+              if (m.kind == ParamCloseKind::OuterClose) {
+                std::string chunk = rb_.substr(0, m.value_end);
                 if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
                 emit_tool_arg_delta(json_escape_inner(chunk));
                 emit_tool_arg_delta("\"");
-                rb_.erase(0, fn_e + close_fn.size());
-                tool_phase_ = ToolPhase::AfterFunc;
-                continue;
-              }
-              if (tc_e != std::string::npos) {
-                std::string chunk = rb_.substr(0, tc_e);
-                if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
-                emit_tool_arg_delta(json_escape_inner(chunk));
-                emit_tool_arg_delta("\"");
-                rb_.erase(0, tc_e + close_tc.size());
+                rb_.erase(0, m.consume_end);
                 emit_tool_arg_delta("}");
                 finish_tool_call();
                 reset_tool_state();
                 state_ = State::ContentStart;
                 continue;
               }
-              const size_t hold = std::max({held_prefix(rb_, nl_close_p), held_prefix(rb_, close_p),
-                                            held_prefix(rb_, close_fn), held_prefix(rb_, close_tc)});
-              const size_t safe = rb_.size() - hold;
+              const size_t cap = (m.hold_from != std::string::npos) ? m.hold_from : rb_.size();
+              const std::string_view prefix(rb_.data(), cap);
+              size_t hold = std::max(held_prefix(prefix, nl_close_p), held_prefix(prefix, close_p));
+              if (!strict_tools_) {
+                hold = std::max({hold,
+                                 held_prefix(prefix, nl_close_fn), held_prefix(prefix, close_fn),
+                                 held_prefix(prefix, nl_close_tc), held_prefix(prefix, close_tc)});
+                if (!cur_param_saw_open_tc_) hold = std::max(hold, held_prefix(prefix, open_tc));
+              }
+              const size_t safe = cap - hold;
               if (safe > 0) {
-                emit_tool_arg_delta(json_escape_inner(std::string_view(rb_.data(), safe)));
+                const std::string_view chunk(rb_.data(), safe);
+                if (!strict_tools_ && !cur_param_saw_open_tc_ && chunk.find(open_tc) != std::string_view::npos) {
+                  cur_param_saw_open_tc_ = true;
+                }
+                emit_tool_arg_delta(json_escape_inner(chunk));
                 rb_.erase(0, safe);
               }
               return;
             }
             case ToolPhase::ParamNonString: {
-              static const std::string close_p = "</parameter>";
-              static const std::string close_fn = "</function>";
-              const size_t ve = rb_.find(close_p);
-              const size_t fn_e = rb_.find(close_fn);
-              const size_t tc_e = rb_.find(close_tc);
-              if (ve != std::string::npos &&
-                  (fn_e == std::string::npos || ve < fn_e) &&
-                  (tc_e == std::string::npos || ve < tc_e)) {
-                std::string v = rb_.substr(0, ve);
-                rb_.erase(0, ve + close_p.size());
+              const ParamCloseMatch m = scan_param_close(/*eof=*/false);
+              if (m.kind == ParamCloseKind::ParamTag) {
+                std::string v = rb_.substr(0, m.value_end);
+                rb_.erase(0, m.consume_end);
                 emit_non_string_value(std::move(v));
+                cur_param_saw_open_tc_ = false;
                 tool_phase_ = ToolPhase::ParamWait;
                 continue;
               }
-              if (fn_e != std::string::npos && (tc_e == std::string::npos || fn_e < tc_e)) {
-                std::string v = rb_.substr(0, fn_e);
-                rb_.erase(0, fn_e + close_fn.size());
-                emit_non_string_value(std::move(v));
-                tool_phase_ = ToolPhase::AfterFunc;
-                continue;
-              }
-              if (tc_e != std::string::npos) {
-                std::string v = rb_.substr(0, tc_e);
-                rb_.erase(0, tc_e + close_tc.size());
+              if (m.kind == ParamCloseKind::OuterClose) {
+                std::string v = rb_.substr(0, m.value_end);
+                rb_.erase(0, m.consume_end);
                 emit_non_string_value(std::move(v));
                 emit_tool_arg_delta("}");
                 finish_tool_call();
@@ -1015,6 +1135,7 @@ class Router {
   std::string cur_param_name_;
   std::string cur_param_type_;
   bool cur_strip_leading_nl_ = false;
+  bool cur_param_saw_open_tc_ = false;
   int m_json_depth_ = 0;
   bool m_json_started_ = false;
   bool m_json_in_str_ = false;
@@ -2446,7 +2567,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           std::vector<std::pair<size_t, size_t>> pre_spans;
           const std::string pre = esc.unescape(pre_raw, pre_spans);
           if (!pre.empty() && pre.size() < text.size() && text.compare(0, pre.size(), pre) == 0 &&
-              pre.find(img_pfx) == std::string::npos) {
+              (img_pfx.empty() || pre.find(img_pfx) == std::string::npos)) {
             auto pt = tok.encode_with_literal_spans(pre, true, pre_spans);
             maybe_prepend_bos(pt);
             size_t cap_vis = tokens->size();

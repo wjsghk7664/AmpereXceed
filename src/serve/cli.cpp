@@ -46,6 +46,7 @@ extern char** environ;
 
 #include "core/error.h"
 #include "core/parse_util.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -1469,9 +1470,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
   // and roll back to `cur_args` if backend/scheduler/API construction fails after teardown.
   // On non-loopback binds, hot-swap is opt-in via --enable-swap or --swap-dir (or VX_SWAP_DIR).
-  auto is_loopback_bind = [](std::string_view h) {
-    return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
-  };
+  const bool loopback_host = is_loopback(hc.host);
   std::string swap_dir_str = a.get("swap-dir", "");
   if (swap_dir_str.empty()) {
     if (const auto env_sd = platform::env_utf8("VX_SWAP_DIR"); env_sd && !env_sd->empty()) swap_dir_str = *env_sd;
@@ -1484,33 +1483,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       fail("--swap-dir '{}': must be an existing directory", swap_dir_str);
     }
   }
-  const bool allow_swap = is_loopback_bind(hc.host) || a.has("enable-swap") || !swap_root.empty();
-  auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out) -> bool {
-    std::error_code ec;
-    const fs::path p = utf8_path(raw);
-    if (!swap_root.empty()) {
-      const fs::path canon = fs::weakly_canonical(p, ec);
-      if (ec) {
-        err_out = std::format("invalid {} path", kind);
-        return false;
-      }
-      auto [ri, ci] = std::mismatch(swap_root.begin(), swap_root.end(), canon.begin(), canon.end());
-      if (ri != swap_root.end()) {
-        err_out = std::format("{} path escapes configured --swap-dir", kind);
-        return false;
-      }
-      if (!fs::is_regular_file(canon, ec)) {
-        err_out = std::format("invalid {} path", kind);
-        return false;
-      }
-      return true;
-    }
-    if (!fs::is_regular_file(p, ec)) {
-      err_out = is_loopback_bind(hc.host) ? std::format("{} file not found or not a regular file: {}", kind, raw)
-                                          : std::format("invalid {} path", kind);
-      return false;
-    }
-    return true;
+  const bool allow_swap = loopback_host || a.has("enable-swap") || !swap_root.empty();
+  auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out,
+                                bool allow_fitq_dir = false) -> bool {
+    return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out);
   };
   Args cur_args = a_serve;
   if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
@@ -1531,9 +1507,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       return swap_err(400, "swap requires non-empty string 'model'", "invalid_request_error");
     }
     const std::string new_model = j["model"].get<std::string>();
-    if (want_gpu) {
+    {
       std::string perr;
-      if (!validate_swap_file(new_model, "model", perr)) {
+      if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
       }
     }
@@ -1572,7 +1548,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("drafter");
         next_a.opt["no-drafter"] = "1";
       } else {
-        if (want_gpu && !spec::is_embedded_drafter_spec(d)) {
+        if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
           std::string perr;
           if (!validate_swap_file(d, "drafter", perr)) {
             return swap_err(400, perr, "invalid_request_error");
@@ -1614,7 +1590,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         if (sp.path.empty()) {
           return swap_err(400, std::format("invalid 'lora' spec '{}': empty path", sp_raw), "invalid_request_error");
         }
-        if (want_gpu) {
+        if (want_gpu || !swap_root.empty()) {
           std::string perr;
           if (!validate_swap_file(sp.path, "lora", perr)) {
             return swap_err(400, perr, "invalid_request_error");
@@ -1689,13 +1665,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       return swap_err(400, std::format("invalid swap target: {}", e.what()), "invalid_request_error");
     }
 
-    // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
-    const std::vector<LoraAdapterState> prev_lora =
-        (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
+    // Phase 3: Drain active requests (including any in-flight POST /v1/lora), snapshot dynamic LoRA scales,
+    // and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
     if (g_stop.load(std::memory_order_relaxed)) {
       return swap_err(503, "server is shutting down", "server_error");
     }
     publish(nullptr);
+    const std::vector<LoraAdapterState> prev_lora =
+        (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
     if (rt) {
       if (rt->sched) rt->sched->stop();
       rt.reset();
@@ -4023,6 +4000,80 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
     }
   }
   return bins;
+}
+
+bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out) {
+  std::error_code ec;
+  const fs::path p = utf8_path(raw);
+  fs::path norm_root;
+  auto is_within_root = [&](const fs::path& cand) -> bool {
+    auto [ri, ci] = std::mismatch(norm_root.begin(), norm_root.end(), cand.begin(), cand.end());
+    return ri == norm_root.end();
+  };
+  fs::path target = p;
+  if (!swap_root.empty()) {
+    norm_root = fs::weakly_canonical(swap_root, ec);
+    if (ec) {
+      err_out = std::format("invalid {} path", kind);
+      return false;
+    }
+    if (norm_root.has_relative_path() && norm_root.filename().empty()) {
+      norm_root = norm_root.parent_path();
+    }
+    target = fs::weakly_canonical(p, ec);
+    if (ec) {
+      err_out = std::format("invalid {} path", kind);
+      return false;
+    }
+    if (!is_within_root(target)) {
+      err_out = std::format("{} path escapes configured --swap-dir", kind);
+      return false;
+    }
+  }
+  if (fs::is_regular_file(target, ec)) return true;
+  if (allow_fitq_dir && fs::is_directory(target, ec)) {
+    fs::path resolved;
+    try {
+      resolved = fitq::FitqFile::resolve_folder_file(target);
+    } catch (const std::exception&) {
+      err_out = (!swap_root.empty() || !loopback_host)
+                    ? std::format("invalid {} path", kind)
+                    : std::format("{} directory does not contain a unique .fitq file: {}", kind, raw);
+      return false;
+    }
+    if (!swap_root.empty()) {
+      const fs::path rcanon = fs::weakly_canonical(resolved, ec);
+      if (ec) {
+        err_out = std::format("invalid {} path", kind);
+        return false;
+      }
+      if (!is_within_root(rcanon)) {
+        err_out = std::format("{} path escapes configured --swap-dir", kind);
+        return false;
+      }
+      if (!fs::is_regular_file(rcanon, ec)) {
+        err_out = std::format("invalid {} path", kind);
+        return false;
+      }
+      for (const char* sidecar : {"config.json", "params.json", "tokenizer.json", "tekken.json", "tokenizer_config.json"}) {
+        const fs::path sp = target / sidecar;
+        std::error_code sec;
+        if (fs::exists(sp, sec)) {
+          const fs::path sc = fs::weakly_canonical(sp, sec);
+          if (sec || !is_within_root(sc)) {
+            err_out = std::format("{} path escapes configured --swap-dir", kind);
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  err_out = (!swap_root.empty() || !loopback_host)
+                ? std::format("invalid {} path", kind)
+                : std::format("{} file not found or not a regular file: {}", kind, raw);
+  return false;
 }
 
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {

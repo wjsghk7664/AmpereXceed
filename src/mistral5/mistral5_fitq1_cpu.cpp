@@ -502,20 +502,21 @@ inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tm
       const __m256i sh = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
       f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x0F0F0F0F));
     } else {
-      const uint32_t w0 = wf[3 * R2];
-      const uint32_t w1 = wf[3 * R2 + 1];
-      const uint32_t w2 = wf[3 * R2 + 2];
-      alignas(32) uint32_t fa[8] = {
-          w0 & 0x07070707u,
-          (w0 >> 3) & 0x07070707u,
-          w1 & 0x07070707u,
-          (w1 >> 3) & 0x07070707u,
-          w2 & 0x07070707u,
-          (w2 >> 3) & 0x07070707u,
-          ((w0 >> 6) & 0x03030303u) | ((w1 >> 4) & 0x04040404u),
-          ((w1 >> 7) & 0x01010101u) | ((w2 >> 5) & 0x06060606u),
-      };
-      f = _mm256_load_si256(reinterpret_cast<const __m256i*>(fa));
+      // Branchless SIMD t5 (f_bits==3) extraction: 0 stack store-forwarding stalls!
+      const __m256i wvec = _mm256_zextsi128_si256(_mm_setr_epi32(
+          static_cast<int>(wf[3 * R2]), static_cast<int>(wf[3 * R2 + 1]),
+          static_cast<int>(wf[3 * R2 + 2]), 0));
+      const __m256i va = _mm256_permutevar8x32_epi32(wvec, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 0, 1));
+      const __m256i vb = _mm256_permutevar8x32_epi32(wvec, _mm256_setr_epi32(3, 3, 3, 3, 3, 3, 1, 2));
+      const __m256i sh_a = _mm256_setr_epi32(0, 3, 0, 3, 0, 3, 6, 7);
+      const __m256i sh_b = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 4, 5);
+      const __m256i m_a = _mm256_setr_epi32(
+          0x07070707, 0x07070707, 0x07070707, 0x07070707,
+          0x07070707, 0x07070707, 0x03030303, 0x01010101);
+      const __m256i m_b = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 0x04040404, 0x06060606);
+      f = _mm256_or_si256(
+          _mm256_and_si256(_mm256_srlv_epi32(va, sh_a), m_a),
+          _mm256_and_si256(_mm256_srlv_epi32(vb, sh_b), m_b));
     }
 
     const __m256i kK0 = _mm256_setr_epi32(
@@ -1332,20 +1333,21 @@ inline __m256i decode_tile_rowpair_vnni(const uint32_t* tile, const uint32_t* tm
       const __m256i sh = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
       f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x0F0F0F0F));
     } else {
-      const uint32_t w0 = wf[3 * R2];
-      const uint32_t w1 = wf[3 * R2 + 1];
-      const uint32_t w2 = wf[3 * R2 + 2];
-      alignas(32) uint32_t fa[8] = {
-          w0 & 0x07070707u,
-          (w0 >> 3) & 0x07070707u,
-          w1 & 0x07070707u,
-          (w1 >> 3) & 0x07070707u,
-          w2 & 0x07070707u,
-          (w2 >> 3) & 0x07070707u,
-          ((w0 >> 6) & 0x03030303u) | ((w1 >> 4) & 0x04040404u),
-          ((w1 >> 7) & 0x01010101u) | ((w2 >> 5) & 0x06060606u),
-      };
-      f = _mm256_load_si256(reinterpret_cast<const __m256i*>(fa));
+      // Branchless SIMD t5 (f_bits==3) extraction: 0 stack store-forwarding stalls!
+      const __m256i wvec = _mm256_zextsi128_si256(_mm_setr_epi32(
+          static_cast<int>(wf[3 * R2]), static_cast<int>(wf[3 * R2 + 1]),
+          static_cast<int>(wf[3 * R2 + 2]), 0));
+      const __m256i va = _mm256_permutevar8x32_epi32(wvec, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 0, 1));
+      const __m256i vb = _mm256_permutevar8x32_epi32(wvec, _mm256_setr_epi32(3, 3, 3, 3, 3, 3, 1, 2));
+      const __m256i sh_a = _mm256_setr_epi32(0, 3, 0, 3, 0, 3, 6, 7);
+      const __m256i sh_b = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 4, 5);
+      const __m256i m_a = _mm256_setr_epi32(
+          0x07070707, 0x07070707, 0x07070707, 0x07070707,
+          0x07070707, 0x07070707, 0x03030303, 0x01010101);
+      const __m256i m_b = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 0x04040404, 0x06060606);
+      f = _mm256_or_si256(
+          _mm256_and_si256(_mm256_srlv_epi32(va, sh_a), m_a),
+          _mm256_and_si256(_mm256_srlv_epi32(vb, sh_b), m_b));
     }
     const __m256i kK0 = _mm256_setr_epi32(
         static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),

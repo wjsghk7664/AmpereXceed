@@ -105,8 +105,12 @@ def _output_dir_lock(dst_dir: Path, run_id: str):
     finally:
         try:
             lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            print(
+                f"warning: failed to remove lockfile {lock_path} ({exc}); "
+                f"remove it manually once no fitq_strip_vision process is running",
+                file=sys.stderr,
+            )
 
 
 def align64(n: int) -> int:
@@ -291,6 +295,21 @@ def _stage_companions(
         elif _is_doc_companion(ent.name) and not target.exists():
             plan.append((ent, target, None))
 
+    # Reverse check: reject stale inference-relevant companions present ONLY in dst_dir (e.g. old tekken.json
+    # remaining beside a new tokenizer.json model) before touching any file, while preserving unrelated user files.
+    if dst_dir.is_dir():
+        for dst_ent in sorted(dst_dir.iterdir()):
+            if not dst_ent.is_file() or dst_ent.name == src_fitq_name:
+                continue
+            rp = Path(dst_ent.name)
+            if rp in manifest_entries:
+                continue
+            if _is_runtime_companion(dst_ent.name) and not (src_dir / rp).is_file():
+                raise ValueError(
+                    f"stale runtime companion {dst_ent} exists in output directory {dst_dir} "
+                    f"but is absent from source {src_dir}; remove stale companion files or use an empty output directory"
+                )
+
     staged: list[tuple[Path, Path]] = []
     created_tmps: list[Path] = []
     try:
@@ -361,8 +380,8 @@ def _commit_staged_transaction(
             else:
                 try:
                     target.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as rb_err:
+                    unrestored.append(f"{target} (failed to remove newly created file during rollback: {rb_err})")
         for tmp_p, _ in staged_pairs:
             try:
                 tmp_p.unlink(missing_ok=True)

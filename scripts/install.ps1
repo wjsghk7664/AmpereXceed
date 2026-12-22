@@ -1,0 +1,112 @@
+<#
+.SYNOPSIS
+  AmpereXceed (`vx`) Windows x64 Installer
+.EXAMPLE
+  irm https://raw.githubusercontent.com/wjsghk7664/AmpereXceed/main/scripts/install.ps1 | iex
+#>
+param(
+  [string]$Version = "latest",
+  [string]$InstallDir = "$env:LOCALAPPDATA\AmpereXceed",
+  [string]$Repo = "wjsghk7664/AmpereXceed",
+  [string]$Asset = "",
+  [switch]$NoPath
+)
+
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+if (-not [Environment]::Is64BitOperatingSystem) {
+  throw "AmpereXceed requires 64-bit Windows (x64)."
+}
+
+if ($Version -eq "latest") {
+  $BaseUrl = "https://github.com/$Repo/releases/latest/download"
+} else {
+  $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+}
+
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vx-install-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+
+try {
+  $SumPath = Join-Path $TmpDir "SHA256SUMS.txt"
+  Write-Host "[vx] Fetching SHA256SUMS.txt ($Version) from $Repo..."
+  Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumPath -UseBasicParsing
+
+  $Sums = @{}
+  foreach ($line in Get-Content -Path $SumPath) {
+    $trim = $line.Trim()
+    if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+      $Sums[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+    }
+  }
+
+  $TargetAsset = $Asset
+  if ([string]::IsNullOrWhiteSpace($TargetAsset)) {
+    if ($Sums.ContainsKey("vx-win64-cuda.exe")) {
+      $TargetAsset = "vx-win64-cuda.exe"
+    } else {
+      $ZipHit = $Sums.Keys | Where-Object { $_ -like "amperexceed-*-windows-x64-ampere-*.zip" } | Select-Object -First 1
+      if ($ZipHit) {
+        $TargetAsset = $ZipHit
+      } else {
+        $TargetAsset = "vx-win64-cuda.exe"
+      }
+    }
+  }
+
+  if (-not $Sums.ContainsKey($TargetAsset)) {
+    throw "Could not find $TargetAsset checksum in SHA256SUMS.txt"
+  }
+  $Expected = $Sums[$TargetAsset]
+
+  $DownloadPath = Join-Path $TmpDir $TargetAsset
+  Write-Host "[vx] Downloading $TargetAsset ($Version) from $Repo..."
+  Invoke-WebRequest -Uri "$BaseUrl/$TargetAsset" -OutFile $DownloadPath -UseBasicParsing
+
+  $Actual = (Get-FileHash -Path $DownloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($Actual -ne $Expected) {
+    throw "SHA-256 mismatch for $TargetAsset! Expected=$Expected Actual=$Actual"
+  }
+  Write-Host "[vx] SHA-256 verified ($($Actual.Substring(0, 16))...)"
+
+  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+  $DestExe = Join-Path $InstallDir "vx.exe"
+  if ($TargetAsset -like "*.zip") {
+    $ExtractDir = Join-Path $TmpDir "extract"
+    Expand-Archive -Path $DownloadPath -DestinationPath $ExtractDir -Force
+    $FoundVx = Get-ChildItem -Path $ExtractDir -Recurse -Filter "vx.exe" | Select-Object -First 1
+    if (-not $FoundVx) {
+      throw "Archive $TargetAsset does not contain vx.exe"
+    }
+    $BinDir = $FoundVx.DirectoryName
+    Get-ChildItem -Path $BinDir -Filter "*.exe" | ForEach-Object {
+      Copy-Item -Path $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
+    }
+  } else {
+    Copy-Item -Path $DownloadPath -Destination $DestExe -Force
+  }
+  Write-Host "[vx] Installed to $DestExe"
+
+  if (-not $NoPath) {
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $Entries = @()
+    if ($UserPath) { $Entries = $UserPath -split ";" | Where-Object { $_ -ne "" } }
+    if ($Entries -notcontains $InstallDir) {
+      $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
+      [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+      $env:Path = "$env:Path;$InstallDir"
+      Write-Host "[vx] Added $InstallDir to User PATH (restart terminal if needed)."
+    }
+  }
+
+  & $DestExe --version
+  Write-Host ""
+  Write-Host "Quick Start:"
+  Write-Host "  vx probe"
+  Write-Host "  vx pull --list"
+  Write-Host "  vx list"
+  Write-Host "  vx serve <model.gguf|model.fitq|dir>"
+} finally {
+  Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}

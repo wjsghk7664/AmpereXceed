@@ -114,9 +114,18 @@ class Api {
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
     std::vector<uint64_t> requests = {};   // all scheduler request ids when n > 1 or multi-prompt
   };
+  struct ResponsesResult {
+    HttpReply reply;                                          // non-streaming reply, or an error
+    std::shared_ptr<EventQueue> stream;                       // set for streaming: pull OpenAI SSE payloads
+    std::function<std::string(const std::string&)> sse_chunk; // OpenAI SSE payload -> Responses SSE event frame(s)
+    uint64_t request = 0;                                     // scheduler request id
+  };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
-  HttpReply embeddings(const std::string& body);
+  ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply response_get(const std::string& id) const;
+  HttpReply response_delete(const std::string& id);
+  HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;

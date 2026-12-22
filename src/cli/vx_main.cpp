@@ -53,6 +53,7 @@
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "ref/ref_model.h"
+#include "serve/bundle_discovery.h"
 #include "serve/cli.h"
 
 #include "multi/split_plan.h"
@@ -190,6 +191,13 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
           fail("--{} needs a value", key);
         }
       } else {
+        std::vector<std::string> known_opts;
+        for (const auto& f : flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainBooleanOr01Flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainTriAuto01Flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainValueOpts) known_opts.push_back("--" + f);
+        const std::string sug = vx::serve::suggest_closest_option("--" + key, known_opts);
+        if (!sug.empty()) fail("unknown option --{} (did you mean '{}'?)", key, sug);
         fail("unknown option --{}", key);
       }
     } else {
@@ -564,15 +572,21 @@ int cmd_plan(const Args& a) {
           plan_has_drafter, plan_drafter_s, !a.has("arm"));
   auto in = plan::inputs_from_model(mb, km);
   plan::set_ledger_kv_policy(in, mb, km, m5_mtp_active, /*tp_ep=*/false);
+  auto is_auto_str = [](const std::string& s) {
+    if (s.size() != 4) return false;
+    return (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+           (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O');
+  };
   if (a.has("ctx") && a.has("max-context")) {
-    const int c1 = parse_strict_int(a.get("ctx"), "--ctx");
-    const int c2 = parse_strict_int(a.get("max-context"), "--max-context");
+    const int c1 = is_auto_str(a.get("ctx")) ? 32768 : parse_strict_int(a.get("ctx"), "--ctx");
+    const int c2 = is_auto_str(a.get("max-context")) ? 32768 : parse_strict_int(a.get("max-context"), "--max-context");
     if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
     in.ctx = c1;
   } else if (a.has("max-context")) {
-    in.ctx = parse_strict_int(a.get("max-context"), "--max-context");
+    in.ctx = is_auto_str(a.get("max-context")) ? 32768 : parse_strict_int(a.get("max-context"), "--max-context");
   } else {
-    in.ctx = parse_strict_int(a.get("ctx", "32768"), "--ctx");
+    const std::string cv = a.get("ctx", "32768");
+    in.ctx = is_auto_str(cv) ? 32768 : parse_strict_int(cv, "--ctx");
   }
   in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
   if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
@@ -2162,8 +2176,10 @@ void usage() {
       "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8|q4]\n"
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8|q4] [--kv-ram]\n"
       "  vx gpu-kcheck <model.gguf>|--synthetic [--device D] [--rows N]\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--max-active N]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--system <text>] [--max-tokens <N>]\n"
+      "  vx serve [<model.gguf|model.fitq|dir>] [--models-dir DIR] [--config FILE] [--host 127.0.0.1] [--port 8080] [--ctx auto|N] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--max-active N]\n"
+      "  vx chat [<model.gguf|model.fitq|dir>] [--config FILE] [--drafter <vxd>] [--ctx auto|N] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--system <text>] [--max-tokens <N>]\n"
+      "  vx list [--models-dir DIR] [--cache-dir DIR] [--json]\n"
+      "  vx rm <model_id> [--cache-dir DIR]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [load PATH|unload NAME|NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
@@ -2245,7 +2261,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   {
-    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" ||
+              cmd == "list" || cmd == "ls" || cmd == "rm" || cmd == "remove" ||
+              cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool plan_notice_on = false;
     bool plan_notice_invalid = false;
     bool probe_has_json_file = false;
@@ -2286,7 +2304,20 @@ int main(int argc, char** argv) {
 #endif
     };
     if (!known_cmds.count(cmd)) {
-      std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      std::vector<std::string> all_cmds = {
+          "serve", "chat", "list", "ls", "rm", "remove", "pull", "ctl", "bench", "fetch-mtp",
+          "export-tokenizer", "inspect", "probe", "plan", "dequant", "ref", "sim",
+          "env", "version", "help"
+#if defined(VX_HAVE_CUDA)
+          , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
+#endif
+      };
+      const std::string sug = vx::serve::suggest_closest_option(cmd, all_cmds, 2);
+      if (!sug.empty()) {
+        std::fprintf(stderr, "vx: unknown subcommand '%s' (did you mean '%s'?)\n", cmd.c_str(), sug.c_str());
+      } else {
+        std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      }
       usage();
       return 1;
     }

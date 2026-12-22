@@ -9,6 +9,7 @@ param(
   [string]$InstallDir = "$env:LOCALAPPDATA\AmpereXceed",
   [string]$Repo = "wjsghk7664/AmpereXceed",
   [string]$Asset = "",
+  [switch]$HostOnly,
   [switch]$NoPath
 )
 
@@ -19,10 +20,31 @@ if (-not [Environment]::Is64BitOperatingSystem) {
   throw "AmpereXceed requires 64-bit Windows (x64)."
 }
 
+$ResolvedTag = $Version
 if ($Version -eq "latest") {
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $req.Method = "HEAD"
+    $req.AllowAutoRedirect = $true
+    $req.UserAgent = "AmpereXceed-Installer"
+    $resp = $req.GetResponse()
+    try {
+      $finalUri = $resp.ResponseUri.AbsoluteUri
+      if ($finalUri -match '/releases/tag/([^/?#]+)$') {
+        $ResolvedTag = $Matches[1]
+      }
+    } finally {
+      $resp.Close()
+    }
+  } catch {
+    $ResolvedTag = "latest"
+  }
+}
+
+if ($ResolvedTag -eq "latest") {
   $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
-  $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+  $BaseUrl = "https://github.com/$Repo/releases/download/$ResolvedTag"
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vx-install-" + [Guid]::NewGuid().ToString("N"))
@@ -30,7 +52,7 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 try {
   $SumPath = Join-Path $TmpDir "SHA256SUMS.txt"
-  Write-Host "[vx] Fetching SHA256SUMS.txt ($Version) from $Repo..."
+  Write-Host "[vx] Fetching SHA256SUMS.txt ($ResolvedTag) from $Repo..."
   Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumPath -UseBasicParsing
 
   $Sums = @{}
@@ -43,25 +65,37 @@ try {
 
   $TargetAsset = $Asset
   if ([string]::IsNullOrWhiteSpace($TargetAsset)) {
-    if ($Sums.ContainsKey("vx-win64-cuda.exe")) {
-      $TargetAsset = "vx-win64-cuda.exe"
-    } else {
-      $ZipHit = $Sums.Keys | Where-Object { $_ -like "amperexceed-*-windows-x64-ampere-*.zip" } | Select-Object -First 1
-      if ($ZipHit) {
-        $TargetAsset = $ZipHit
+    $SortedKeys = $Sums.Keys | Sort-Object
+    if ($HostOnly) {
+      $ExactHost = "amperexceed-$ResolvedTag-windows-x64-host.zip"
+      if ($ResolvedTag -ne "latest" -and $Sums.ContainsKey($ExactHost)) {
+        $TargetAsset = $ExactHost
       } else {
-        $TargetAsset = "vx-win64-cuda.exe"
+        $TargetAsset = $SortedKeys | Where-Object { $_ -like "amperexceed-*-windows-x64-host*.zip" } | Select-Object -First 1
+      }
+    } else {
+      $ExactCuda = "amperexceed-$ResolvedTag-windows-x64-ampere-sm86.zip"
+      if ($ResolvedTag -ne "latest" -and $Sums.ContainsKey($ExactCuda)) {
+        $TargetAsset = $ExactCuda
+      } else {
+        $TargetAsset = $SortedKeys | Where-Object { $_ -like "amperexceed-*-windows-x64-ampere-*.zip" } | Select-Object -First 1
+        if (-not $TargetAsset) {
+          $TargetAsset = $SortedKeys | Where-Object { $_ -like "amperexceed-*-windows-x64-*.zip" } | Select-Object -First 1
+        }
+        if (-not $TargetAsset -and $Sums.ContainsKey("vx-win64-cuda.exe")) {
+          $TargetAsset = "vx-win64-cuda.exe"
+        }
       }
     }
   }
 
-  if (-not $Sums.ContainsKey($TargetAsset)) {
-    throw "Could not find $TargetAsset checksum in SHA256SUMS.txt"
+  if ([string]::IsNullOrWhiteSpace($TargetAsset) -or -not $Sums.ContainsKey($TargetAsset)) {
+    throw "Could not find matching Windows x64 asset ($TargetAsset) in SHA256SUMS.txt for $Repo ($ResolvedTag)"
   }
   $Expected = $Sums[$TargetAsset]
 
   $DownloadPath = Join-Path $TmpDir $TargetAsset
-  Write-Host "[vx] Downloading $TargetAsset ($Version) from $Repo..."
+  Write-Host "[vx] Downloading $TargetAsset ($ResolvedTag) from $Repo..."
   Invoke-WebRequest -Uri "$BaseUrl/$TargetAsset" -OutFile $DownloadPath -UseBasicParsing
 
   $Actual = (Get-FileHash -Path $DownloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -80,7 +114,7 @@ try {
       throw "Archive $TargetAsset does not contain vx.exe"
     }
     $BinDir = $FoundVx.DirectoryName
-    Get-ChildItem -Path $BinDir -Filter "*.exe" | ForEach-Object {
+    Get-ChildItem -Path $BinDir -File | Where-Object { $_.Extension -in @(".exe", ".dll") } | ForEach-Object {
       Copy-Item -Path $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
     }
   } else {

@@ -279,9 +279,10 @@ class Router {
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1,
-         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false)
+         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false, bool parallel_tools = true)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
+        parallel_tools_(parallel_tools),
         mistral_dialect_(mistral_dialect),
         gemma4_dialect_(gemma4_dialect),
         strip_think_leading_nl_(reasoning && gemma4_dialect),
@@ -317,6 +318,19 @@ class Router {
     if (!pend_.empty()) {
       route(pend_);
       pend_.clear();
+      if (stopped_) return false;
+    }
+    if (!parallel_tools_ && n_tools_ >= 1 && state_ != State::Reasoning) {
+      std::string before = (state_ == State::ThinkProbe) ? (think_ws_ + rb_) : rb_;
+      think_ws_.clear();
+      rb_.clear();
+      while (!before.empty() &&
+             (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) {
+        before.pop_back();
+      }
+      emit(Part::Content, before);
+      stopped_ = true;
+      return false;
     }
     if (!tool_triggered_) {
       if (state_ == State::ThinkProbe || state_ == State::Content || state_ == State::ContentStart) {
@@ -362,11 +376,16 @@ class Router {
       if (!st.empty()) hold = std::max(hold, held_prefix(pend_, st));
     route(pend_.substr(0, pend_.size() - hold));
     pend_.erase(0, pend_.size() - hold);
+    if (stopped_) {
+      pend_.clear();
+      return false;
+    }
     return true;
   }
 
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
+  bool needs_sync_stop() const { return !stops_.empty() || (tools_ && !parallel_tools_); }
   size_t stop_cut_bytes() const { return stop_cut_bytes_; }
 
   void flush() {
@@ -553,6 +572,19 @@ class Router {
   }
 
   void finish_tool_call() {
+    if (!parallel_tools_ && n_tools_ >= 1) {
+      tool_started_ = false;
+      cur_tc_ = ToolCall{};
+      cur_props_ = nullptr;
+      cur_param_idx_ = 0;
+      cur_param_name_.clear();
+      cur_param_type_.clear();
+      cur_strip_leading_nl_ = false;
+      cur_param_saw_open_tc_ = false;
+      g4_raw_body_.clear();
+      stopped_ = true;
+      return;
+    }
     if (strict_tools_) {
       bool valid_obj = false;
       try {
@@ -1123,6 +1155,11 @@ class Router {
             std::string before = rb_.substr(0, p);
             while (!before.empty() && (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) before.pop_back();
             emit(Part::Content, before);
+            if (!parallel_tools_ && n_tools_ >= 1) {
+              rb_.clear();
+              stopped_ = true;
+              return;
+            }
             rb_.erase(0, p + open.size());
             reset_tool_state();
             state_ = State::Tool;
@@ -1427,6 +1464,11 @@ class Router {
                     }
                     rb_.erase(0, p_next + tag_tc.size());
                     reset_tool_state();
+                    if (!parallel_tools_ && n_tools_ >= 1) {
+                      rb_.clear();
+                      stopped_ = true;
+                      return;
+                    }
                     continue;
                   }
                   return;
@@ -1501,6 +1543,7 @@ class Router {
 
   State state_;
   bool tools_;
+  bool parallel_tools_ = true;
   bool mistral_dialect_ = false;
   bool gemma4_dialect_ = false;
   bool strip_think_leading_nl_ = false;
@@ -1791,7 +1834,7 @@ struct ApiSink final : Sink {
     return !router.stopped();
   }
   bool cancelled() const override { return cancel_flag || (q && q->gone()); }
-  bool supports_async_delivery() const override { return !router.has_stops(); }
+  bool supports_async_delivery() const override { return !router.needs_sync_stop(); }
 
   json usage_json() const {
     json u = {{"prompt_tokens", usage.prompt},
@@ -3812,7 +3855,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const std::string cmpl_id = "chatcmpl-" + random_hex(8);
     if (n_choices == 1) {
       Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs));
       return submit(std::move(g), sink, stream, is_closed);
@@ -3837,7 +3880,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       gk.seed = base_seed + static_cast<uint64_t>(k);
       gk.sampler.seed = gk.seed;
       Router router(reasoning, allow_think_open, tools_active, stops, tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
       auto sk = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                           std::string(), k, ms, nullptr, k == 0);
@@ -4052,9 +4095,21 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (!j.contains("input") || j["input"].is_null())
       throw ApiError(400, "input is required", "invalid_request_error", "input");
 
-    const std::string req_model = (j.contains("model") && j["model"].is_string() && !j["model"].get<std::string>().empty())
-                                      ? j["model"].get<std::string>()
-                                      : c.model_id;
+    if (j.contains("model") && !j["model"].is_null()) {
+      if (!j["model"].is_string()) {
+        throw ApiError(400, "model must be a string", "invalid_request_error", "model");
+      }
+      const std::string req_model = j["model"].get<std::string>();
+      if (!req_model.empty() && req_model != "default" && !c.model_id.empty() && req_model != c.model_id) {
+        json e = {{"error",
+                   {{"message", std::format("The model '{}' does not exist", req_model)},
+                    {"type", "invalid_request_error"},
+                    {"param", "model"},
+                    {"code", "model_not_found"}}}};
+        return ResponsesResult{HttpReply{404, "application/json", dumps_json(e)}, nullptr, nullptr, 0};
+      }
+    }
+    const std::string active_model = c.model_id;
     const bool stream = bool_field(j, "stream", false);
     const bool store_resp = bool_field(j, "store", true);
     json metadata = (j.contains("metadata") && j["metadata"].is_object()) ? j["metadata"] : json::object();
@@ -4241,7 +4296,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
 
     json history_base = msgs;
-    json cb = {{"model", req_model}, {"messages", std::move(msgs)}, {"stream", stream}};
+    json cb = {{"model", active_model}, {"messages", std::move(msgs)}, {"stream", stream}};
     if (stream) cb["stream_options"] = {{"include_usage", true}};
     if (j.contains("max_output_tokens") && !j["max_output_tokens"].is_null()) cb["max_tokens"] = j["max_output_tokens"];
     for (const char* k : {"temperature", "top_p", "parallel_tool_calls", "seed", "stop"}) {
@@ -4389,7 +4444,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                    {"incomplete_details",
                     status == "incomplete" ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
                    {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
-                   {"model", req_model},
+                   {"model", active_model},
                    {"output", std::move(output)},
                    {"output_text", output_text},
                    {"metadata", metadata},
@@ -4409,7 +4464,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       return ResponsesResult{HttpReply{200, "application/json", dumps_json(resp)}, nullptr, nullptr, cr.request};
     }
 
-    // Streaming Responses API SSE state machine
+    // Streaming Responses API SSE state machine with strict chronological output_index lifecycle
+    // (correctly segments `Text A -> Tool call -> Text B` into distinct closed output items 0, 1, 2).
     struct RespStreamState {
       std::string resp_id;
       std::string prev_id;
@@ -4423,22 +4479,46 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       bool finished = false;
       int next_output_idx = 0;
       int last_active_output_idx = -1;
-      bool has_reasoning = false;
-      int reasoning_idx = -1;
-      std::string reasoning_id;
-      std::string reasoning_text;
-      bool has_message = false;
-      int message_idx = -1;
-      std::string message_id;
-      std::string output_text;
+      std::string output_text;     // Aggregate assistant output_text across all message items
+      std::string reasoning_text;  // Aggregate reasoning_content across all reasoning items
+
+      struct ReasonItem {
+        int output_index = 0;
+        std::string item_id;
+        std::string text;
+        bool closed = false;
+        std::string final_status = "completed";
+      };
+      struct MsgItem {
+        int output_index = 0;
+        std::string item_id;
+        std::string text;
+        bool closed = false;
+        std::string final_status = "completed";
+      };
       struct FcItem {
         int output_index = 0;
         std::string item_id;
         std::string call_id;
         std::string name;
         std::string args;
+        bool closed = false;
+        std::string final_status = "completed";
       };
-      std::map<int, FcItem> fc_by_slot;
+      enum class ItemKind : uint8_t { Reasoning, Message, FunctionCall };
+      struct OrderedRef {
+        ItemKind kind;
+        size_t vec_idx = 0;
+      };
+      std::vector<ReasonItem> reasonings;
+      std::vector<MsgItem> messages;
+      std::vector<FcItem> fcs;
+      std::vector<OrderedRef> ordered_items;
+      std::map<int, size_t> fc_slot_to_vec_idx;
+      int active_kind = -1;       // -1 none, 0 reasoning, 1 message, 2 function_call
+      size_t active_vec_idx = 0;
+      int active_fc_slot = -1;
+
       std::string status = "completed";
       int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
 
@@ -4467,6 +4547,78 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         out += frame("response.in_progress", {{"type", "response.in_progress"}, {"response", base_response("in_progress", json::array())}});
       }
 
+      json build_reason_json(const ReasonItem& ri) const {
+        return json{{"id", ri.item_id},
+                    {"type", "reasoning"},
+                    {"status", ri.final_status},
+                    {"summary", json::array({json{{"type", "summary_text"}, {"text", ri.text}}})}};
+      }
+      json build_msg_json(const MsgItem& mi) const {
+        return json{{"id", mi.item_id},
+                    {"type", "message"},
+                    {"status", mi.final_status},
+                    {"role", "assistant"},
+                    {"content", json::array({json{{"type", "output_text"},
+                                                  {"text", mi.text},
+                                                  {"annotations", json::array()}}})}};
+      }
+      json build_fc_json(const FcItem& fc) const {
+        return json{{"id", fc.item_id},
+                    {"type", "function_call"},
+                    {"status", fc.final_status},
+                    {"call_id", fc.call_id},
+                    {"name", fc.name},
+                    {"arguments", fc.args}};
+      }
+
+      void close_active(std::string& out, const char* close_status = "completed") {
+        if (active_kind == 0) {
+          auto& ri = reasonings[active_vec_idx];
+          if (!ri.closed) {
+            ri.closed = true;
+            ri.final_status = close_status;
+            out += frame("response.output_item.done",
+                         {{"type", "response.output_item.done"},
+                          {"output_index", ri.output_index},
+                          {"item", build_reason_json(ri)}});
+          }
+        } else if (active_kind == 1) {
+          auto& mi = messages[active_vec_idx];
+          if (!mi.closed) {
+            mi.closed = true;
+            mi.final_status = close_status;
+            out += frame("response.output_text.done",
+                         {{"type", "response.output_text.done"},
+                          {"item_id", mi.item_id},
+                          {"output_index", mi.output_index},
+                          {"content_index", 0},
+                          {"text", mi.text}});
+            out += frame("response.output_item.done",
+                         {{"type", "response.output_item.done"},
+                          {"output_index", mi.output_index},
+                          {"item", build_msg_json(mi)}});
+          }
+        } else if (active_kind == 2) {
+          auto& fc = fcs[active_vec_idx];
+          if (!fc.closed) {
+            fc.closed = true;
+            fc.final_status = close_status;
+            out += frame("response.function_call_arguments.done",
+                         {{"type", "response.function_call_arguments.done"},
+                          {"item_id", fc.item_id},
+                          {"output_index", fc.output_index},
+                          {"arguments", fc.args}});
+            out += frame("response.output_item.done",
+                         {{"type", "response.output_item.done"},
+                          {"output_index", fc.output_index},
+                          {"item", build_fc_json(fc)}});
+          }
+        }
+        active_kind = -1;
+        active_vec_idx = 0;
+        active_fc_slot = -1;
+      }
+
       void finalize(std::string& out) {
         if (finished) return;
         finished = true;
@@ -4477,52 +4629,56 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         auto item_status = [&](int out_idx) -> const char* {
           return (is_incomplete && out_idx == truncated_idx) ? "incomplete" : "completed";
         };
+        if (active_kind >= 0) {
+          int cur_out_idx = -1;
+          if (active_kind == 0) cur_out_idx = reasonings[active_vec_idx].output_index;
+          else if (active_kind == 1) cur_out_idx = messages[active_vec_idx].output_index;
+          else if (active_kind == 2) cur_out_idx = fcs[active_vec_idx].output_index;
+          close_active(out, item_status(cur_out_idx));
+        }
         json final_output = json::array();
         json assistant_tcs = json::array();
-        if (has_reasoning) {
-          json ritem = {{"id", reasoning_id},
-                        {"type", "reasoning"},
-                        {"status", item_status(reasoning_idx)},
-                        {"summary", json::array({json{{"type", "summary_text"}, {"text", reasoning_text}}})}};
-          out += frame("response.output_item.done",
-                       {{"type", "response.output_item.done"}, {"output_index", reasoning_idx}, {"item", ritem}});
-          final_output.push_back(std::move(ritem));
-        }
-        if (has_message) {
-          out += frame("response.output_text.done",
-                       {{"type", "response.output_text.done"},
-                        {"item_id", message_id},
-                        {"output_index", message_idx},
-                        {"content_index", 0},
-                        {"text", output_text}});
-          json mitem = {{"id", message_id},
-                        {"type", "message"},
-                        {"status", item_status(message_idx)},
-                        {"role", "assistant"},
-                        {"content", json::array({json{{"type", "output_text"},
-                                                      {"text", output_text},
-                                                      {"annotations", json::array()}}})}};
-          out += frame("response.output_item.done",
-                       {{"type", "response.output_item.done"}, {"output_index", message_idx}, {"item", mitem}});
-          final_output.push_back(std::move(mitem));
-        }
-        for (const auto& [slot, fc] : fc_by_slot) {
-          (void)slot;
-          out += frame("response.function_call_arguments.done",
-                       {{"type", "response.function_call_arguments.done"},
-                        {"item_id", fc.item_id},
-                        {"output_index", fc.output_index},
-                        {"arguments", fc.args}});
-          json fitem = {{"id", fc.item_id},
-                        {"type", "function_call"},
-                        {"status", item_status(fc.output_index)},
-                        {"call_id", fc.call_id},
-                        {"name", fc.name},
-                        {"arguments", fc.args}};
-          out += frame("response.output_item.done",
-                       {{"type", "response.output_item.done"}, {"output_index", fc.output_index}, {"item", fitem}});
-          final_output.push_back(std::move(fitem));
-          assistant_tcs.push_back({{"id", fc.call_id}, {"type", "function"}, {"function", {{"name", fc.name}, {"arguments", fc.args}}}});
+        for (const auto& ref : ordered_items) {
+          if (ref.kind == ItemKind::Reasoning) {
+            auto& ri = reasonings[ref.vec_idx];
+            if (!ri.closed) {
+              ri.closed = true;
+              ri.final_status = item_status(ri.output_index);
+              out += frame("response.output_item.done",
+                           {{"type", "response.output_item.done"}, {"output_index", ri.output_index}, {"item", build_reason_json(ri)}});
+            }
+            final_output.push_back(build_reason_json(ri));
+          } else if (ref.kind == ItemKind::Message) {
+            auto& mi = messages[ref.vec_idx];
+            if (!mi.closed) {
+              mi.closed = true;
+              mi.final_status = item_status(mi.output_index);
+              out += frame("response.output_text.done",
+                           {{"type", "response.output_text.done"},
+                            {"item_id", mi.item_id},
+                            {"output_index", mi.output_index},
+                            {"content_index", 0},
+                            {"text", mi.text}});
+              out += frame("response.output_item.done",
+                           {{"type", "response.output_item.done"}, {"output_index", mi.output_index}, {"item", build_msg_json(mi)}});
+            }
+            final_output.push_back(build_msg_json(mi));
+          } else {
+            auto& fc = fcs[ref.vec_idx];
+            if (!fc.closed) {
+              fc.closed = true;
+              fc.final_status = item_status(fc.output_index);
+              out += frame("response.function_call_arguments.done",
+                           {{"type", "response.function_call_arguments.done"},
+                            {"item_id", fc.item_id},
+                            {"output_index", fc.output_index},
+                            {"arguments", fc.args}});
+              out += frame("response.output_item.done",
+                           {{"type", "response.output_item.done"}, {"output_index", fc.output_index}, {"item", build_fc_json(fc)}});
+            }
+            final_output.push_back(build_fc_json(fc));
+            assistant_tcs.push_back({{"id", fc.call_id}, {"type", "function"}, {"function", {{"name", fc.name}, {"arguments", fc.args}}}});
+          }
         }
         json done_resp = base_response(status.c_str(), final_output);
         done_resp["usage"] = {{"input_tokens", in_tok},
@@ -4545,7 +4701,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     auto st = std::make_shared<RespStreamState>();
     st->resp_id = resp_id;
     st->prev_id = prev_id;
-    st->model = req_model;
+    st->model = active_model;
     st->created_at = created_at;
     st->metadata = std::move(metadata);
     st->store_resp = store_resp;
@@ -4592,21 +4748,29 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       if (dl.contains("reasoning_content") && dl["reasoning_content"].is_string()) {
         const std::string rtxt = dl["reasoning_content"].get<std::string>();
         if (!rtxt.empty()) {
-          if (!st->has_reasoning) {
-            st->has_reasoning = true;
-            st->reasoning_idx = st->next_output_idx++;
-            st->reasoning_id = "rs_" + random_hex(12);
+          if (st->active_kind != 0) {
+            st->close_active(out);
+            RespStreamState::ReasonItem ri;
+            ri.output_index = st->next_output_idx++;
+            ri.item_id = "rs_" + random_hex(12);
+            const size_t vi = st->reasonings.size();
+            st->reasonings.push_back(std::move(ri));
+            st->ordered_items.push_back({RespStreamState::ItemKind::Reasoning, vi});
+            st->active_kind = 0;
+            st->active_vec_idx = vi;
             out += RespStreamState::frame("response.output_item.added",
                                           {{"type", "response.output_item.added"},
-                                           {"output_index", st->reasoning_idx},
-                                           {"item", {{"id", st->reasoning_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
+                                           {"output_index", st->reasonings[vi].output_index},
+                                           {"item", {{"id", st->reasonings[vi].item_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
           }
+          auto& ri = st->reasonings[st->active_vec_idx];
+          ri.text += rtxt;
           st->reasoning_text += rtxt;
-          st->last_active_output_idx = st->reasoning_idx;
+          st->last_active_output_idx = ri.output_index;
           out += RespStreamState::frame("response.reasoning_summary_text.delta",
                                         {{"type", "response.reasoning_summary_text.delta"},
-                                         {"item_id", st->reasoning_id},
-                                         {"output_index", st->reasoning_idx},
+                                         {"item_id", ri.item_id},
+                                         {"output_index", ri.output_index},
                                          {"summary_index", 0},
                                          {"delta", rtxt}});
         }
@@ -4614,21 +4778,29 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       if (dl.contains("content") && dl["content"].is_string()) {
         const std::string txt = dl["content"].get<std::string>();
         if (!txt.empty()) {
-          if (!st->has_message) {
-            st->has_message = true;
-            st->message_idx = st->next_output_idx++;
-            st->message_id = "msg_" + random_hex(12);
+          if (st->active_kind != 1) {
+            st->close_active(out);
+            RespStreamState::MsgItem mi;
+            mi.output_index = st->next_output_idx++;
+            mi.item_id = "msg_" + random_hex(12);
+            const size_t vi = st->messages.size();
+            st->messages.push_back(std::move(mi));
+            st->ordered_items.push_back({RespStreamState::ItemKind::Message, vi});
+            st->active_kind = 1;
+            st->active_vec_idx = vi;
             out += RespStreamState::frame("response.output_item.added",
                                           {{"type", "response.output_item.added"},
-                                           {"output_index", st->message_idx},
-                                           {"item", {{"id", st->message_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
+                                           {"output_index", st->messages[vi].output_index},
+                                           {"item", {{"id", st->messages[vi].item_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
           }
+          auto& mi = st->messages[st->active_vec_idx];
+          mi.text += txt;
           st->output_text += txt;
-          st->last_active_output_idx = st->message_idx;
+          st->last_active_output_idx = mi.output_index;
           out += RespStreamState::frame("response.output_text.delta",
                                         {{"type", "response.output_text.delta"},
-                                         {"item_id", st->message_id},
-                                         {"output_index", st->message_idx},
+                                         {"item_id", mi.item_id},
+                                         {"output_index", mi.output_index},
                                          {"content_index", 0},
                                          {"delta", txt}});
         }
@@ -4637,8 +4809,9 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         for (const auto& tc : dl["tool_calls"]) {
           if (!tc.is_object()) continue;
           const int slot = tc.value("index", 0);
-          auto it = st->fc_by_slot.find(slot);
-          if (it == st->fc_by_slot.end()) {
+          auto it = st->fc_slot_to_vec_idx.find(slot);
+          if (it == st->fc_slot_to_vec_idx.end()) {
+            st->close_active(out);
             RespStreamState::FcItem fc;
             fc.output_index = st->next_output_idx++;
             fc.item_id = "fc_" + random_hex(12);
@@ -4646,29 +4819,38 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             if (tc.contains("function") && tc["function"].is_object()) {
               fc.name = tc["function"].value("name", "");
             }
+            const size_t vi = st->fcs.size();
+            st->fcs.push_back(std::move(fc));
+            st->ordered_items.push_back({RespStreamState::ItemKind::FunctionCall, vi});
+            it = st->fc_slot_to_vec_idx.emplace(slot, vi).first;
+            st->active_kind = 2;
+            st->active_vec_idx = vi;
+            st->active_fc_slot = slot;
+            const auto& fref = st->fcs[vi];
             out += RespStreamState::frame("response.output_item.added",
                                           {{"type", "response.output_item.added"},
-                                           {"output_index", fc.output_index},
+                                           {"output_index", fref.output_index},
                                            {"item",
-                                            {{"id", fc.item_id},
+                                            {{"id", fref.item_id},
                                              {"type", "function_call"},
                                              {"status", "in_progress"},
-                                             {"call_id", fc.call_id},
-                                             {"name", fc.name},
+                                             {"call_id", fref.call_id},
+                                             {"name", fref.name},
                                              {"arguments", ""}}}});
-            it = st->fc_by_slot.emplace(slot, std::move(fc)).first;
-            st->last_active_output_idx = it->second.output_index;
+            st->last_active_output_idx = fref.output_index;
           }
+          auto& fcur = st->fcs[it->second];
+          if (fcur.closed) continue;
           if (tc.contains("function") && tc["function"].is_object() &&
               tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
             const std::string part = tc["function"]["arguments"].get<std::string>();
             if (!part.empty()) {
-              it->second.args += part;
-              st->last_active_output_idx = it->second.output_index;
+              fcur.args += part;
+              st->last_active_output_idx = fcur.output_index;
               out += RespStreamState::frame("response.function_call_arguments.delta",
                                             {{"type", "response.function_call_arguments.delta"},
-                                             {"item_id", it->second.item_id},
-                                             {"output_index", it->second.output_index},
+                                             {"item_id", fcur.item_id},
+                                             {"output_index", fcur.output_index},
                                              {"delta", part}});
             }
           }

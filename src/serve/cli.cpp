@@ -1724,6 +1724,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   Args cur_args = a_serve;
   std::string init_load_error;
   std::string initial_pending_id;
+  std::string initial_reload_id;
   ApiConfig serve_ac;
 
   HttpServer http(nullptr, hc);
@@ -1733,15 +1734,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                              ? a_serve.get("model-id")
                              : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
                                                      : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
+    initial_reload_id = initial_pending_id;
     http.set_loading_state(true, initial_pending_id);
   }
 
   // Live Model Hot-Swap & Router Mode Load (`POST /v1/models/swap` & `POST /v1/models/load`).
   if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
     const auto t0 = std::chrono::steady_clock::now();
-    auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
+    auto swap_err = [](int status, const std::string& msg, const char* type, const char* code = nullptr) -> HttpReply {
+      json err = {{"message", msg}, {"type", type}};
+      if (code) err["code"] = code;
       return HttpReply{status, "application/json",
-                       json{{"error", {{"message", msg}, {"type", type}}}}.dump(-1, ' ', false, json::error_handler_t::replace)};
+                       json{{"error", std::move(err)}}.dump(-1, ' ', false, json::error_handler_t::replace)};
     };
     json j;
     try {
@@ -1757,6 +1761,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     Args next_a = cur_args;
     next_a.opt.erase("model");
     next_a.opt.erase("model-id");
+    bool matched_initial_reload = false;
     if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
       // Trusted `--models-dir` catalog lookup by model ID
       const auto& b = cat_it->second;
@@ -1773,14 +1778,26 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else {
         next_a.opt.erase("mmproj");
       }
+    } else if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
+      // Single-model reload after /v1/models/unload by initial model ID
+      next_a = a_serve;
+      matched_initial_reload = true;
     } else {
+      std::error_code ec;
+      const bool path_exists = fs::exists(utf8_path(new_model), ec);
+      if (!catalog_map.empty() && !path_exists) {
+        return swap_err(404, std::format("The model '{}' does not exist", new_model),
+                        "invalid_request_error", "model_not_found");
+      }
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
       }
     }
-    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
-    else next_a.pos[0] = new_model;
+    if (!matched_initial_reload) {
+      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+      else next_a.pos[0] = new_model;
+    }
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
         return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
@@ -2122,6 +2139,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                     "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
               }
             }
+            initial_reload_id = rt->api->model_id();
             std::fflush(stdout);
             return rt->api.get();
           },

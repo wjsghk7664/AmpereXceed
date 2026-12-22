@@ -38,12 +38,26 @@ bool safe_cancelled(const Sink* s) noexcept {
   }
 }
 
-void safe_on_done(Sink* s, Finish f, const Usage& u, const std::string& err) noexcept {
+  void safe_on_done(Sink* s, Finish f, const Usage& u, const std::string& err) noexcept {
   if (!s) return;
   try {
     s->on_done(f, u, err);
   } catch (...) {
   }
+}
+
+constexpr double kTtftBounds[SchedStats::kTtftBuckets - 1] = {0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0};
+constexpr double kItlBounds[SchedStats::kItlBuckets - 1] = {0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0};
+
+void observe_hist(uint64_t* buckets, size_t n_buckets, const double* bounds, double& sum_s, uint64_t& count,
+                  double val_s, uint64_t mult = 1) {
+  if (!std::isfinite(val_s) || val_s < 0.0 || mult == 0) return;
+  sum_s += val_s * static_cast<double>(mult);
+  count += mult;
+  for (size_t i = 0; i + 1 < n_buckets; ++i) {
+    if (val_s <= bounds[i]) buckets[i] += mult;
+  }
+  buckets[n_buckets - 1] += mult;
 }
 }  // namespace
 
@@ -89,7 +103,8 @@ struct Scheduler::Req {
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
   bool used_async_delivery = false;         // v0.5.0 M4: on_tokens dispatched via delivery_th_
   Usage u;
-  Clock::time_point t_submit, t_admit;
+  Clock::time_point t_submit, t_admit, last_tok_ts;
+  bool has_last_tok_ts = false;
 };
 
 struct Scheduler::Cached {
@@ -385,8 +400,71 @@ bool Scheduler::cancel(uint64_t id) {
   }
   std::lock_guard lk(mu_);
   cancel_ids_.push_back(id);
+  pending_cancel_ids_.insert(id);
   cv_.notify_all();
   return true;
+}
+
+bool Scheduler::embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err,
+                            int* http_status_out) {
+  auto req = std::make_shared<EmbedReq>();
+  req->tokens = tokens;
+  if (th_.joinable()) {
+    std::unique_lock lk(mu_);
+    if (stop_) {
+      err = "server shutting down";
+      if (http_status_out) *http_status_out = 503;
+      return false;
+    }
+    embed_reqs_.push_back(req);
+    cv_.notify_one();
+    embed_cv_.wait(lk, [&] { return req->done || stop_; });
+    if (!req->done) {
+      err = "server shutting down";
+      if (http_status_out) *http_status_out = 503;
+      return false;
+    }
+    if (http_status_out) *http_status_out = req->http_status;
+    err = std::move(req->err);
+    if (req->ok) out = std::move(req->out);
+    return req->ok;
+  }
+  err = "scheduler not running";
+  if (http_status_out) *http_status_out = 503;
+  return false;
+}
+
+bool Scheduler::embed(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err,
+                      int* http_status_out) {
+  if (peer_replicas_.empty()) return embed_local(tokens, out, err, http_status_out);
+  const size_t n = 1 + peer_replicas_.size();
+  const uint64_t rr = rr_seq_.fetch_add(1, std::memory_order_relaxed);
+  auto is_faulted = [&](size_t idx) -> bool {
+    if (idx == 0) {
+      std::lock_guard lk(stat_mu_);
+      return backend_faulted_;
+    }
+    return peer_replicas_[idx - 1]->backend_faulted();
+  };
+  auto load_of = [&](size_t idx) -> int {
+    return idx == 0 ? inflight_.load(std::memory_order_relaxed)
+                    : peer_replicas_[idx - 1]->inflight_.load(std::memory_order_relaxed);
+  };
+  size_t best = rr % n;
+  bool best_faulted = is_faulted(best);
+  int best_load = load_of(best);
+  for (size_t step = 1; step < n; ++step) {
+    const size_t idx = (rr + step) % n;
+    const bool flt = is_faulted(idx);
+    const int load = load_of(idx);
+    if ((best_faulted && !flt) || (flt == best_faulted && load < best_load)) {
+      best = idx;
+      best_faulted = flt;
+      best_load = load;
+    }
+  }
+  if (best == 0) return embed_local(tokens, out, err, http_status_out);
+  return peer_replicas_[best - 1]->embed_local(tokens, out, err, http_status_out);
 }
 
 void Scheduler::request_sleep() {
@@ -457,6 +535,12 @@ SchedStats Scheduler::stats() const {
     out.radix_nodes += ps.radix_nodes;
     out.radix_l2_nodes += ps.radix_l2_nodes;
     out.radix_l3_nodes += ps.radix_l3_nodes;
+    for (size_t b = 0; b < SchedStats::kTtftBuckets; ++b) out.ttft_bucket[b] += ps.ttft_bucket[b];
+    out.ttft_sum_s += ps.ttft_sum_s;
+    out.ttft_count += ps.ttft_count;
+    for (size_t b = 0; b < SchedStats::kItlBuckets; ++b) out.itl_bucket[b] += ps.itl_bucket[b];
+    out.itl_sum_s += ps.itl_sum_s;
+    out.itl_count += ps.itl_count;
   }
   return out;
 }
@@ -522,6 +606,50 @@ std::string Scheduler::status_json() const {
   }
 }
 
+std::string Scheduler::slots_json(const std::string& model_id) const {
+  auto collect = [&](const Scheduler& sc, int replica_idx, int slot_offset, nlohmann::json& arr) {
+    std::vector<SlotSnap> snaps;
+    {
+      std::lock_guard lk(sc.stat_mu_);
+      snaps = sc.slots_snap_;
+    }
+    const int max_s = std::max(1, sc.b_.info().max_slots);
+    const int n_ctx = sc.b_.info().max_context;
+    if (snaps.empty()) {
+      snaps.resize(static_cast<size_t>(max_s));
+      for (int i = 0; i < max_s; ++i) {
+        snaps[static_cast<size_t>(i)].id = i;
+        snaps[static_cast<size_t>(i)].n_ctx = n_ctx;
+      }
+    }
+    for (const auto& sn : snaps) {
+      nlohmann::json item = {
+          {"id", slot_offset + sn.id},
+          {"replica", replica_idx},
+          {"state", sn.state},
+          {"is_processing", sn.is_processing},
+          {"id_task", sn.id_task},
+          {"n_ctx", sn.n_ctx > 0 ? sn.n_ctx : n_ctx},
+          {"n_prompt", sn.n_prompt},
+          {"n_fed", sn.n_fed},
+          {"n_decoded", sn.n_decoded},
+          {"kv_used", sn.kv_used},
+          {"parked", sn.parked},
+      };
+      if (!model_id.empty()) item["model"] = model_id;
+      arr.push_back(std::move(item));
+    }
+  };
+  nlohmann::json arr = nlohmann::json::array();
+  collect(*this, 0, 0, arr);
+  int off = std::max(1, b_.info().max_slots);
+  for (size_t r = 0; r < peer_replicas_.size(); ++r) {
+    collect(*peer_replicas_[r], static_cast<int>(r + 1), off, arr);
+    off += std::max(1, peer_replicas_[r]->b_.info().max_slots);
+  }
+  return arr.dump();
+}
+
 bool Scheduler::backend_faulted() const {
   bool self_fault = false;
   {
@@ -567,6 +695,7 @@ void Scheduler::loop() {
   for (;;) {
     std::vector<uint64_t> cancels;
     std::deque<std::shared_ptr<LoraScaleReq>> pending_lora;
+    std::deque<std::shared_ptr<EmbedReq>> pending_embed;
     bool sleep_req = false, wake_req = false;
     bool admit_paused = false;
     uint64_t snap_next_id = 0;
@@ -581,6 +710,9 @@ void Scheduler::loop() {
       cancels.swap(cancel_ids_);
       pending_lora.swap(lora_reqs_);
       admit_paused = lora_pause_admit_.load(std::memory_order_acquire);
+      if (!admit_paused) {
+        pending_embed.swap(embed_reqs_);
+      }
       std::swap(sleep_req, want_sleep_);
       if (!admit_paused) {
         std::swap(wake_req, want_wake_);
@@ -601,13 +733,119 @@ void Scheduler::loop() {
       }
       lora_cv_.notify_all();
     }
+    if (!pending_embed.empty()) {
+      std::deque<std::shared_ptr<EmbedReq>> deferred_embed;
+      std::vector<std::shared_ptr<EmbedReq>> completed_embed;
+      completed_embed.reserve(pending_embed.size());
+      const int max_s = std::max(1, b_.info().max_slots);
+      for (size_t ei = 0; ei < pending_embed.size(); ++ei) {
+        auto& er = pending_embed[ei];
+        if (backend_faulted_) {
+          er->ok = false;
+          er->http_status = 503;
+          er->err = backend_fault_message();
+          completed_embed.push_back(std::move(er));
+          continue;
+        }
+        if (b_.sleeping()) {
+          try {
+            b_.wake();
+          } catch (const std::exception& e) {
+            latch_if_device_fault(e);
+            er->ok = false;
+            er->http_status = 503;
+            er->err = e.what();
+            completed_embed.push_back(std::move(er));
+            continue;
+          }
+        }
+        if (static_cast<int>(active_.size()) >= max_s) {
+          deferred_embed.push_back(std::move(er));
+          continue;
+        }
+        if (any_lane_busy()) {
+          drain_lanes();
+          std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+        }
+        if (!backend_faulted_ && b_.has_inflight_overlap()) {
+          try {
+            b_.abort_inflight_overlap();
+          } catch (const std::exception& e) {
+            latch_if_device_fault(e);
+          }
+        }
+        if (backend_faulted_) {
+          er->ok = false;
+          er->http_status = 503;
+          er->err = backend_fault_message();
+          completed_embed.push_back(std::move(er));
+          continue;
+        }
+        // Evict one parked slot if all backend slots are currently occupied by active + parked slots.
+        const int probe_s = take_slot();
+        if (probe_s >= 0) {
+          try {
+            b_.close(probe_s);
+          } catch (const std::exception& e) {
+            latch_if_device_fault(e);
+          }
+        }
+        if (backend_faulted_) {
+          er->ok = false;
+          er->http_status = 503;
+          er->err = backend_fault_message();
+          completed_embed.push_back(std::move(er));
+          continue;
+        }
+        if (probe_s < 0) {
+          deferred_embed.push_back(std::move(er));
+          continue;
+        }
+        try {
+          const bool supported = b_.embed(er->tokens, er->out);
+          if (supported) {
+            er->ok = true;
+            er->http_status = 200;
+          } else {
+            er->ok = false;
+            er->http_status = 501;
+            er->err = "embeddings endpoint is not supported by the active backend";
+          }
+        } catch (const RequestError& re) {
+          er->ok = false;
+          er->http_status = re.http_status > 0 ? re.http_status : 400;
+          er->err = re.what();
+        } catch (const DeviceFaultError& de) {
+          latch_fault(de.what());
+          er->ok = false;
+          er->http_status = 503;
+          er->err = de.what();
+        } catch (const std::exception& e) {
+          er->ok = false;
+          er->http_status = 500;
+          er->err = e.what();
+        }
+        completed_embed.push_back(std::move(er));
+      }
+      if (!completed_embed.empty()) idle_since = Clock::now();
+      {
+        std::lock_guard lk(mu_);
+        for (auto& ce : completed_embed) ce->done = true;
+        for (auto it = deferred_embed.rbegin(); it != deferred_embed.rend(); ++it) {
+          embed_reqs_.push_front(std::move(*it));
+        }
+      }
+      embed_cv_.notify_all();
+    }
     if (sleep_req) sleep_pending_ = true;
     if (wake_req) sleep_pending_ = false;
     for (uint64_t id : cancels) {
+      bool matched = false;
       for (auto& r : queue_)
-        if (r->id == id) finish(*r, Finish::Cancel);
+        if (r->id == id) { matched = true; finish(*r, Finish::Cancel); }
       for (auto& r : active_)
         if (r->id == id && r->state != Req::State::Done) {
+          matched = true;
           if (r->lane >= 0 || any_lane_busy()) r->cancel_pending = true;  // Async lane in flight: end once lanes drain
           else {
             if (!backend_faulted_ && b_.has_inflight_overlap()) {
@@ -620,6 +858,10 @@ void Scheduler::loop() {
             finish(*r, Finish::Cancel);
           }
         }
+      if (!matched) {
+        std::lock_guard lk(mu_);
+        pending_cancel_ids_.erase(id);
+      }
     }
     std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
     std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
@@ -882,6 +1124,36 @@ void Scheduler::loop() {
             .key("radix_l3_nodes").value(st_.radix_l3_nodes)
             .end_object();
         status_ = j.str();
+        const int max_s = std::max(1, b_.info().max_slots);
+        const int n_ctx = b_.info().max_context;
+        slots_snap_.assign(static_cast<size_t>(max_s), SlotSnap{});
+        for (int si = 0; si < max_s; ++si) {
+          slots_snap_[static_cast<size_t>(si)].id = si;
+          slots_snap_[static_cast<size_t>(si)].n_ctx = n_ctx;
+        }
+        for (const auto& e : cache_) {
+          if (e.slot >= 0 && e.slot < max_s) {
+            auto& sn = slots_snap_[static_cast<size_t>(e.slot)];
+            sn.state = "parked";
+            sn.is_processing = false;
+            sn.id_task = -1;
+            sn.kv_used = static_cast<int>(e.tokens.size());
+            sn.parked = true;
+          }
+        }
+        for (const auto& r : active_) {
+          if (r->slot >= 0 && r->slot < max_s) {
+            auto& sn = slots_snap_[static_cast<size_t>(r->slot)];
+            sn.state = (r->state == Req::State::Prefill) ? "prefill" : "decode";
+            sn.is_processing = true;
+            sn.id_task = static_cast<int64_t>(replica_tag_ | (r->id & 0x0000FFFFFFFFFFFFull));
+            sn.n_prompt = static_cast<int>(r->g.prompt.size());
+            sn.n_fed = static_cast<int>(r->fed);
+            sn.n_decoded = r->generated;
+            sn.kv_used = static_cast<int>(r->hist.size());
+            sn.parked = false;
+          }
+        }
       }
     }
     if (!worked) {
@@ -889,7 +1161,8 @@ void Scheduler::loop() {
       cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
         const bool paused = lora_pause_admit_.load(std::memory_order_acquire);
         return stop_ || !inbox_.empty() || (!queue_.empty() && !paused) ||
-               !cancel_ids_.empty() || !lora_reqs_.empty() || want_sleep_ || (want_wake_ && !paused);
+               !cancel_ids_.empty() || !lora_reqs_.empty() || (!embed_reqs_.empty() && !paused) ||
+               want_sleep_ || (want_wake_ && !paused);
       });
     }
   }
@@ -900,8 +1173,17 @@ void Scheduler::loop() {
       lr->done = true;
     }
     lora_reqs_.clear();
+    for (auto& er : embed_reqs_) {
+      er->ok = false;
+      er->http_status = 503;
+      er->err = "server shutting down";
+      er->done = true;
+    }
+    embed_reqs_.clear();
+    pending_cancel_ids_.clear();
   }
   lora_cv_.notify_all();
+  embed_cv_.notify_all();
   drain_lanes_quietly();
   for (auto& r : queue_) finish(*r, Finish::Cancel);
   for (auto& r : active_)
@@ -2010,6 +2292,8 @@ void Scheduler::admit() {
     }
     return res_p;
   };
+  int hol_skips = 0;
+  constexpr int kMaxHolSkips = 8;
   for (size_t qi = 0; qi < queue_.size() && static_cast<int>(active_.size()) < c_.max_active;) {
     Req& r = *queue_[qi];
     if (safe_cancelled(r.g.sink.get())) {
@@ -2054,6 +2338,11 @@ void Scheduler::admit() {
         if (free_pages >= 0 && free_pages < total_need_pages) {
           if (!active_.empty()) {
             admit_blocked_ = true;
+            if (hol_skips < kMaxHolSkips && ms_between(r.t_submit, now) < 5000.0) {
+              ++hol_skips;
+              ++qi;
+              continue;
+            }
             break;  // active requests hold KV pages: keep queued requests waiting
           }
           finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
@@ -2156,7 +2445,15 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
     return;
   }
   r.state = Req::State::Decode;
-  r.u.ttft_ms = ms_between(r.t_submit, Clock::now());
+  const auto t_first = Clock::now();
+  r.u.ttft_ms = ms_between(r.t_submit, t_first);
+  r.last_tok_ts = t_first;
+  r.has_last_tok_ts = true;
+  {
+    std::lock_guard lk(stat_mu_);
+    observe_hist(st_.ttft_bucket, SchedStats::kTtftBuckets, kTtftBounds, st_.ttft_sum_s, st_.ttft_count,
+                 r.u.ttft_ms / 1000.0, 1);
+  }
   deliver(r, {t}, first_lp.empty() ? nullptr : &first_lp);
 }
 
@@ -2283,6 +2580,17 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
   }
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
+  if (r.has_last_tok_ts && r.generated > 1 && !toks.empty()) {
+    const auto now_tok = Clock::now();
+    const uint64_t n_itl = static_cast<uint64_t>(std::min<size_t>(toks.size(), static_cast<size_t>(r.generated - 1)));
+    const double dt_s = ms_between(r.last_tok_ts, now_tok) / 1000.0;
+    r.last_tok_ts = now_tok;
+    if (n_itl > 0 && dt_s >= 0.0) {
+      std::lock_guard lk(stat_mu_);
+      observe_hist(st_.itl_bucket, SchedStats::kItlBuckets, kItlBounds, st_.itl_sum_s, st_.itl_count,
+                   dt_s / static_cast<double>(n_itl), n_itl);
+    }
+  }
   if (!keep.empty() && r.g.sink) {
     if (async_overlap_on_ && r.g.sink->supports_async_delivery()) {
       r.used_async_delivery = true;
@@ -2319,6 +2627,10 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
 
 void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status) {
   if (r.state == Req::State::Done) return;
+  {
+    std::lock_guard lk(mu_);
+    pending_cancel_ids_.erase(r.id);
+  }
   const bool was_queued = (r.state == Req::State::Queued);
   r.state = Req::State::Done;
   if (was_queued) queued_count_.fetch_sub(1, std::memory_order_relaxed);
@@ -2550,6 +2862,15 @@ bool Scheduler::tick() {
         }
       }
       if (cap > 0) chunk = std::min(chunk, static_cast<size_t>(cap));
+      else if (!any_decoder && !b_.info().exact_prompt_reuse_only) {
+        static const int first_pf_cap = [] {
+          const char* e = std::getenv("VX_FIRST_PREFILL_CHUNK");
+          return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+        }();
+        if (first_pf_cap > 0 && chunk > static_cast<size_t>(first_pf_cap)) {
+          chunk = static_cast<size_t>(first_pf_cap);
+        }
+      }
       if (radix_on_ && chunk < segment) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
         const size_t aligned_end = ((r.fed + chunk) / pt) * pt;
@@ -2623,9 +2944,20 @@ bool Scheduler::tick() {
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
+      items[0].cancel_fn = [this, rid = r.id, sink = r.g.sink]() -> bool {
+        if (safe_cancelled(sink.get())) return true;
+        std::lock_guard lk(mu_);
+        return stop_ || pending_cancel_ids_.count(rid) > 0;
+      };
       ws_lent_idle_ = false;
       const auto t0 = Clock::now();
       b_.prefill(items);
+      if (items[0].cancel_fn && items[0].cancel_fn()) {
+        finish(r, Finish::Cancel);
+        tick_prefill_id_ = 0;
+        std::erase_if(active_, [](const auto& a) { return a->state == Req::State::Done; });
+        return true;
+      }
       const double us = 1000.0 * ms_between(t0, Clock::now());
       r.hist.insert(r.hist.end(), items[0].tokens.begin(), items[0].tokens.end());
       r.fed += chunk;
@@ -3297,6 +3629,44 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
     }
     return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
   }
+  if (req.op == LoraOp::LoadAdapter || req.op == LoraOp::UnloadAdapter) {
+    // Drop parked slots & cached prefixes BEFORE hot-reloading engine weights/LoRA adapters.
+    while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+    if (!backend_faulted_) clear_radix_cache();
+    if (backend_faulted_) return LoraScaleStatus::Faulted;
+    bool ok = false;
+    try {
+      ok = (req.op == LoraOp::LoadAdapter)
+               ? b_.load_lora_adapter(req.path_or_key, req.scale, req.err)
+               : b_.unload_lora_adapter(req.path_or_key, req.err);
+    } catch (const DeviceFaultError& de) {
+      latch_fault(de.what());
+      req.err = de.what();
+      return LoraScaleStatus::Faulted;
+    } catch (const std::exception& e) {
+      req.err = e.what();
+      return LoraScaleStatus::Invalid;
+    }
+    if (!ok) {
+      if (backend_faulted_) return LoraScaleStatus::Faulted;
+      return (req.err == "not_found") ? LoraScaleStatus::NotFound : LoraScaleStatus::Invalid;
+    }
+    try {
+      const std::string refreshed_json = b_.lora_json();
+      auto refreshed_ads = b_.lora_adapters_state();
+      if (!req.defer_publish) {
+        std::lock_guard slk(stat_mu_);
+        lora_json_ = refreshed_json;
+        lora_adapters_ = std::move(refreshed_ads);
+      }
+      if (!backend_faulted_ && radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      req.err = e.what();
+      return LoraScaleStatus::Faulted;
+    }
+    return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
+  }
   // ApplyBatch: record original scales BEFORE each mutation attempt so even a post-mutation exception rolls back the failing item itself.
   std::vector<LoraAdapterState> before_ads;
   try {
@@ -3594,6 +3964,121 @@ LoraScaleStatus Scheduler::set_lora_scale_status(const std::string& name_or_idx,
 
 bool Scheduler::set_lora_scale(const std::string& name_or_idx, float scale) {
   return set_lora_scale_status(name_or_idx, scale) == LoraScaleStatus::Ok;
+}
+
+LoraScaleStatus Scheduler::load_lora_adapter(const std::string& path, float scale, std::string& err) {
+  std::lock_guard batch_lk(lora_batch_mu_);
+  std::vector<Scheduler*> all_reps;
+  all_reps.reserve(1 + peer_replicas_.size());
+  all_reps.push_back(this);
+  for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+
+  struct AdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
+      for (Scheduler* s : reps) {
+        std::lock_guard lk(s->mu_);
+        s->lora_pause_admit_.store(true, std::memory_order_release);
+      }
+    }
+    ~AdmitPauseGuard() {
+      for (Scheduler* s : reps) {
+        {
+          std::lock_guard lk(s->mu_);
+          s->lora_pause_admit_.store(false, std::memory_order_release);
+        }
+        s->cv_.notify_all();
+      }
+    }
+  } pause_guard(all_reps);
+
+  for (Scheduler* s : all_reps) {
+    auto qreq = std::make_shared<LoraScaleReq>();
+    qreq->op = LoraOp::QuiesceCheck;
+    const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
+    if (qst != LoraScaleStatus::Ok) return qst;
+  }
+
+  const bool multi_rep = all_reps.size() > 1;
+  for (size_t i = 0; i < all_reps.size(); ++i) {
+    auto lreq = std::make_shared<LoraScaleReq>();
+    lreq->op = LoraOp::LoadAdapter;
+    lreq->path_or_key = path;
+    lreq->scale = scale;
+    lreq->defer_publish = (multi_rep && i == 0);
+    const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(lreq);
+    if (st != LoraScaleStatus::Ok) {
+      err = lreq->err;
+      for (size_t j = 0; j < i; ++j) {
+        auto ureq = std::make_shared<LoraScaleReq>();
+        ureq->op = LoraOp::UnloadAdapter;
+        ureq->path_or_key = path;
+        (void)all_reps[j]->submit_lora_op_local(ureq);
+      }
+      return st;
+    }
+  }
+  if (multi_rep) {
+    auto preq = std::make_shared<LoraScaleReq>();
+    preq->op = LoraOp::PublishState;
+    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
+    if (pst != LoraScaleStatus::Ok) return LoraScaleStatus::Faulted;
+  }
+  return LoraScaleStatus::Ok;
+}
+
+LoraScaleStatus Scheduler::unload_lora_adapter(const std::string& name_or_idx, std::string& err) {
+  std::lock_guard batch_lk(lora_batch_mu_);
+  std::vector<Scheduler*> all_reps;
+  all_reps.reserve(1 + peer_replicas_.size());
+  all_reps.push_back(this);
+  for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+
+  struct AdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
+      for (Scheduler* s : reps) {
+        std::lock_guard lk(s->mu_);
+        s->lora_pause_admit_.store(true, std::memory_order_release);
+      }
+    }
+    ~AdmitPauseGuard() {
+      for (Scheduler* s : reps) {
+        {
+          std::lock_guard lk(s->mu_);
+          s->lora_pause_admit_.store(false, std::memory_order_release);
+        }
+        s->cv_.notify_all();
+      }
+    }
+  } pause_guard(all_reps);
+
+  for (Scheduler* s : all_reps) {
+    auto qreq = std::make_shared<LoraScaleReq>();
+    qreq->op = LoraOp::QuiesceCheck;
+    const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
+    if (qst != LoraScaleStatus::Ok) return qst;
+  }
+
+  const bool multi_rep = all_reps.size() > 1;
+  for (size_t i = 0; i < all_reps.size(); ++i) {
+    auto ureq = std::make_shared<LoraScaleReq>();
+    ureq->op = LoraOp::UnloadAdapter;
+    ureq->path_or_key = name_or_idx;
+    ureq->defer_publish = (multi_rep && i == 0);
+    const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(ureq);
+    if (st != LoraScaleStatus::Ok) {
+      err = ureq->err;
+      return st;
+    }
+  }
+  if (multi_rep) {
+    auto preq = std::make_shared<LoraScaleReq>();
+    preq->op = LoraOp::PublishState;
+    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
+    if (pst != LoraScaleStatus::Ok) return LoraScaleStatus::Faulted;
+  }
+  return LoraScaleStatus::Ok;
 }
 
 // Async-lane decision per N bucket: one window for stagger_probe_windows windows, then two lanes for as many per lane; the

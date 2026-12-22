@@ -2391,6 +2391,7 @@ class GpuBackend final : public Backend {
     bool ran_s4 = false;
     for (auto& it : items) {
       if (it.tokens.empty()) continue;
+      if (it.cancel_fn && it.cancel_fn()) break;
       try {
         spec::PrefillRoute route;
         switch (it.path) {
@@ -3429,6 +3430,188 @@ class GpuBackend final : public Backend {
       throw DeviceFaultError(-1, "serve: failed to refresh LoRA adapter state after GPU update");
     }
     return true;
+  }
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    require_awake();
+    if (tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > info_.max_context) {
+      fail_request(-1, "serve: embed input of {} tokens exceeds context ({})", tokens.size(), info_.max_context);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= info_.n_vocab) {
+        fail_request(-1, "serve: embed token {} at index {} outside active vocabulary ({})",
+                     tokens[i], i, info_.n_vocab);
+      }
+    }
+    const int sl = open();
+    if (sl < 0) fail_resource(-1, "serve: no free slot for embedding extraction");
+    struct SlotGuard {
+      GpuBackend* self;
+      int slot;
+      ~SlotGuard() {
+        try {
+          self->close(slot);
+        } catch (...) {
+        }
+      }
+    } sg{this, sl};
+    if (tokens.size() > 1) {
+      std::vector<PrefillItem> items(1);
+      items[0].slot = sl;
+      items[0].tokens.assign(tokens.begin(), tokens.end() - 1);
+      items[0].want_logits = false;
+      items[0].prompt_tokens = tokens.size();
+      prefill(items);
+    }
+    std::vector<float> hid;
+    (void)se_->step_certain(sl, tokens.back(), &hid);
+    if (hid.empty()) return false;
+    double n2 = 0.0;
+    for (float v : hid) n2 += static_cast<double>(v) * static_cast<double>(v);
+    const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+    out.resize(hid.size());
+    for (size_t i = 0; i < hid.size(); ++i) out[i] = hid[i] * inv;
+    return true;
+  }
+  bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
+      err = "invalid LoRA adapter path or scale";
+      return false;
+    }
+    lora::LoraSet probe;
+    try {
+      probe.load(lora::LoraSpec{path, scale});
+    } catch (const std::exception& e) {
+      err = e.what();
+      return false;
+    }
+    if (probe.adapters().empty()) {
+      err = "LoRA file contained no adapters";
+      return false;
+    }
+    const lora::AdapterInfo new_ad = probe.adapters().front();
+    std::vector<lora::AdapterInfo> old_snap;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      for (const auto& ad : lora_snapshot_) {
+        if (ad.name == new_ad.name || (!ad.path.empty() && ad.path == path)) {
+          err = std::format("LoRA adapter '{}' is already loaded", ad.name);
+          return false;
+        }
+      }
+      old_snap = lora_snapshot_;
+    }
+    const auto old_specs = cfg_.lora_specs;
+    const auto old_opts = opts_;
+    const bool was_sleeping = sleeping_.load(std::memory_order_acquire) || !se_;
+
+    auto rebuild_specs = [&](const std::vector<lora::AdapterInfo>& snap) {
+      cfg_.lora_specs.clear();
+      std::string csv;
+      for (const auto& ad : snap) {
+        const std::string sp = std::format("{}:{:.6g}", ad.path, ad.scale);
+        cfg_.lora_specs.push_back(sp);
+        if (!csv.empty()) csv += ",";
+        csv += sp;
+      }
+      if (csv.empty()) opts_.erase("lora");
+      else opts_["lora"] = csv;
+    };
+
+    std::vector<lora::AdapterInfo> next_snap = old_snap;
+    next_snap.push_back(new_ad);
+    rebuild_specs(next_snap);
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_snap;
+    }
+    if (was_sleeping) return true;
+
+    try {
+      sleep();
+      wake();
+      return true;
+    } catch (const std::exception& e) {
+      err = e.what();
+      cfg_.lora_specs = old_specs;
+      opts_ = old_opts;
+      {
+        std::lock_guard lk(lora_state_mu_);
+        lora_snapshot_ = old_snap;
+      }
+      try {
+        wake();
+      } catch (const std::exception& re) {
+        throw DeviceFaultError(-1, std::format("serve: LoRA hot-load rollback failed: {}", re.what()));
+      }
+      return false;
+    }
+  }
+  bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    std::vector<lora::AdapterInfo> old_snap;
+    size_t target = std::numeric_limits<size_t>::max();
+    {
+      std::lock_guard lk(lora_state_mu_);
+      old_snap = lora_snapshot_;
+      char* end = nullptr;
+      const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+          static_cast<size_t>(idx) < old_snap.size()) {
+        target = static_cast<size_t>(idx);
+      } else {
+        for (size_t i = 0; i < old_snap.size(); ++i) {
+          if (old_snap[i].name == name_or_idx || old_snap[i].path == name_or_idx) {
+            target = i;
+            break;
+          }
+        }
+      }
+    }
+    if (target >= old_snap.size()) {
+      err = "not_found";
+      return false;
+    }
+    const auto old_specs = cfg_.lora_specs;
+    const auto old_opts = opts_;
+    const bool was_sleeping = sleeping_.load(std::memory_order_acquire) || !se_;
+
+    std::vector<lora::AdapterInfo> next_snap = old_snap;
+    next_snap.erase(next_snap.begin() + static_cast<std::ptrdiff_t>(target));
+    cfg_.lora_specs.clear();
+    std::string csv;
+    for (const auto& ad : next_snap) {
+      const std::string sp = std::format("{}:{:.6g}", ad.path, ad.scale);
+      cfg_.lora_specs.push_back(sp);
+      if (!csv.empty()) csv += ",";
+      csv += sp;
+    }
+    if (csv.empty()) opts_.erase("lora");
+    else opts_["lora"] = csv;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_snap;
+    }
+    if (was_sleeping) return true;
+
+    try {
+      sleep();
+      wake();
+      return true;
+    } catch (const std::exception& e) {
+      err = e.what();
+      cfg_.lora_specs = old_specs;
+      opts_ = old_opts;
+      {
+        std::lock_guard lk(lora_state_mu_);
+        lora_snapshot_ = old_snap;
+      }
+      try {
+        wake();
+      } catch (const std::exception& re) {
+        throw DeviceFaultError(-1, std::format("serve: LoRA hot-unload rollback failed: {}", re.what()));
+      }
+      return false;
+    }
   }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);

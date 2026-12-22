@@ -8629,7 +8629,8 @@ int main(int argc, char** argv) {
           catch (const std::exception&) { threw = true; }
           check(threw, msg);
         };
-        expect_g4_reject({{"mmproj", "mm.gguf"}}, "PASS 61: gemma4 rejects --mmproj");
+        const auto c_mm = vx::gemma4::parse_gemma4_config({{"mmproj", "mm.gguf"}, {"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
+        check(c_mm.kv_ram, "PASS 61: gemma4 accepts --mmproj and --kv-ram");
         expect_g4_reject({{"lora", "l.gguf"}}, "PASS 61: gemma4 rejects --lora");
         expect_g4_reject({{"lang-guard", "auto"}}, "PASS 61: gemma4 rejects --lang-guard");
         expect_g4_reject({{"ko-en-penalty", "on"}}, "PASS 61: gemma4 rejects --ko-en-penalty");

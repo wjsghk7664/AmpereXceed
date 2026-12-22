@@ -164,6 +164,10 @@ void launch_g4_unpack_bf16(const uint16_t* src_bf16, int64_t n, float* dst_f32, 
 // ---- Helper: Fill repeated mask token embedding into rows [1..q_len-1] ----
 void launch_g4_fill_rows(const float* row_vec, int n_rows, int D, float* dst, cudaStream_t s);
 
+// ---- Helper: Stream-ordered GPU fill for contiguous (slot, pos) metadata (eliminates async H2D pinned races) ----
+void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int32_t start_pos, int n,
+                             cudaStream_t s, int32_t* d_tok0_opt = nullptr, int32_t tok0 = 0);
+
 // ---- Helper: Copy specific KV slot/range for snapshot/restore ----
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s);
 

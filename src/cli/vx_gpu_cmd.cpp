@@ -42,6 +42,7 @@
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
@@ -701,6 +702,8 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
       c.kv_mode = km;
     }
+    c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
+    if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string dis = get(o, "disable", "");
     if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
     if (c.sel.mode != kern::Mode::Default && !c.sel.lossless_preset && dis != "none" && !c.sel.has_disable("*/dense2", false)) {

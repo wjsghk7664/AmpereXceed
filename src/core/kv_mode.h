@@ -20,6 +20,14 @@ enum class KvMode : uint8_t {
   K8V4 = 6,    // Asymmetric: K int8 (1 B + fp16 scale/64) + V NVFP4 (0.5 B + E4M3 scale/16): 6.38 bpw (-60% VRAM vs F16, opt-in kv_k8v4)
 };
 
+// Tri-state host-RAM KV offloading / overflow policy (--kv-ram / VX_KV_RAM).
+// CLI --kv-ram=0 (ForceOff) overrides VX_KV_RAM=1; CLI --kv-ram / --kv-ram=1 (ForceOn) overrides VX_KV_RAM=0.
+enum class KvRamPolicy : uint8_t {
+  Auto = 0,      // Automatic spill/overflow when VRAM is tight (or VX_KV_RAM env if unset on CLI)
+  ForceOn = 1,   // Explicitly requested RAM KV placement / overflow
+  ForceOff = 2,  // Explicitly disabled RAM KV placement / overflow (strict VRAM-only)
+};
+
 inline constexpr KvMode kDefaultKvMode =
 #if defined(VX_KV_Q4)
     KvMode::Q4;

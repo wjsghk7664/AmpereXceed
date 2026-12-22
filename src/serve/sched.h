@@ -209,6 +209,17 @@ class Scheduler {
   bool embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err, int* http_status_out);
   LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
   LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
+  struct LoraAdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit LoraAdmitPauseGuard(std::vector<Scheduler*>& r);
+    ~LoraAdmitPauseGuard();
+    LoraAdmitPauseGuard(const LoraAdmitPauseGuard&) = delete;
+    LoraAdmitPauseGuard& operator=(const LoraAdmitPauseGuard&) = delete;
+  };
+  std::vector<Scheduler*> collect_replicas();
+  LoraScaleStatus quiesce_replicas_locked(const std::vector<Scheduler*>& reps);
+  LoraScaleStatus publish_primary_lora_locked(const std::vector<Scheduler*>& reps);
+  bool rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target, bool defer_publish);
   void latch_fault(const std::string& msg);
   bool has_active_requests() const;
   bool any_replica_faulted() const;

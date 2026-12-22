@@ -474,6 +474,10 @@ struct Gemma4Engine::Impl {
     uint32_t* d_mask_words = nullptr;
     mistral5::kern::M5PenaltyDesc* d_pen_descs = nullptr;
     uint16_t* d_taps_bf16 = nullptr;
+    // Per-rank completion events guarding host-pinned AllReduce double-buffers & P2P broadcast reads.
+    cudaEvent_t ar_h2d_done[2] = {nullptr, nullptr};
+    bool ar_h2d_pending[2] = {false, false};
+    cudaEvent_t p2p_bcast_done = nullptr;
   };
 
   struct SlotSnapshot {
@@ -521,9 +525,10 @@ struct Gemma4Engine::Impl {
   size_t verify_taps_pin_cap = 0;
   std::vector<VerifyTapSlot> verify_tap_slots;  // [max_requests]: per-slot batched verify tap metadata!
 
-  // P2P / Pinned Host staging buffers for AllReduce & CPU hybrid offload
+  // P2P / Double-buffered Pinned Host staging buffers for AllReduce & CPU hybrid offload
   bool p2p_enabled = false;
-  float* h_ar_pin = nullptr;
+  float* h_ar_pin[2] = {nullptr, nullptr};
+  int ar_buf_idx = 0;
   float* h_ar_tmp_pin = nullptr;
   size_t ar_pin_cap = 0;
   std::vector<float> h_e_in_cpu;
@@ -583,12 +588,27 @@ struct Gemma4Engine::Impl {
     }
   }
 
+  void wait_ar_h2d(int buf) {
+    for (int rk = 0; rk < world; ++rk) {
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      if (rc.ar_h2d_pending[buf] && rc.ar_h2d_done[buf]) {
+        G4_CK(cudaEventSynchronize(rc.ar_h2d_done[buf]));
+        rc.ar_h2d_pending[buf] = false;
+      }
+    }
+  }
+
   void ensure_ar_pin(size_t count) {
     if (count <= ar_pin_cap) return;
-    if (h_ar_pin) { (void)cudaFreeHost(h_ar_pin); h_ar_pin = nullptr; }
+    wait_ar_h2d(0);
+    wait_ar_h2d(1);
+    for (int b = 0; b < 2; ++b) {
+      if (h_ar_pin[b]) { (void)cudaFreeHost(h_ar_pin[b]); h_ar_pin[b] = nullptr; }
+    }
     if (h_ar_tmp_pin) { (void)cudaFreeHost(h_ar_tmp_pin); h_ar_tmp_pin = nullptr; }
     ar_pin_cap = 0;
-    G4_CK(cudaHostAlloc(&h_ar_pin, count * sizeof(float), cudaHostAllocDefault));
+    G4_CK(cudaHostAlloc(&h_ar_pin[0], count * sizeof(float), cudaHostAllocDefault));
+    G4_CK(cudaHostAlloc(&h_ar_pin[1], count * sizeof(float), cudaHostAllocDefault));
     G4_CK(cudaHostAlloc(&h_ar_tmp_pin, count * sizeof(float), cudaHostAllocDefault));
     ar_pin_cap = count;
   }
@@ -611,26 +631,39 @@ struct Gemma4Engine::Impl {
       }
       G4_CK(cudaStreamSynchronize(ranks[0].stream));
       for (int rk = 1; rk < world; ++rk) {
-        G4_CK(cudaSetDevice(ranks[static_cast<size_t>(rk)].dev));
-        G4_CK(cudaMemcpyPeerAsync(ptrs[static_cast<size_t>(rk)], ranks[static_cast<size_t>(rk)].dev,
-                                  ptrs[0], ranks[0].dev, count * sizeof(float),
-                                  ranks[static_cast<size_t>(rk)].stream));
+        auto& rc = ranks[static_cast<size_t>(rk)];
+        G4_CK(cudaSetDevice(rc.dev));
+        G4_CK(cudaMemcpyPeerAsync(ptrs[static_cast<size_t>(rk)], rc.dev,
+                                  ptrs[0], ranks[0].dev, count * sizeof(float), rc.stream));
+        G4_CK(cudaEventRecord(rc.p2p_bcast_done, rc.stream));
+      }
+      // GPU-side stream wait on rank 0 ensures ptrs[0] is not overwritten before peers finish reading it.
+      G4_CK(cudaSetDevice(ranks[0].dev));
+      for (int rk = 1; rk < world; ++rk) {
+        G4_CK(cudaStreamWaitEvent(ranks[0].stream, ranks[static_cast<size_t>(rk)].p2p_bcast_done, 0));
       }
       return;
     }
     ensure_ar_pin(count);
-    std::memset(h_ar_pin, 0, count * sizeof(float));
+    const int buf = ar_buf_idx;
+    ar_buf_idx ^= 1;
+    wait_ar_h2d(buf);
+    float* pin = h_ar_pin[buf];
+    std::memset(pin, 0, count * sizeof(float));
     for (int rk = 0; rk < world; ++rk) {
       G4_CK(cudaSetDevice(ranks[static_cast<size_t>(rk)].dev));
       G4_CK(cudaMemcpyAsync(h_ar_tmp_pin, ptrs[static_cast<size_t>(rk)], count * sizeof(float),
                             cudaMemcpyDeviceToHost, ranks[static_cast<size_t>(rk)].stream));
       G4_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(rk)].stream));
-      for (size_t i = 0; i < count; ++i) h_ar_pin[i] += h_ar_tmp_pin[i];
+      for (size_t i = 0; i < count; ++i) pin[i] += h_ar_tmp_pin[i];
     }
     for (int rk = 0; rk < world; ++rk) {
-      G4_CK(cudaSetDevice(ranks[static_cast<size_t>(rk)].dev));
-      G4_CK(cudaMemcpyAsync(ptrs[static_cast<size_t>(rk)], h_ar_pin, count * sizeof(float),
-                            cudaMemcpyHostToDevice, ranks[static_cast<size_t>(rk)].stream));
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(rc.dev));
+      G4_CK(cudaMemcpyAsync(ptrs[static_cast<size_t>(rk)], pin, count * sizeof(float),
+                            cudaMemcpyHostToDevice, rc.stream));
+      G4_CK(cudaEventRecord(rc.ar_h2d_done[buf], rc.stream));
+      rc.ar_h2d_pending[buf] = true;
     }
   }
 
@@ -640,22 +673,34 @@ struct Gemma4Engine::Impl {
       G4_CK(cudaSetDevice(ranks[0].dev));
       G4_CK(cudaStreamSynchronize(ranks[0].stream));
       for (int rk = 1; rk < world; ++rk) {
-        G4_CK(cudaSetDevice(ranks[static_cast<size_t>(rk)].dev));
-        G4_CK(cudaMemcpyPeerAsync(ptrs[static_cast<size_t>(rk)], ranks[static_cast<size_t>(rk)].dev,
-                                  ptrs[0], ranks[0].dev, count * sizeof(float),
-                                  ranks[static_cast<size_t>(rk)].stream));
+        auto& rc = ranks[static_cast<size_t>(rk)];
+        G4_CK(cudaSetDevice(rc.dev));
+        G4_CK(cudaMemcpyPeerAsync(ptrs[static_cast<size_t>(rk)], rc.dev,
+                                  ptrs[0], ranks[0].dev, count * sizeof(float), rc.stream));
+        G4_CK(cudaEventRecord(rc.p2p_bcast_done, rc.stream));
+      }
+      G4_CK(cudaSetDevice(ranks[0].dev));
+      for (int rk = 1; rk < world; ++rk) {
+        G4_CK(cudaStreamWaitEvent(ranks[0].stream, ranks[static_cast<size_t>(rk)].p2p_bcast_done, 0));
       }
       return;
     }
     ensure_ar_pin(count);
+    const int buf = ar_buf_idx;
+    ar_buf_idx ^= 1;
+    wait_ar_h2d(buf);
+    float* pin = h_ar_pin[buf];
     G4_CK(cudaSetDevice(ranks[0].dev));
-    G4_CK(cudaMemcpyAsync(h_ar_pin, ptrs[0], count * sizeof(float),
+    G4_CK(cudaMemcpyAsync(pin, ptrs[0], count * sizeof(float),
                           cudaMemcpyDeviceToHost, ranks[0].stream));
     G4_CK(cudaStreamSynchronize(ranks[0].stream));
     for (int rk = 1; rk < world; ++rk) {
-      G4_CK(cudaSetDevice(ranks[static_cast<size_t>(rk)].dev));
-      G4_CK(cudaMemcpyAsync(ptrs[static_cast<size_t>(rk)], h_ar_pin, count * sizeof(float),
-                            cudaMemcpyHostToDevice, ranks[static_cast<size_t>(rk)].stream));
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(rc.dev));
+      G4_CK(cudaMemcpyAsync(ptrs[static_cast<size_t>(rk)], pin, count * sizeof(float),
+                            cudaMemcpyHostToDevice, rc.stream));
+      G4_CK(cudaEventRecord(rc.ar_h2d_done[buf], rc.stream));
+      rc.ar_h2d_pending[buf] = true;
     }
   }
 
@@ -742,7 +787,8 @@ struct Gemma4Engine::Impl {
     }
 
     ranks.resize(static_cast<size_t>(world));
-    const int max_batch = std::max({cfg.max_rows, cfg.prefill_chunk, kMaxVerifyChain});
+    const int eff_vis_batch = (cfg.vision_max_tokens > 0) ? std::min(cfg.vision_max_tokens, cfg.max_context) : 0;
+    const int max_batch = std::max({cfg.max_rows, cfg.prefill_chunk, kMaxVerifyChain, eff_vis_batch});
     const int n_vocab = hp.effective_vocab();
 
     // Probe symmetric GPU-to-GPU P2P peer access with rank 0 when running multi-GPU TP+EP.
@@ -824,6 +870,9 @@ struct Gemma4Engine::Impl {
 
       G4_CK(cudaSetDevice(rc.dev));
       G4_CK(cudaStreamCreateWithFlags(&rc.stream, cudaStreamNonBlocking));
+      G4_CK(cudaEventCreateWithFlags(&rc.ar_h2d_done[0], cudaEventDisableTiming));
+      G4_CK(cudaEventCreateWithFlags(&rc.ar_h2d_done[1], cudaEventDisableTiming));
+      G4_CK(cudaEventCreateWithFlags(&rc.p2p_bcast_done, cudaEventDisableTiming));
       kern::cublas_init(rc.cublas, rc.dev, rc.stream);
 
       // 1) Upload Embeddings, Output Norm & LM Head (vocab-sharded across ranks)
@@ -885,9 +934,9 @@ struct Gemma4Engine::Impl {
         lg.head_dim = lg.is_swa ? hp.key_length_swa : hp.key_length;
         lg.half_rope = (lg.is_swa ? hp.rope_dim_swa : hp.rope_dim_global) / 2;
         lg.rope_base = static_cast<float>(lg.is_swa ? hp.rope_base_swa : hp.rope_base);
-        // SWA ring reserves headroom for BOTH chunked prefill (writes full chunk before reading attention)
+        // SWA ring reserves headroom for BOTH chunked prefill (including full vision image spans up to max_batch)
         // AND speculative verify chains so ring wrap NEVER overwrites live sliding-window KV entries!
-        const int eff_pf_chunk = std::max(1, std::min(cfg.prefill_chunk, cfg.max_context));
+        const int eff_pf_chunk = std::max(1, std::min(max_batch, cfg.max_context));
         const int lin_need = cfg.max_context + kMaxVerifyChain + 16;
         const int swa_need = hp.sliding_window + std::max(kMaxVerifyChain, eff_pf_chunk) + 16;
         lg.kv_cap = lg.is_swa ? std::min(lin_need, swa_need) : lin_need;
@@ -1057,11 +1106,18 @@ struct Gemma4Engine::Impl {
         }
         size_t free_kv_b = 0, total_kv_dev_b = 0;
         G4_CK(cudaMemGetInfo(&free_kv_b, &total_kv_dev_b));
+        const KvRamPolicy eff_kvr =
+            (cfg.kv_ram_policy != KvRamPolicy::Auto) ? cfg.kv_ram_policy
+                                                     : (cfg.kv_ram ? KvRamPolicy::ForceOn : KvRamPolicy::Auto);
         const char* env_kvr = std::getenv("VX_KV_RAM");
-        const bool kv_ram_allowed = (!env_kvr || !*env_kvr || std::string_view(env_kvr) != "0");
-        const bool kv_ram_force_env = (env_kvr && (std::string_view(env_kvr) == "force" || std::string_view(env_kvr) == "2"));
+        const bool kv_ram_allowed =
+            (eff_kvr != KvRamPolicy::ForceOff) &&
+            !(eff_kvr == KvRamPolicy::Auto && env_kvr && *env_kvr && std::string_view(env_kvr) == "0");
+        const bool kv_ram_force_env =
+            (eff_kvr == KvRamPolicy::Auto && env_kvr &&
+             (std::string_view(env_kvr) == "force" || std::string_view(env_kvr) == "2"));
         const size_t kv_margin_b = static_cast<size_t>(std::max(0.0, cfg.vram_margin_gb) * 1e9) + (512ull << 20);
-        const bool force_all_ram = cfg.kv_ram || kv_ram_force_env;
+        const bool force_all_ram = (eff_kvr == KvRamPolicy::ForceOn) || kv_ram_force_env;
         // Auto-rescue: if putting all KV in VRAM would leave less than (margin + 512 MiB) for activations/LRU,
         // spill Global long-context layers (and SWA layers if still needed) into mapped pinned Host RAM.
         size_t vram_kv_budget = (free_kv_b > kv_margin_b) ? (free_kv_b - kv_margin_b) : 0u;
@@ -1398,7 +1454,12 @@ struct Gemma4Engine::Impl {
     auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
     cfh(h_verify_taps_pin);
     verify_taps_pin_cap = 0;
-    cfh(h_ar_pin);
+    for (auto& rc : ranks) {
+      (void)cudaSetDevice(rc.dev);
+      if (rc.stream) (void)cudaStreamSynchronize(rc.stream);
+    }
+    cfh(h_ar_pin[0]);
+    cfh(h_ar_pin[1]);
     cfh(h_ar_tmp_pin);
     ar_pin_cap = 0;
     for (auto& rc : ranks) {
@@ -1446,6 +1507,11 @@ struct Gemma4Engine::Impl {
       cf(rc.d_logits); cf(rc.d_max_val); cf(rc.d_argmax);
       cf(rc.d_topk_vals); cf(rc.d_topk_ids); cf(rc.d_topk_cnt);
       cf(rc.d_mask_words); cf(rc.d_pen_descs); cf(rc.d_taps_bf16);
+      for (int b = 0; b < 2; ++b) {
+        if (rc.ar_h2d_done[b]) { (void)cudaEventDestroy(rc.ar_h2d_done[b]); rc.ar_h2d_done[b] = nullptr; }
+        rc.ar_h2d_pending[b] = false;
+      }
+      if (rc.p2p_bcast_done) { (void)cudaEventDestroy(rc.p2p_bcast_done); rc.p2p_bcast_done = nullptr; }
       if (rc.stream) { (void)cudaStreamDestroy(rc.stream); rc.stream = nullptr; }
     }
     ranks.clear();
@@ -2121,6 +2187,27 @@ void Gemma4Engine::prefill(int slot, const std::vector<int32_t>& tokens, bool wa
     }
   }
   const int chunk_sz = safe_chunk;
+  // Validate upfront that EVERY vision image span fits intact within a single bidirectional chunk and SWA ring
+  // capacity; never silently split an image across chunks and corrupt bidirectional image attention.
+  int max_img_cap = impl_->ranks[0].max_batch;
+  if (impl_->hp.sliding_window > 0) {
+    for (const auto& lg : impl_->ranks[0].layers) {
+      if (lg.is_swa && lg.kv_cap < impl_->cfg.max_context) {
+        max_img_cap = std::min(max_img_cap, std::max(1, lg.kv_cap - impl_->hp.sliding_window));
+      }
+    }
+  }
+  if (vision_spans && !vision_spans->empty()) {
+    for (const auto& sp : *vision_spans) {
+      if (sp.n_tokens > max_img_cap) {
+        vx::fail_request(
+            slot,
+            "gemma4: vision image span ({} tokens) exceeds engine bidirectional batch capacity ({}); "
+            "increase --vision-max-tokens or --chunk",
+            sp.n_tokens, max_img_cap);
+      }
+    }
+  }
   const bool want_taps = (impl_->dflash != nullptr);
 
   if (want_all_logits && all_logits_out) all_logits_out->clear();
@@ -2131,20 +2218,27 @@ void Gemma4Engine::prefill(int slot, const std::vector<int32_t>& tokens, bool wa
   for (int off = 0; off < n_tok; ) {
     if (cancel_fn && cancel_fn()) break;
     int c = std::min(chunk_sz, n_tok - off);
-    // Keep any single vision image span whole within one chunk when possible so bidirectional image attention
-    // sees all sibling patches before subsequent layers run!
+    // Keep every vision image span whole within a single chunk so bidirectional image attention sees all sibling
+    // patches before subsequent layers run (handles unsorted spans and multiple images per prompt).
     if (vision_spans && !vision_spans->empty()) {
+      int earliest_split_beg = -1;
+      int expand_end = -1;
       for (const auto& sp : *vision_spans) {
+        if (sp.n_tokens <= 0) continue;
         const int sp_beg = static_cast<int>(sp.token_offset);
         const int sp_end = sp_beg + sp.n_tokens;
         if (sp_beg < off + c && sp_end > off + c) {
           if (sp_beg > off) {
-            c = sp_beg - off;  // finish text before the image starts
-          } else if (sp_end - off <= impl_->ranks[0].max_batch) {
-            c = sp_end - off;  // include whole image in this chunk if buffer capacity allows
+            if (earliest_split_beg < 0 || sp_beg < earliest_split_beg) earliest_split_beg = sp_beg;
+          } else {
+            expand_end = std::max(expand_end, sp_end);
           }
-          break;
         }
+      }
+      if (expand_end > off) {
+        c = std::min(n_tok - off, expand_end - off);
+      } else if (earliest_split_beg > off) {
+        c = earliest_split_beg - off;
       }
       if (static_cast<int>(h_slots.size()) < c) {
         h_slots.assign(static_cast<size_t>(c), slot);
@@ -3979,6 +4073,154 @@ int run_synthetic_kcheck(int dev) {
       if (!ram_vis_ok) ++fails;
       eng_ram.close_slot(sl);
       eng_ram.close_slot(sv);
+    }
+
+    // 10) [Codex R1 #5, #6, #7] Intact large vision span (> prefill_chunk), oversized span rejection,
+    //     multi-chunk DFlash ingest (> 64 tokens), and repeated multi-warp k_g4_router_topk parity!
+    {
+      // 10a) Vision span larger than prefill_chunk stays intact in 1 chunk and matches 1-shot prefill exactly!
+      Gemma4Config cv;
+      cv.devices = {dev};
+      cv.max_requests = 2;
+      cv.max_context = 128;
+      cv.max_rows = 16;
+      cv.prefill_chunk = 16;       // smaller than the 24-token image span
+      cv.vision_max_tokens = 32;   // sizes max_batch >= 32 and SWA ring headroom >= sw + 32 + 16
+      cv.kv_mode = KvMode::F32;
+      cv.exact_mode = true;
+      Gemma4Engine eng_vis(mf, mb, cv);
+
+      std::vector<int32_t> vprompt(36);
+      for (int i = 0; i < 36; ++i) vprompt[static_cast<size_t>(i)] = (i * 7 + 3) % V;
+      vision::VisionSpan vsp;
+      vsp.token_offset = 6;
+      vsp.n_tokens = 24;  // > prefill_chunk (16) and <= vision_max_tokens (32)
+      vsp.embeds = std::make_shared<std::vector<float>>(rand_vec(static_cast<size_t>(vsp.n_tokens) * H, 0.15f));
+      std::vector<vision::VisionSpan> vspans = {vsp};
+
+      const int sa = eng_vis.open_slot();
+      const int sb = eng_vis.open_slot();
+      std::vector<float> lg_chunked, lg_whole;
+      eng_vis.prefill(sa, vprompt, true, &lg_chunked, nullptr, false, nullptr, 0, &vspans);
+      eng_vis.prefill(sb, vprompt, true, &lg_whole, nullptr, false, nullptr, 64, &vspans);
+      const float vis_chunk_err = max_diff(lg_chunked, lg_whole);
+      eng_vis.close_slot(sa);
+      eng_vis.close_slot(sb);
+
+      // Oversized vision span (> max_batch=32) must fail with RequestError BEFORE mutating slot position!
+      const int sc = eng_vis.open_slot();
+      std::vector<int32_t> big_prompt(44, 5);
+      vision::VisionSpan big_sp;
+      big_sp.token_offset = 2;
+      big_sp.n_tokens = 40;
+      big_sp.embeds = std::make_shared<std::vector<float>>(rand_vec(static_cast<size_t>(big_sp.n_tokens) * H, 0.1f));
+      std::vector<vision::VisionSpan> big_spans = {big_sp};
+      bool rejected_big = false;
+      try {
+        eng_vis.prefill(sc, big_prompt, true, nullptr, nullptr, false, nullptr, 0, &big_spans);
+      } catch (const vx::RequestError&) {
+        rejected_big = (eng_vis.position(sc) == 0);
+      }
+      eng_vis.close_slot(sc);
+
+      // 10b) Multi-chunk DFlash ingest (> kDfIngestChunk=64) deterministic parity (tests GPU launch_g4_fill_slot_pos)
+      bool df_multi_ok = false;
+      {
+        Gemma4Config cdf;
+        cdf.devices = {dev};
+        cdf.max_requests = 2;
+        cdf.max_context = 128;
+        cdf.max_rows = 32;
+        cdf.prefill_chunk = 96;
+        cdf.kv_mode = KvMode::F32;
+        cdf.exact_mode = true;
+        cdf.drafter_path = platform::path_to_utf8(tmp_dir / "gemma4_synth_dflash_hf");
+        Gemma4Engine eng_df(mf, mb, cdf);
+        std::vector<int32_t> long_p(80);
+        for (int i = 0; i < 80; ++i) long_p[static_cast<size_t>(i)] = (i * 5 + 1) % V;
+        const int d0 = eng_df.open_slot();
+        const int d1 = eng_df.open_slot();
+        int32_t am0 = -1, am1 = -1;
+        eng_df.prefill(d0, long_p, false, nullptr, &am0);
+        eng_df.prefill(d1, long_p, false, nullptr, &am1);
+        std::vector<int32_t> dr0, dr1;
+        std::vector<float> dl0, dl1;
+        eng_df.dflash_propose(d0, am0, 5, dr0, true, &dl0);
+        eng_df.dflash_propose(d1, am1, 5, dr1, true, &dl1);
+        df_multi_ok = eng_df.can_dflash(d0) && eng_df.can_dflash(d1) && dr0.size() == 5 &&
+                      dr0 == dr1 && max_diff(dl0, dl1) < 1e-5f;
+        eng_df.close_slot(d0);
+        eng_df.close_slot(d1);
+      }
+
+      // 10c) Repeated multi-warp k_g4_router_topk parity vs CPU reference (R=32, E=128, K=8, 20 rounds)
+      bool router_ok = true;
+      {
+        const int RR = 32, EE = 128, KK = 8;
+        std::vector<float> h_log = rand_vec(static_cast<size_t>(RR) * EE, 3.0f);
+        std::vector<float> h_sc = rand_vec(EE, 1.0f);
+        for (float& x : h_sc) x = 0.5f + std::fabs(x);
+        // CPU reference
+        std::vector<int32_t> ref_ids(static_cast<size_t>(RR) * KK);
+        std::vector<float> ref_ws(static_cast<size_t>(RR) * KK);
+        for (int r = 0; r < RR; ++r) {
+          const float* row = h_log.data() + static_cast<size_t>(r) * EE;
+          float mx = -1e38f;
+          for (int e = 0; e < EE; ++e) mx = std::max(mx, row[e]);
+          std::vector<double> pr(EE);
+          double s = 0.0;
+          for (int e = 0; e < EE; ++e) { pr[e] = std::exp(static_cast<double>(row[e] - mx)); s += pr[e]; }
+          for (int e = 0; e < EE; ++e) pr[e] /= s;
+          std::vector<uint8_t> used(EE, 0);
+          double wsum = 0.0;
+          for (int k = 0; k < KK; ++k) {
+            int best_e = 0;
+            double best_v = -1.0;
+            for (int e = 0; e < EE; ++e) {
+              if (!used[e] && pr[e] > best_v) { best_v = pr[e]; best_e = e; }
+            }
+            used[best_e] = 1;
+            ref_ids[static_cast<size_t>(r) * KK + k] = best_e;
+            ref_ws[static_cast<size_t>(r) * KK + k] = static_cast<float>(best_v);
+            wsum += best_v;
+          }
+          for (int k = 0; k < KK; ++k) {
+            const int id = ref_ids[static_cast<size_t>(r) * KK + k];
+            ref_ws[static_cast<size_t>(r) * KK + k] =
+                static_cast<float>((ref_ws[static_cast<size_t>(r) * KK + k] / wsum) * h_sc[static_cast<size_t>(id)]);
+          }
+        }
+        float* d_log = nullptr;
+        float* d_sc = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_ws = nullptr;
+        G4_CK(cudaSetDevice(dev));
+        G4_CK(cudaMalloc(&d_log, h_log.size() * sizeof(float)));
+        G4_CK(cudaMalloc(&d_sc, h_sc.size() * sizeof(float)));
+        G4_CK(cudaMalloc(&d_ids, ref_ids.size() * sizeof(int32_t)));
+        G4_CK(cudaMalloc(&d_ws, ref_ws.size() * sizeof(float)));
+        G4_CK(cudaMemcpy(d_log, h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice));
+        G4_CK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        std::vector<int32_t> gpu_ids(ref_ids.size());
+        std::vector<float> gpu_ws(ref_ws.size());
+        for (int rep = 0; rep < 20 && router_ok; ++rep) {
+          kern::launch_g4_router_topk(d_log, d_sc, RR, EE, KK, d_ids, d_ws, nullptr);
+          G4_CK(cudaDeviceSynchronize());
+          G4_CK(cudaMemcpy(gpu_ids.data(), d_ids, gpu_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+          G4_CK(cudaMemcpy(gpu_ws.data(), d_ws, gpu_ws.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          if (gpu_ids != ref_ids || max_diff(gpu_ws, ref_ws) > 2e-5f) router_ok = false;
+        }
+        (void)cudaFree(d_log);
+        (void)cudaFree(d_sc);
+        (void)cudaFree(d_ids);
+        (void)cudaFree(d_ws);
+      }
+
+      const bool r1_gpu_ok = (vis_chunk_err < 1e-4f) && rejected_big && df_multi_ok && router_ok;
+      std::printf("  [gemma4-synth] Codex R1 GPU regressions (bidir-img-err=%.2e, reject-big=%d, df80=%d, router20x=%d) %s\n",
+                  vis_chunk_err, rejected_big ? 1 : 0, df_multi_ok ? 1 : 0, router_ok ? 1 : 0,
+                  r1_gpu_ok ? "PASS" : "FAIL");
+      if (!r1_gpu_ok) ++fails;
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "  [gemma4-synth] EXCEPTION: %s\n", e.what());

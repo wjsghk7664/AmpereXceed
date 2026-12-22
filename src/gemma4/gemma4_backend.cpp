@@ -469,6 +469,45 @@ class Gemma4GpuBackend final : public serve::Backend {
     } catch (const std::exception&) {
     }
 
+    // Load optional Gemma 4 27L SigLIP Vision Encoder BEFORE creating Gemma4Engine so max_batch and SWA ring
+    // headroom are sized to fit full images intact (preserving bidirectional image attention even when > prefill_chunk!).
+    std::string vision_notes;
+    try {
+      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+      std::string mm_lo = explicit_mm;
+      for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
+      if (!mm_disabled) {
+#ifdef VX_HAVE_CUDA
+        vision::init_cuda_vision_backend();
+#endif
+        const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
+        const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+        if (!mm_path.empty()) {
+          vision_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
+        } else if (vision::has_vision_tensors(mf)) {
+          vision_ = vision::VisionEncoder::load(mf, model_p, mb.hp.n_embd);
+        }
+        if (vision_) {
+          int eff_vmt = vision_->config().default_output_length;
+          if (has_opt(o, "vision-max-tokens")) {
+            const int vmt = cli::parse_strict_int(get_opt(o, "vision-max-tokens"), "--vision-max-tokens");
+            if (vmt > 0) {
+              const int64_t f = static_cast<int64_t>(vision_->config().patch_size) *
+                                static_cast<int64_t>(vision_->config().spatial_merge_size);
+              vision_->set_default_max_pixels(static_cast<int64_t>(vmt) * f * f);
+              eff_vmt = std::max(eff_vmt, vmt);
+            }
+          }
+          cfg_.vision_max_tokens = std::min(std::max(cfg_.vision_max_tokens, eff_vmt), cfg_.max_context);
+          vision_notes = vision_->summary() + "\n";
+        }
+      }
+    } catch (const std::exception& e) {
+      if (has_opt(o, "mmproj")) throw;
+      vision_notes = std::format("gemma4: vision encoder auto-discovery skipped ({})\n", e.what());
+    }
+
     eng_ = std::make_unique<Gemma4Engine>(mf, mb, cfg_);
     const EngineInfo& ei = eng_->info();
 
@@ -493,6 +532,7 @@ class Gemma4GpuBackend final : public serve::Backend {
     }
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = false;  // sleep() destroys eng_ and resets snapshot IDs
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -544,42 +584,11 @@ class Gemma4GpuBackend final : public serve::Backend {
 
     slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
     notes += ei.load_report;
-
-    // Optional Gemma 4 27L SigLIP Vision Encoder (--mmproj, VX_MMPROJ, embedded v.*, or auto-discovered mmproj*.gguf)
-    try {
-      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
-      std::string mm_lo = explicit_mm;
-      for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
-      if (!mm_disabled) {
-#ifdef VX_HAVE_CUDA
-        vision::init_cuda_vision_backend();
-#endif
-        const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
-        const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
-        if (!mm_path.empty()) {
-          vision_ = vision::VisionEncoder::load_file(mm_path, ei.n_embd);
-        } else if (vision::has_vision_tensors(mf)) {
-          vision_ = vision::VisionEncoder::load(mf, model_p, ei.n_embd);
-        }
-        if (vision_) {
-          if (has_opt(o, "vision-max-tokens")) {
-            const int vmt = cli::parse_strict_int(get_opt(o, "vision-max-tokens"), "--vision-max-tokens");
-            if (vmt > 0) {
-              const int64_t f = static_cast<int64_t>(vision_->config().patch_size) *
-                                static_cast<int64_t>(vision_->config().spatial_merge_size);
-              vision_->set_default_max_pixels(static_cast<int64_t>(vmt) * f * f);
-            }
-          }
-          info_.has_vision = true;
-          info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
-          notes += vision_->summary() + "\n";
-        }
-      }
-    } catch (const std::exception& e) {
-      if (has_opt(o, "mmproj")) throw;
-      notes += std::format("gemma4: vision encoder auto-discovery skipped ({})\n", e.what());
+    if (vision_) {
+      info_.has_vision = true;
+      info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
     }
+    if (!vision_notes.empty()) notes += vision_notes;
   }
 
   const serve::BackendInfo& info() const override { return info_; }
@@ -1533,7 +1542,12 @@ Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   plan::validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
   c.kv_mode = rkv.mode;
-  c.kv_ram = flag_on(norm, "kv-ram");
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
+  if (has_opt(norm, "vision-max-tokens")) {
+    const int vmt = cli::parse_strict_int(get_opt(norm, "vision-max-tokens"), "--vision-max-tokens");
+    if (vmt > 0) c.vision_max_tokens = std::min(vmt, c.max_context);
+  }
 
   c.timing = flag_on(norm, "timing");
   c.trace_layers = flag_on(norm, "trace");

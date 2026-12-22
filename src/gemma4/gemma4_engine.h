@@ -43,8 +43,10 @@ struct Gemma4Config {
   int max_rows = 64;                    // max rows per batched decode/verify window
   int prefill_chunk = 512;              // chunk size for chunked prefill
   bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
+  int vision_max_tokens = 0;            // > 0: ensure max_batch & SWA ring fit intact bidirectional image spans
   KvMode kv_mode = KvMode::F16;         // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32
   bool kv_ram = false;                  // Force zero-copy mapped pinned-RAM KV allocation (auto-rescues on low VRAM if VX_KV_RAM!=0)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Auto;  // tri-state --kv-ram / VX_KV_RAM policy (ForceOff overrides VX_KV_RAM=1)
   double expert_vram_gb = -1.0;         // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;         // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false;

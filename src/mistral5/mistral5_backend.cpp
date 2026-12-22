@@ -546,6 +546,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     }
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = false;  // sleep() destroys eng_ and resets snapshot IDs
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -1740,11 +1741,8 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   plan::validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
   c.kv_mode = rkv.mode;
-  if (flag_on(norm, "kv-ram")) {
-    c.kv_ram = true;
-  } else if (const auto env_kvr = platform::env_utf8("VX_KV_RAM"); env_kvr && !env_kvr->empty()) {
-    c.kv_ram = (*env_kvr == "1" || *env_kvr == "true" || *env_kvr == "on");
-  }
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
 
   c.timing = flag_on(norm, "timing");
   c.trace_layers = flag_on(norm, "trace");

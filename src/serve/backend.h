@@ -55,6 +55,7 @@ struct BackendInfo {
   bool device_sampler = false;     // tree verification walk runs on the device
   bool drafter = false;            // MTP drafter loaded (speculative rows)
   bool snapshots = false;          // snapshot / restore of slot state supported
+  bool snapshots_survive_sleep = false;  // true ONLY if snapshot IDs & host state stay valid across sleep()/wake()
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
   std::optional<KvMode> kv_mode;   // effective resolved KV precision (after explicit flags / VramBudgetPlan)
@@ -341,6 +342,11 @@ struct MockConfig {
   int inject_decode_err_min_batch = 0;  // > 0: throw a request error once on the first decode window with >= N items
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
+  std::function<bool(const std::string&, float, std::string&)> lora_load_hook;  // optional test override for load_lora_adapter
+  std::function<bool(const std::string&, std::string&)> lora_unload_hook;       // optional test override for unload_lora_adapter
+  std::function<void(int)> decode_wait_hook;  // optional test hook invoked in decode_wait() (e.g. inject DeviceFaultError)
+  uint64_t kv_bytes_per_token = 0;            // optional simulated KV bytes/token for sleep/snapshot tests
+  bool clear_snapshots_on_sleep = false;      // simulate Gemma4/Mistral5 engine teardown on sleep() (resetting snapshot IDs)
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);

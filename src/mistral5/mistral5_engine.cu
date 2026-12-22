@@ -3402,9 +3402,14 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_S, static_cast<size_t>(cfg.max_requests) * n_gdp * Rk.H_l * 64 * 128 * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_conv, static_cast<size_t>(cfg.max_requests) * n_gdp * 3 * Rk.H_l * 704 * sizeof(float)));
 
-    bool use_ram_kv = cfg.kv_ram;
+    const KvRamPolicy eff_kvr =
+        (cfg.kv_ram_policy != KvRamPolicy::Auto) ? cfg.kv_ram_policy
+                                                 : (cfg.kv_ram ? KvRamPolicy::ForceOn : KvRamPolicy::Auto);
+    bool use_ram_kv = (eff_kvr == KvRamPolicy::ForceOn);
     const char* kv_ram_env = std::getenv("VX_KV_RAM");
-    const bool ram_kv_disallowed = (kv_ram_env && *kv_ram_env && std::atoi(kv_ram_env) == 0);
+    const bool ram_kv_disallowed =
+        (eff_kvr == KvRamPolicy::ForceOff) ||
+        (eff_kvr == KvRamPolicy::Auto && kv_ram_env && *kv_ram_env && std::atoi(kv_ram_env) == 0);
     if (!use_ram_kv && !ram_kv_disallowed) {
       size_t free_b = 0, tot_b = 0;
       if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {

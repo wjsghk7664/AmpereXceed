@@ -417,10 +417,7 @@ struct Gemma4DFlash::Impl {
   float* d_split_scratch = nullptr;
   size_t split_scratch_floats = 0;
 
-  // Pinned host staging (eliminates synchronous pageable-RAM stalls on every ingest/propose call)
-  int32_t* h_slots_pin = nullptr;
-  int32_t* h_pos_pin = nullptr;
-  int32_t* h_tok_pin = nullptr;
+  // Pinned host staging for D2H argmax readback (slot/pos/tok metadata is generated stream-ordered on GPU).
   int32_t* h_argmax_pin = nullptr;
 
   Impl(const gguf::ModelFiles& mf, int dev, int ms, int mctx, DFlashTargetHooks hk)
@@ -471,10 +468,6 @@ struct Gemma4DFlash::Impl {
     split_scratch_floats = mw * static_cast<size_t>(spec.n_head) * 16ull * static_cast<size_t>(spec.head_dim + 2);
     G4DF_CK(cudaMalloc(&d_split_scratch, split_scratch_floats * sizeof(float)));
 
-    const size_t pin_n = std::max(ic, mw);
-    G4DF_CK(cudaHostAlloc(&h_slots_pin, pin_n * sizeof(int32_t), cudaHostAllocDefault));
-    G4DF_CK(cudaHostAlloc(&h_pos_pin, pin_n * sizeof(int32_t), cudaHostAllocDefault));
-    G4DF_CK(cudaHostAlloc(&h_tok_pin, mw * sizeof(int32_t), cudaHostAllocDefault));
     G4DF_CK(cudaHostAlloc(&h_argmax_pin, mw * sizeof(int32_t), cudaHostAllocDefault));
 
     // Precompute mask token embedding on GPU using shared target embedding table.
@@ -583,7 +576,7 @@ struct Gemma4DFlash::Impl {
     cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_out); cf(d_proj_tmp);
     cf(d_gate_buf); cf(d_up_buf); cf(d_logits); cf(d_argmax); cf(d_split_scratch);
     auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
-    cfh(h_slots_pin); cfh(h_pos_pin); cfh(h_tok_pin); cfh(h_argmax_pin);
+    cfh(h_argmax_pin);
   }
 
   ~Impl() { cleanup(); }
@@ -696,14 +689,8 @@ void Gemma4DFlash::ingest_taps(int slot, const uint16_t* d_taps_bf16, int start_
 
   for (int off = 0; off < n_tokens; off += kDfIngestChunk) {
     const int ch = std::min(kDfIngestChunk, n_tokens - off);
-    for (int i = 0; i < ch; ++i) {
-      impl_->h_slots_pin[i] = slot;
-      impl_->h_pos_pin[i] = start_pos + off + i;
-    }
-    G4DF_CK(cudaMemcpyAsync(impl_->d_slots, impl_->h_slots_pin, static_cast<size_t>(ch) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, s));
-    G4DF_CK(cudaMemcpyAsync(impl_->d_pos, impl_->h_pos_pin, static_cast<size_t>(ch) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, s));
+    // Stream-ordered GPU fill eliminates host-pinned buffer reuse races across multi-chunk/multi-slot async ingests.
+    kern::launch_g4_fill_slot_pos(impl_->d_slots, impl_->d_pos, slot, start_pos + off, ch, s);
 
     kern::launch_g4_unpack_bf16(
         d_taps_bf16 + static_cast<size_t>(off) * concat_d,
@@ -751,18 +738,8 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
   const int start = impl_->committed[static_cast<size_t>(slot)];
   if (start < 0) return;
 
-  for (int m = 0; m < q_len; ++m) {
-    impl_->h_slots_pin[m] = slot;
-    impl_->h_pos_pin[m] = start + m;
-  }
-  impl_->h_tok_pin[0] = root_token;
-  G4DF_CK(cudaMemcpyAsync(impl_->d_slots, impl_->h_slots_pin, static_cast<size_t>(q_len) * sizeof(int32_t),
-                          cudaMemcpyHostToDevice, s));
-  G4DF_CK(cudaMemcpyAsync(impl_->d_pos, impl_->h_pos_pin, static_cast<size_t>(q_len) * sizeof(int32_t),
-                          cudaMemcpyHostToDevice, s));
-
-  // Row 0 = root_token embedding, Rows 1..q_len-1 = mask_token embedding.
-  G4DF_CK(cudaMemcpyAsync(impl_->d_tok_buf, impl_->h_tok_pin, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+  // Row 0 = root_token embedding, Rows 1..q_len-1 = mask_token embedding (stream-ordered on GPU).
+  kern::launch_g4_fill_slot_pos(impl_->d_slots, impl_->d_pos, slot, start, q_len, s, impl_->d_tok_buf, root_token);
   impl_->hooks.embed_fn(impl_->d_tok_buf, 1, impl_->eff_embd_scale, impl_->d_x, s);
   kern::launch_g4_fill_rows(impl_->d_mask_embd, eff_draft, sp.n_embd, impl_->d_x + sp.n_embd, s);
 

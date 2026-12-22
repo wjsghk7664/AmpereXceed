@@ -6139,6 +6139,363 @@ void test_v080_production_completeness() {
   }
 }
 
+void test_v080_codex_r1_regressions() {
+  struct WaitSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int32_t> toks;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage usage{};
+    std::string err;
+    bool done = false;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::lock_guard lk(mu);
+      toks.insert(toks.end(), t, t + n);
+      return true;
+    }
+    bool cancelled() const override { return false; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string& e) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      usage = u;
+      err = e;
+      done = true;
+      cv.notify_all();
+    }
+    bool wait_ms(int ms = 5000) {
+      std::unique_lock lk(mu);
+      return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+  };
+
+  // 1) [P0 #1] Sleep/wake snapshot ID collision guard when snapshots_survive_sleep == false (Gemma4/Mistral5 contract)
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 128;
+    mc.eos = {1};
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 8;
+    mc.kv_bytes_per_token = 4096;  // positive like Gemma4 & Mistral5!
+    mc.clear_snapshots_on_sleep = true;
+    auto be = vx::serve::make_mock_backend(mc);
+    check(!be->info().snapshots_survive_sleep && be->info().kv_bytes_per_token == 4096,
+          "R1-1: backend declares snapshots_survive_sleep=false with positive kv_bytes_per_token");
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 4;
+    sc.min_reuse_tokens = 16;
+    vx::serve::Scheduler sched(*be, sc);
+
+    auto run_prompt = [&](const std::vector<int32_t>& prompt, bool reuse) {
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest g;
+      g.prompt = prompt;
+      g.max_tokens = 6;
+      g.seed = 42;
+      g.reuse = reuse;
+      g.sink = sk;
+      (void)sched.submit(std::move(g));
+      check(sk->wait_ms(5000) && sk->fin == vx::serve::Finish::Length, "R1-1: request completed");
+      return std::make_pair(sk->toks, sk->usage.reused);
+    };
+
+    std::vector<int32_t> prompt_a, prompt_b;
+    for (int i = 0; i < 24; ++i) {
+      prompt_a.push_back(10 + i);
+      prompt_b.push_back(50 + i);
+    }
+    std::vector<int32_t> prompt_a_ext = prompt_a;
+    prompt_a_ext.push_back(99);
+
+    // Baseline without reuse
+    const auto [ref_toks, ref_reused] = run_prompt(prompt_a_ext, false);
+    check(ref_reused == 0 && ref_toks.size() == 6, "R1-1: baseline prompt A+suffix produced 6 tokens");
+
+    // Save snapshot for Prompt A (ID=1), sleep (destroys snapshots & resets ID counter to 1), wake via Prompt B (gets ID=1!)
+    (void)run_prompt(prompt_a, true);
+    sched.request_sleep();
+    const auto sleep_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!be->sleeping() && std::chrono::steady_clock::now() < sleep_dl) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(be->sleeping(), "R1-1: backend entered sleep");
+    (void)run_prompt(prompt_b, true);
+    check(!be->sleeping(), "R1-1: backend woke for prompt B");
+
+    // Now run Prompt A + suffix with reuse=true: MUST NOT restore Prompt B's KV via collided snapshot ID=1!
+    const auto [post_toks, post_reused] = run_prompt(prompt_a_ext, true);
+    check(post_reused == 0 && post_toks == ref_toks,
+          "R1-1 [P0]: post-sleep Prompt A+suffix does not collide with Prompt B snapshot ID=1");
+    sched.stop();
+  }
+
+  // 2) [P1 #3] Multi-replica LoRA hot-load & hot-unload atomic rollback + faulted-replica exclusion
+  {
+    std::atomic<bool> fail_rep1_unload{false};
+    std::atomic<bool> fail_rep1_load{false};
+    std::atomic<bool> fail_rep0_load{false};
+
+    vx::serve::MockConfig mc0;
+    mc0.n_vocab = 64;
+    mc0.eos = {1};
+    mc0.max_slots = 4;
+    mc0.lora_adapters = {
+        vx::serve::LoraAdapterState{"ad_a", "/tmp/ad_a.gguf", 0.5f, 16.0f, 4},
+        vx::serve::LoraAdapterState{"ad_b", "/tmp/ad_b.gguf", 1.25f, 16.0f, 4},
+    };
+    mc0.lora_load_hook = [&](const std::string&, float, std::string& e) -> bool {
+      if (fail_rep0_load.load(std::memory_order_acquire)) {
+        e = "injected rep0 rollback load failure";
+        return false;
+      }
+      return true;
+    };
+    vx::serve::MockConfig mc1 = mc0;
+    mc1.lora_load_hook = [&](const std::string&, float, std::string& e) -> bool {
+      if (fail_rep1_load.load(std::memory_order_acquire)) {
+        e = "injected rep1 load failure";
+        return false;
+      }
+      return true;
+    };
+    mc1.lora_unload_hook = [&](const std::string&, std::string& e) -> bool {
+      if (fail_rep1_unload.load(std::memory_order_acquire)) {
+        e = "injected rep1 unload failure";
+        return false;
+      }
+      return true;
+    };
+
+    auto be0 = vx::serve::make_mock_backend(mc0);
+    auto be1 = vx::serve::make_mock_backend(mc1);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be0, sc);
+    sched.add_replica(*be1);
+
+    // 2a. Middle-adapter unload failure on replica 1 -> replica 0 rolls back to exact [ad_a (0.5), ad_b (1.25)] order & scales
+    fail_rep1_unload.store(true, std::memory_order_release);
+    std::string err;
+    const auto ust = sched.unload_lora_adapter("ad_a", err);
+    check(ust != vx::serve::LoraScaleStatus::Ok, "R1-2a: multi-replica unload fails when replica 1 fails");
+    const auto ads0_after_u = be0->lora_adapters_state();
+    const auto ads1_after_u = be1->lora_adapters_state();
+    check(ads0_after_u.size() == 2 && ads1_after_u.size() == 2 &&
+              ads0_after_u[0].name == "ad_a" && std::fabs(ads0_after_u[0].scale - 0.5f) < 1e-5f &&
+              ads0_after_u[1].name == "ad_b" && std::fabs(ads0_after_u[1].scale - 1.25f) < 1e-5f &&
+              !sched.backend_faulted(),
+          "R1-2a: replica 0 rolled back middle-adapter unload preserving exact order & scales");
+    fail_rep1_unload.store(false, std::memory_order_release);
+
+    // 2b. Hot-load failure on replica 1 -> replica 0 rolls back to exact [ad_a, ad_b]
+    fail_rep1_load.store(true, std::memory_order_release);
+    err.clear();
+    const auto lst = sched.load_lora_adapter("/tmp/ad_c.gguf", 0.75f, err);
+    check(lst != vx::serve::LoraScaleStatus::Ok, "R1-2b: multi-replica load fails when replica 1 fails");
+    const auto ads0_after_l = be0->lora_adapters_state();
+    check(ads0_after_l.size() == 2 && ads0_after_l[0].name == "ad_a" && ads0_after_l[1].name == "ad_b" &&
+              !sched.backend_faulted(),
+          "R1-2b: replica 0 rolled back failed multi-replica load cleanly");
+    fail_rep1_load.store(false, std::memory_order_release);
+
+    // 2c. Rollback itself fails on replica 0 -> replica 0 latched faulted & requests route strictly to healthy replica 1
+    fail_rep1_unload.store(true, std::memory_order_release);
+    fail_rep0_load.store(true, std::memory_order_release);
+    err.clear();
+    const auto fst = sched.unload_lora_adapter("ad_b", err);
+    check(fst == vx::serve::LoraScaleStatus::Faulted && !sched.backend_faulted() &&
+              sched.backend_fault_message().find("rollback failed") != std::string::npos,
+          "R1-2c: failed rollback latches fault on diverged replica 0 while healthy replica 1 stays alive");
+    const uint64_t w0_before = be0->stats().windows;
+    const uint64_t w1_before = be1->stats().windows;
+    // Send 4 requests through scheduler -> ALL must route exclusively to healthy replica 1 (0 windows on faulted replica 0)!
+    for (int i = 0; i < 4; ++i) {
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest g;
+      g.prompt = {5, 6, 7};
+      g.max_tokens = 2;
+      g.seed = static_cast<uint64_t>(100 + i);
+      g.sink = sk;
+      (void)sched.submit(std::move(g));
+      check(sk->wait_ms(5000) && sk->fin == vx::serve::Finish::Length,
+            "R1-2c: request routes cleanly to healthy replica 1 while faulted replica 0 is excluded");
+    }
+    check(be0->stats().windows == w0_before && be1->stats().windows > w1_before,
+          "R1-2c: faulted replica 0 received 0 windows while healthy replica 1 served all requests");
+    sched.stop();
+  }
+
+  // 3) [P1 #4] Backend exception inside decode_wait() during concurrent /v1/embeddings must NOT std::terminate
+  {
+    std::atomic<bool> arm_fault{false};
+    std::atomic<bool> fired{false};
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 64;
+    mc.eos = {1};
+    mc.max_slots = 4;
+    mc.max_rows = 8;
+    mc.lanes = 2;
+    mc.window_ms = 25.0;
+    mc.decode_wait_hook = [&](int) {
+      if (arm_fault.load(std::memory_order_acquire) && !fired.exchange(true, std::memory_order_acq_rel)) {
+        throw vx::DeviceFaultError(-1, "injected async lane fault during embed drain_lanes");
+      }
+    };
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.stagger = 1;  // force 2-lane async decode
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+
+    auto sk0 = std::make_shared<WaitSink>();
+    auto sk1 = std::make_shared<WaitSink>();
+    for (auto* skp : {&sk0, &sk1}) {
+      vx::serve::GenRequest g;
+      g.prompt = {5, 6, 7};
+      g.max_tokens = 20;
+      g.seed = 7;
+      g.sink = *skp;
+      (void)sched.submit(std::move(g));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    arm_fault.store(true, std::memory_order_release);
+
+    std::vector<float> emb;
+    std::string eerr;
+    int estatus = 0;
+    const bool eok = sched.embed({5, 6, 7}, emb, eerr, &estatus);
+    check(!eok && estatus == 503 && sched.backend_faulted(),
+          "R1-3: DeviceFaultError in decode_wait() during embed returns 503 and latches fault without terminating");
+    check(sk0->wait_ms(5000) && sk0->fin == vx::serve::Finish::Error &&
+              sk1->wait_ms(5000) && sk1->fin == vx::serve::Finish::Error,
+          "R1-3: concurrent active decode requests fail cleanly after lane fault");
+    sched.stop();
+  }
+
+  // 4) [P1 #9] Default Keep-Alive = 5s/100 & idle Keep-Alive clients must NOT starve /health or new requests
+  {
+    vx::serve::HttpConfig def_hc;
+    check(def_hc.keep_alive_timeout_s == 5 && def_hc.keep_alive_max_count == 100,
+          "R1-4: HttpConfig defaults restore safe Keep-Alive timeout (5s) and max count (100)");
+
+    vx::serve::VocabData vd = make_test_vocab("");
+    vx::serve::Tokenizer tok(vd);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = static_cast<int32_t>(vd.tokens.size());
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "keepalive-test";
+    vx::serve::Api api(sched, tok, nullptr, nullptr, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;
+    vx::serve::HttpServer srv(api, hc);
+    srv.start();
+    const int port = srv.port();
+
+    // Open 8 independent persistent Keep-Alive clients (2x --threads) and leave all 8 idle sockets open!
+    std::vector<std::unique_ptr<httplib::Client>> idle_clients;
+    for (int i = 0; i < 8; ++i) {
+      auto c = std::make_unique<httplib::Client>("127.0.0.1", port);
+      c->set_keep_alive(true);
+      c->set_read_timeout(3);
+      auto r = c->Get("/health");
+      check(r && r->status == 200, "R1-4: idle Keep-Alive client established");
+      idle_clients.push_back(std::move(c));
+    }
+
+    // 9th client must get /health and /v1/embeddings immediately (< 1500 ms, NOT blocked for 5s/60s!)
+    const auto t0 = std::chrono::steady_clock::now();
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_read_timeout(3);
+    auto rh = probe.Get("/health");
+    auto re = probe.Post("/v1/embeddings", R"({"input":"ab"})", "application/json");
+    const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+    check(rh && rh->status == 200 && re && re->status == 200 && dt_ms < 1500,
+          "R1-4: 8 idle Keep-Alive connections on --threads 4 do not starve /health or /v1/embeddings");
+
+    idle_clients.clear();
+    srv.begin_shutdown([&]() { sched.stop(); });
+  }
+
+  // 5) [P1 #11] /v1/completions echo:true + logprobs with add_bos=true excludes auto-BOS and aligns text_offset
+  {
+    vx::serve::VocabData vd = make_test_vocab("");
+    vd.bos = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("<bos>");
+    vd.types.push_back(vx::serve::kTokControl);
+    vd.add_bos = true;
+    vx::serve::Tokenizer tok(vd);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = static_cast<int32_t>(vd.tokens.size());
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "bos-echo-test";
+    vx::serve::Api api(sched, tok, nullptr, nullptr, ac);
+
+    const auto r = api.completions(
+        R"({"model":"bos-echo-test","prompt":"ab","echo":true,"logprobs":1,"max_tokens":2,"temperature":0})");
+    check(r.reply.status == 200, "R1-5: echo+logprobs completion with add_bos=true returned 200");
+    const auto j = json::parse(r.reply.body);
+    const std::string text = j["choices"][0]["text"].get<std::string>();
+    const auto& lp = j["choices"][0]["logprobs"];
+    check(text.rfind("ab", 0) == 0 && text.find("<bos>") == std::string::npos,
+          "R1-5: echoed completion text starts with 'ab' without '<bos>'");
+    bool has_bos_lp = false;
+    for (const auto& t : lp["tokens"]) {
+      if (t.get<std::string>() == "<bos>") has_bos_lp = true;
+    }
+    check(!has_bos_lp && lp["tokens"].size() >= 3 &&
+              lp["text_offset"][0].get<int>() == 0 &&
+              lp["text_offset"][2].get<int>() == 2,
+          "R1-5: echo logprobs excludes auto-prepended BOS and aligns first generated token text_offset to 2");
+
+    // Verify streaming echo+logprobs first generated token offset == 2 as well
+    const auto rs = api.completions(
+        R"({"model":"bos-echo-test","prompt":"ab","echo":true,"logprobs":1,"max_tokens":1,"temperature":0,"stream":true})");
+    check(rs.stream != nullptr, "R1-5: streaming echo+logprobs opened");
+    int first_gen_off = -1;
+    for (;;) {
+      std::string ev;
+      bool timed_out = false;
+      if (!rs.stream->pop(ev, 5000, timed_out)) break;
+      if (timed_out) break;
+      if (!ev.empty() && ev[0] == '{') {
+        const auto sj = json::parse(ev);
+        if (sj.contains("choices") && !sj["choices"].empty() &&
+            sj["choices"][0].contains("logprobs") && sj["choices"][0]["logprobs"].is_object()) {
+          first_gen_off = sj["choices"][0]["logprobs"]["text_offset"][0].get<int>();
+          break;
+        }
+      }
+    }
+    check(first_gen_off == 2, "R1-5: streaming echo+logprobs aligns first generated token text_offset to 2");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -6172,6 +6529,7 @@ int main() {
     test_mistral5_tekken_and_serve_protocol();
     test_v070_gemma4_spm_and_serve_protocol();
     test_v080_production_completeness();
+    test_v080_codex_r1_regressions();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

@@ -103,6 +103,7 @@ struct Config {
   int kv_pool_pages = 0;
   uint64_t kv_budget_bytes = 0;
   bool kv_ram_overflow = false;  // allow automatic active KvTier::Ram overflow even when kv_pool_pages caps VRAM pages
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Auto;  // tri-state --kv-ram / VX_KV_RAM policy (ForceOff overrides VX_KV_RAM=1)
   // High-bandwidth TP+EP expert-parallel slice (ep_world > 1 partitions [0, n_expert) disjointly across ranks).
   int ep_rank = 0;
   int ep_world = 1;

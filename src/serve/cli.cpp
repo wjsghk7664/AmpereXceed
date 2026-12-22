@@ -1473,10 +1473,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.write_timeout_s = a.geti("http-write-timeout-s", 600);
   if (hc.write_timeout_s < 1 || hc.write_timeout_s > 86400)
     fail("--http-write-timeout-s {}: expected integer in [1, 86400]", hc.write_timeout_s);
-  hc.keep_alive_timeout_s = a.geti("keep-alive-timeout-s", 60);
+  hc.keep_alive_timeout_s = a.geti("keep-alive-timeout-s", 5);
   if (hc.keep_alive_timeout_s < 1 || hc.keep_alive_timeout_s > 86400)
     fail("--keep-alive-timeout-s {}: expected integer in [1, 86400]", hc.keep_alive_timeout_s);
-  hc.keep_alive_max_count = a.geti("keep-alive-max-count", 1000);
+  hc.keep_alive_max_count = a.geti("keep-alive-max-count", 100);
   if (hc.keep_alive_max_count < 1 || hc.keep_alive_max_count > 1000000)
     fail("--keep-alive-max-count {}: expected integer in [1, 1000000]", hc.keep_alive_max_count);
   hc.payload_max_mib = a.geti("http-max-body-mib", 64);
@@ -4059,7 +4059,7 @@ void usage() {
       "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--min-p P]\n"
       "           [--repeat-penalty R] [--presence-penalty P] [--frequency-penalty F] [--penalty-last-n N] [--dry-multiplier M]\n"
-      "           [--http-read-timeout-s 30] [--http-header-timeout-ms 10000] [--http-write-timeout-s 600] [--keep-alive-timeout-s 60] [--keep-alive-max-count 1000]\n"
+      "           [--http-read-timeout-s 30] [--http-header-timeout-ms 10000] [--http-write-timeout-s 600] [--keep-alive-timeout-s 5] [--keep-alive-max-count 100]\n"
       "           [--no-remote-images] [--allow-private-image-urls] [--verbose]\n"
       "           [--lang-guard off|auto|force|auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only] [--lang-profile ko-en|en|latin|ko]\n"
       "           [--mode default|exact|lossless|reproducible|fast] [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST]\n"

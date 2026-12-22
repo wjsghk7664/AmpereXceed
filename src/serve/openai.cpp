@@ -1562,7 +1562,7 @@ struct ApiSink final : Sink {
           off += tstr.size();
         }
         echo_lp_count = comp_lp_tokens.size();
-        comp_text_offset = std::max(echo_prefix.size(), off);
+        comp_text_offset = echo_prefix.size();
       } else {
         comp_text_offset = echo_prefix.size();
       }
@@ -3767,7 +3767,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const json& p = j["prompt"];
     const int32_t max_v = active_vocab();
     struct PromptEntry {
-      std::vector<int32_t> tokens;
+      std::vector<int32_t> tokens;       // model input tokens (may include auto-prepended BOS)
+      std::vector<int32_t> echo_tokens;  // user-visible prompt tokens matching echo_text (excludes auto-BOS)
       std::string echo_text;
     };
     constexpr size_t kMaxBatchTotal = 64u;
@@ -3794,6 +3795,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         }
       }
       if (pe.tokens.empty()) throw ApiError(400, "empty prompt", "invalid_request_error", "prompt");
+      pe.echo_tokens = pe.tokens;
       pe.echo_text = tok.decode(pe.tokens);
       return pe;
     };
@@ -3801,6 +3803,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       PromptEntry pe;
       pe.echo_text = ps;
       pe.tokens = tok.encode(ps, true);
+      pe.echo_tokens = pe.tokens;  // exclude any auto-prepended BOS from echo logprobs & text_offset
       if (!pe.tokens.empty()) maybe_prepend_bos(pe.tokens);
       for (int32_t tid : pe.tokens) {
         if (tid < 0 || tid >= max_v)
@@ -3895,7 +3898,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                             echo_on ? prompts[0].echo_text : std::string(), 0, nullptr,
-                                            echo_on ? &g.prompt : nullptr, true);
+                                            echo_on ? &prompts[0].echo_tokens : nullptr, true);
       return submit(std::move(g), sink, stream, is_closed);
     }
     std::shared_ptr<MultiStreamState> ms;
@@ -3924,7 +3927,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         auto sk = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                             echo_on ? prompts[pi].echo_text : std::string(), ch_idx, ms,
-                                            echo_on ? &gk.prompt : nullptr, k == 0);
+                                            echo_on ? &prompts[pi].echo_tokens : nullptr, k == 0);
         reqs.push_back(std::move(gk));
         sinks.push_back(std::move(sk));
       }

@@ -1080,6 +1080,8 @@ __global__ void __launch_bounds__(256) k_g4_router_topk(
   float* s_probs = reinterpret_cast<float*>(smem_raw);
   uint8_t* s_used = smem_raw + static_cast<size_t>(n_exp) * sizeof(float);
   __shared__ float s_w[8];
+  __shared__ float s_mx;
+  __shared__ float s_inv_s;
   __shared__ float s_best_v[8];
   __shared__ int32_t s_best_e[8];
 
@@ -1104,10 +1106,10 @@ __global__ void __launch_bounds__(256) k_g4_router_topk(
     float gmax = (lane < 8) ? s_w[lane] : -1e38f;
 #pragma unroll
     for (int m = 4; m > 0; m >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xFFFFFFFFu, gmax, m));
-    if (lane == 0) s_w[0] = gmax;
+    if (lane == 0) s_mx = gmax;
   }
   __syncthreads();
-  const float mx = s_w[0];
+  const float mx = s_mx;
 
   // 2) Parallel exp + sum
   float lsum = 0.0f;
@@ -1123,10 +1125,10 @@ __global__ void __launch_bounds__(256) k_g4_router_topk(
   if (warp == 0) {
     float gsum = (lane < 8) ? s_w[lane] : 0.0f;
     gsum = g4_warp_sum(gsum);
-    if (lane == 0) s_w[0] = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+    if (lane == 0) s_inv_s = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
   }
   __syncthreads();
-  const float inv_s = s_w[0];
+  const float inv_s = s_inv_s;
   for (int e = tid; e < n_exp; e += 256) s_probs[e] *= inv_s;
   __syncthreads();
 
@@ -1531,10 +1533,29 @@ void launch_g4_unpack_bf16(const uint16_t* src_bf16, int64_t n, float* dst_f32, 
   k_g4_unpack_bf16<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(src_bf16, n, dst_f32);
 }
 
+__global__ void k_g4_fill_slot_pos(int32_t* __restrict__ d_slots, int32_t* __restrict__ d_pos,
+                                   int32_t slot, int32_t start_pos, int n,
+                                   int32_t* __restrict__ d_tok0_opt, int32_t tok0) {
+  const int i = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+  if (i < n) {
+    d_slots[i] = slot;
+    d_pos[i] = start_pos + i;
+    if (i == 0 && d_tok0_opt != nullptr) d_tok0_opt[0] = tok0;
+  }
+}
+
 void launch_g4_fill_rows(const float* row_vec, int n_rows, int D, float* dst, cudaStream_t s) {
   if (n_rows <= 0 || D <= 0) return;
   const int64_t total = static_cast<int64_t>(n_rows) * D;
   k_g4_fill_rows<<<static_cast<unsigned>((total + 255) / 256), 256, 0, s>>>(row_vec, n_rows, D, dst);
+}
+
+void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int32_t start_pos, int n,
+                             cudaStream_t s, int32_t* d_tok0_opt, int32_t tok0) {
+  if (n <= 0) return;
+  const unsigned blk = 128u;
+  const unsigned grd = static_cast<unsigned>((n + 127) / 128);
+  k_g4_fill_slot_pos<<<grd, blk, 0, s>>>(d_slots, d_pos, slot, start_pos, n, d_tok0_opt, tok0);
 }
 
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s) {

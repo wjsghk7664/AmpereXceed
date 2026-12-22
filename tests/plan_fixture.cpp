@@ -8641,6 +8641,52 @@ int main(int argc, char** argv) {
       std::puts("PASS 61 v0.7.0 Gemma 4 26B-A4B MoE binding/ledger/planner, 8-12GB OOB defaults, and VX_RQ_CACHE verified");
     }
 
+    // PASS 62: Canonical tri-state --kv-ram / VX_KV_RAM precedence across Qwen, Mistral 5, and Gemma 4.
+    {
+      {
+        ScopedEnv env_off("VX_KV_RAM", nullptr);
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::Auto,
+              "PASS 62: resolve_cli_kv_ram defaults to Auto when unset");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "1"}}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: --kv-ram=1 yields ForceOn");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "0"}}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: --kv-ram=0 yields ForceOff");
+      }
+      {
+        ScopedEnv env_on("VX_KV_RAM", "1");
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: VX_KV_RAM=1 with unset CLI yields ForceOn");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "0"}}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: explicit --kv-ram=0 overrides VX_KV_RAM=1");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "auto"}}) == vx::KvRamPolicy::Auto,
+              "PASS 62: explicit --kv-ram=auto overrides VX_KV_RAM=1");
+#if defined(VX_HAVE_CUDA)
+        const auto m5_off = vx::mistral5::parse_mistral5_config({{"kv-ram", "0"}}, 1, 8192, 3, nullptr, false);
+        check(m5_off.kv_ram_policy == vx::KvRamPolicy::ForceOff && !m5_off.kv_ram,
+              "PASS 62: mistral5 --kv-ram=0 overrides VX_KV_RAM=1");
+        const auto g4_off = vx::gemma4::parse_gemma4_config({{"kv-ram", "0"}}, 1, 8192, 15, nullptr, false);
+        check(g4_off.kv_ram_policy == vx::KvRamPolicy::ForceOff && !g4_off.kv_ram,
+              "PASS 62: gemma4 --kv-ram=0 overrides VX_KV_RAM=1");
+#endif
+      }
+      {
+        ScopedEnv env_zero("VX_KV_RAM", "0");
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: VX_KV_RAM=0 with unset CLI yields ForceOff");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "1"}}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: explicit --kv-ram=1 overrides VX_KV_RAM=0");
+#if defined(VX_HAVE_CUDA)
+        const auto m5_on = vx::mistral5::parse_mistral5_config({{"kv-ram", "1"}}, 1, 8192, 3, nullptr, false);
+        check(m5_on.kv_ram_policy == vx::KvRamPolicy::ForceOn && m5_on.kv_ram,
+              "PASS 62: mistral5 --kv-ram=1 overrides VX_KV_RAM=0");
+        const auto g4_on = vx::gemma4::parse_gemma4_config({{"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
+        check(g4_on.kv_ram_policy == vx::KvRamPolicy::ForceOn && g4_on.kv_ram,
+              "PASS 62: gemma4 --kv-ram=1 overrides VX_KV_RAM=0");
+#endif
+      }
+      std::puts("PASS 62 Tri-state --kv-ram / VX_KV_RAM precedence across shared resolver, Mistral 5, and Gemma 4 verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

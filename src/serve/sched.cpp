@@ -719,6 +719,117 @@ void Scheduler::loop() {
       }
       snap_next_id = next_id_;
     }
+    if (!pending_lora.empty() || !pending_embed.empty() || !cancels.empty() || sleep_req || wake_req ||
+        !queue_.empty() || !active_.empty() || !b_.sleeping()) {
+      // Loop body guarded by top-level exception handler below so no backend failure can call std::terminate.
+    }
+    bool worked = false;
+    auto handle_tick_error = [&](bool req_scoped, int target_slot, int err_status, const std::string& what) {
+      std::vector<int> win_slots;
+      win_slots.swap(decode_window_slots_);
+      for (const auto& lp : lanes_) {
+        if (lp && lp->busy) {
+          for (const Req* lr : lp->who) {
+            if (lr && lr->slot >= 0 && std::find(win_slots.begin(), win_slots.end(), lr->slot) == win_slots.end())
+              win_slots.push_back(lr->slot);
+          }
+        }
+      }
+      if (!req_scoped) {
+        std::lock_guard lk(stat_mu_);
+        backend_faulted_ = true;
+        if (backend_fault_msg_.empty()) backend_fault_msg_ = what;
+      }
+      drain_lanes_quietly();
+      if (req_scoped) {
+        if (!win_slots.empty()) {
+          // A mid-decode-window error leaves all slots in that window with drafted state consumed before commit:
+          // close every slot in the aborted window so no sibling enters the next tick without a pending step.
+          for (auto& r : active_) {
+            if (r->state == Req::State::Done) continue;
+            if (std::find(win_slots.begin(), win_slots.end(), r->slot) == win_slots.end()) continue;
+            if (r->slot == target_slot || (target_slot < 0 && win_slots.size() == 1)) {
+              finish(*r, Finish::Error, what, err_status);
+            } else {
+              finish(*r, Finish::Error,
+                     err_status >= 500 ? what : std::string("decode window aborted due to a concurrent request error"),
+                     503);
+            }
+          }
+        } else {
+          Req* victim = nullptr;
+          if (target_slot >= 0) {
+            for (auto& r : active_)
+              if (r->slot == target_slot && r->state != Req::State::Done) {
+                victim = r.get();
+                break;
+              }
+          }
+          if (!victim && tick_prefill_id_ != 0) {
+            for (auto& r : active_)
+              if (r->id == tick_prefill_id_ && r->state != Req::State::Done) {
+                victim = r.get();
+                break;
+              }
+          }
+          if (!victim) {
+            for (auto& r : active_)
+              if (r->state == Req::State::Prefill) {
+                victim = r.get();
+                break;
+              }
+          }
+          if (!victim) {
+            for (auto& r : active_) {
+              if (r->state == Req::State::Done) continue;
+              if (!victim || r->id > victim->id) victim = r.get();
+            }
+          }
+          if (victim) finish(*victim, Finish::Error, what, err_status);
+        }
+      } else {
+        for (auto& r : active_)
+          if (r->state != Req::State::Done) finish(*r, Finish::Error, what, 503);
+      }
+      tick_prefill_id_ = 0;
+      if (backend_faulted_) {
+        std::string fmsg;
+        {
+          std::lock_guard lk(stat_mu_);
+          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+        }
+        for (auto& r : active_)
+          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      }
+      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+      if (backend_faulted_) {
+        std::string fmsg;
+        {
+          std::lock_guard lk(stat_mu_);
+          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+        }
+        for (auto& r : queue_)
+          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+        std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
+      }
+      worked = true;
+    };
+    auto fail_on_latched_fault = [&]() {
+      if (!backend_faulted_) return;
+      std::string fmsg;
+      {
+        std::lock_guard lk(stat_mu_);
+        fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+      }
+      drain_lanes_quietly();
+      for (auto& r : active_)
+        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+      for (auto& r : queue_)
+        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
+    };
+    try {
     if (!pending_lora.empty()) {
       std::vector<LoraScaleStatus> results(pending_lora.size(), LoraScaleStatus::NotFound);
       for (size_t i = 0; i < pending_lora.size(); ++i) {
@@ -752,6 +863,7 @@ void Scheduler::loop() {
             b_.wake();
           } catch (const std::exception& e) {
             latch_if_device_fault(e);
+            fail_on_latched_fault();
             er->ok = false;
             er->http_status = 503;
             er->err = e.what();
@@ -764,14 +876,26 @@ void Scheduler::loop() {
           continue;
         }
         if (any_lane_busy()) {
-          drain_lanes();
-          std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+          try {
+            drain_lanes();
+            std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+          } catch (const RequestError& re) {
+            handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
+          } catch (const DeviceFaultError& de) {
+            handle_tick_error(false, -1, 503, de.what());
+          } catch (const std::bad_alloc& ba) {
+            handle_tick_error(true, -1, 503, ba.what());
+          } catch (const std::exception& e) {
+            handle_tick_error(false, -1, 503, e.what());
+          }
+          if (backend_faulted_) fail_on_latched_fault();
         }
         if (!backend_faulted_ && b_.has_inflight_overlap()) {
           try {
             b_.abort_inflight_overlap();
           } catch (const std::exception& e) {
             latch_if_device_fault(e);
+            fail_on_latched_fault();
           }
         }
         if (backend_faulted_) {
@@ -782,12 +906,35 @@ void Scheduler::loop() {
           continue;
         }
         // Evict one parked slot if all backend slots are currently occupied by active + parked slots.
-        const int probe_s = take_slot();
+        int probe_s = -1;
+        bool probe_req_failed = false;
+        try {
+          probe_s = take_slot();
+        } catch (const RequestError& re) {
+          er->ok = false;
+          er->http_status = re.http_status > 0 ? re.http_status : 400;
+          er->err = re.what();
+          probe_req_failed = true;
+        } catch (const DeviceFaultError& de) {
+          handle_tick_error(false, -1, 503, de.what());
+        } catch (const std::bad_alloc& ba) {
+          er->ok = false;
+          er->http_status = 503;
+          er->err = ba.what();
+          probe_req_failed = true;
+        } catch (const std::exception& e) {
+          handle_tick_error(false, -1, 503, e.what());
+        }
+        if (probe_req_failed) {
+          completed_embed.push_back(std::move(er));
+          continue;
+        }
         if (probe_s >= 0) {
           try {
             b_.close(probe_s);
           } catch (const std::exception& e) {
             latch_if_device_fault(e);
+            fail_on_latched_fault();
           }
         }
         if (backend_faulted_) {
@@ -817,9 +964,14 @@ void Scheduler::loop() {
           er->err = re.what();
         } catch (const DeviceFaultError& de) {
           latch_fault(de.what());
+          fail_on_latched_fault();
           er->ok = false;
           er->http_status = 503;
           er->err = de.what();
+        } catch (const std::bad_alloc& ba) {
+          er->ok = false;
+          er->http_status = 503;
+          er->err = ba.what();
         } catch (const std::exception& e) {
           er->ok = false;
           er->http_status = 500;
@@ -929,112 +1081,6 @@ void Scheduler::loop() {
       }
       continue;
     }
-    bool worked = false;
-    auto handle_tick_error = [&](bool req_scoped, int target_slot, int err_status, const std::string& what) {
-      std::vector<int> win_slots;
-      win_slots.swap(decode_window_slots_);
-      for (const auto& lp : lanes_) {
-        if (lp && lp->busy) {
-          for (const Req* lr : lp->who) {
-            if (lr && lr->slot >= 0 && std::find(win_slots.begin(), win_slots.end(), lr->slot) == win_slots.end())
-              win_slots.push_back(lr->slot);
-          }
-        }
-      }
-      if (!req_scoped) {
-        std::lock_guard lk(stat_mu_);
-        backend_faulted_ = true;
-        if (backend_fault_msg_.empty()) backend_fault_msg_ = what;
-      }
-      drain_lanes_quietly();
-      if (req_scoped) {
-        if (!win_slots.empty()) {
-          // A mid-decode-window error leaves all slots in that window with drafted state consumed before commit:
-          // close every slot in the aborted window so no sibling enters the next tick without a pending step.
-          for (auto& r : active_) {
-            if (r->state == Req::State::Done) continue;
-            if (std::find(win_slots.begin(), win_slots.end(), r->slot) == win_slots.end()) continue;
-            if (r->slot == target_slot || (target_slot < 0 && win_slots.size() == 1)) {
-              finish(*r, Finish::Error, what, err_status);
-            } else {
-              finish(*r, Finish::Error,
-                     err_status >= 500 ? what : std::string("decode window aborted due to a concurrent request error"),
-                     503);
-            }
-          }
-        } else {
-          Req* victim = nullptr;
-          if (target_slot >= 0) {
-            for (auto& r : active_)
-              if (r->slot == target_slot && r->state != Req::State::Done) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim && tick_prefill_id_ != 0) {
-            for (auto& r : active_)
-              if (r->id == tick_prefill_id_ && r->state != Req::State::Done) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim) {
-            for (auto& r : active_)
-              if (r->state == Req::State::Prefill) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim) {
-            for (auto& r : active_) {
-              if (r->state == Req::State::Done) continue;
-              if (!victim || r->id > victim->id) victim = r.get();
-            }
-          }
-          if (victim) finish(*victim, Finish::Error, what, err_status);
-        }
-      } else {
-        for (auto& r : active_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, what, 503);
-      }
-      tick_prefill_id_ = 0;
-      if (backend_faulted_) {
-        std::string fmsg;
-        {
-          std::lock_guard lk(stat_mu_);
-          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-        }
-        for (auto& r : active_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      }
-      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-      if (backend_faulted_) {
-        std::string fmsg;
-        {
-          std::lock_guard lk(stat_mu_);
-          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-        }
-        for (auto& r : queue_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-        std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
-      }
-      worked = true;
-    };
-    auto fail_on_latched_fault = [&]() {
-      if (!backend_faulted_) return;
-      std::string fmsg;
-      {
-        std::lock_guard lk(stat_mu_);
-        fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-      }
-      drain_lanes_quietly();
-      for (auto& r : active_)
-        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-      for (auto& r : queue_)
-        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
-    };
     if (backend_faulted_) {
       fail_on_latched_fault();
     } else if (!b_.sleeping()) {
@@ -1060,9 +1106,9 @@ void Scheduler::loop() {
         !backend_faulted_ && !b_.sleeping() &&
         (sleep_pending_ || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
       sleep_pending_ = false;
-      const bool drop_pp_snaps = (b_.info().kv_bytes_per_token == 0);
-      for (size_t i = cache_.size(); i-- > 0 && !backend_faulted_;)  // parked slots (and PP snapshots cleared on sleep) go with device state
-        if (cache_[i].slot >= 0 || drop_pp_snaps) drop_cached(i);
+      const bool drop_snaps = !b_.info().snapshots_survive_sleep;
+      for (size_t i = cache_.size(); i-- > 0 && !backend_faulted_;)  // parked slots (and snapshots invalidated by sleep) go with device state
+        if (cache_[i].slot >= 0 || drop_snaps) drop_cached(i);
       if (!backend_faulted_) clear_radix_cache();
       if (!backend_faulted_) {
         try {
@@ -1072,6 +1118,55 @@ void Scheduler::loop() {
         }
       }
       if (!b_.sleeping()) idle_since = Clock::now();
+    }
+    } catch (const std::exception& e) {
+      latch_fault(e.what());
+      fail_on_latched_fault();
+      {
+        std::lock_guard lk(mu_);
+        for (auto& lr : pending_lora) {
+          if (lr && !lr->done) {
+            lr->status = LoraScaleStatus::Faulted;
+            lr->err = e.what();
+            lr->done = true;
+          }
+        }
+        for (auto& er : pending_embed) {
+          if (er && !er->done) {
+            er->ok = false;
+            er->http_status = 503;
+            er->err = backend_fault_message();
+            er->done = true;
+          }
+        }
+      }
+      lora_cv_.notify_all();
+      embed_cv_.notify_all();
+      worked = true;
+    } catch (...) {
+      latch_fault("unexpected non-standard exception in scheduler loop");
+      fail_on_latched_fault();
+      {
+        std::lock_guard lk(mu_);
+        for (auto& lr : pending_lora) {
+          if (lr && !lr->done) {
+            lr->status = LoraScaleStatus::Faulted;
+            lr->err = "scheduler loop faulted";
+            lr->done = true;
+          }
+        }
+        for (auto& er : pending_embed) {
+          if (er && !er->done) {
+            er->ok = false;
+            er->http_status = 503;
+            er->err = backend_fault_message();
+            er->done = true;
+          }
+        }
+      }
+      lora_cv_.notify_all();
+      embed_cv_.notify_all();
+      worked = true;
     }
     const int rx_held = radix_checkpoint_count();
     const bool sleeping_now = b_.sleeping();
@@ -3602,7 +3697,17 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
   const bool has_active_pre = std::any_of(active_.begin(), active_.end(),
                                           [](const auto& r) { return r && r->state != Req::State::Done; });
   if (has_active_pre) return LoraScaleStatus::Busy;
-  drain_lanes();
+  try {
+    drain_lanes();
+  } catch (const std::exception& e) {
+    latch_fault(e.what());
+    drain_lanes_quietly();
+    return LoraScaleStatus::Faulted;
+  } catch (...) {
+    latch_fault("LoRA quiesce drain_lanes failed");
+    drain_lanes_quietly();
+    return LoraScaleStatus::Faulted;
+  }
   std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
   if (!backend_faulted_ && b_.has_inflight_overlap()) {
     try {
@@ -3820,41 +3925,97 @@ LoraScaleStatus Scheduler::submit_lora_op_local(const std::shared_ptr<LoraScaleR
   return execute_lora_op_on_thread(*req);
 }
 
-LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
-                                                 std::string* bad_key_out) {
-  std::lock_guard batch_lk(lora_batch_mu_);
+Scheduler::LoraAdmitPauseGuard::LoraAdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
+  for (Scheduler* s : reps) {
+    std::lock_guard lk(s->mu_);
+    s->lora_pause_admit_.store(true, std::memory_order_release);
+  }
+}
+
+Scheduler::LoraAdmitPauseGuard::~LoraAdmitPauseGuard() {
+  for (Scheduler* s : reps) {
+    {
+      std::lock_guard lk(s->mu_);
+      s->lora_pause_admit_.store(false, std::memory_order_release);
+    }
+    s->cv_.notify_all();
+  }
+}
+
+std::vector<Scheduler*> Scheduler::collect_replicas() {
   std::vector<Scheduler*> all_reps;
   all_reps.reserve(1 + peer_replicas_.size());
   all_reps.push_back(this);
   for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+  return all_reps;
+}
 
-  // Phase 0: Pause admission across all replicas so new requests cannot race with LoRA updates or rollback.
-  struct AdmitPauseGuard {
-    std::vector<Scheduler*>& reps;
-    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
-      for (Scheduler* s : reps) {
-        std::lock_guard lk(s->mu_);
-        s->lora_pause_admit_.store(true, std::memory_order_release);
-      }
-    }
-    ~AdmitPauseGuard() {
-      for (Scheduler* s : reps) {
-        {
-          std::lock_guard lk(s->mu_);
-          s->lora_pause_admit_.store(false, std::memory_order_release);
-        }
-        s->cv_.notify_all();
-      }
-    }
-  } pause_guard(all_reps);
-
-  // Phase 1: Barrier-quiesce every replica and reject immediately with 0 mutations if any replica is faulted or busy.
-  for (Scheduler* s : all_reps) {
+LoraScaleStatus Scheduler::quiesce_replicas_locked(const std::vector<Scheduler*>& reps) {
+  for (Scheduler* s : reps) {
     auto qreq = std::make_shared<LoraScaleReq>();
     qreq->op = LoraOp::QuiesceCheck;
     const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
     if (qst != LoraScaleStatus::Ok) return qst;
   }
+  return LoraScaleStatus::Ok;
+}
+
+LoraScaleStatus Scheduler::publish_primary_lora_locked(const std::vector<Scheduler*>& reps) {
+  if (reps.size() <= 1) return LoraScaleStatus::Ok;
+  auto preq = std::make_shared<LoraScaleReq>();
+  preq->op = LoraOp::PublishState;
+  return reps[0]->submit_lora_op_local(preq);
+}
+
+bool Scheduler::rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target,
+                                           bool defer_publish) {
+  auto pub = std::make_shared<LoraScaleReq>();
+  pub->op = LoraOp::PublishState;
+  if (rep->submit_lora_op_local(pub) != LoraScaleStatus::Ok) return false;
+  const std::vector<LoraAdapterState> cur = rep->lora_adapters_state();
+  size_t prefix = 0;
+  while (prefix < cur.size() && prefix < target.size() &&
+         cur[prefix].name == target[prefix].name && cur[prefix].path == target[prefix].path) {
+    ++prefix;
+  }
+  // Unload mismatched suffix in reverse index order, then re-load original suffix in exact order & scales.
+  for (size_t u = cur.size(); u-- > prefix;) {
+    auto ureq = std::make_shared<LoraScaleReq>();
+    ureq->op = LoraOp::UnloadAdapter;
+    ureq->path_or_key = std::to_string(u);
+    ureq->defer_publish = defer_publish;
+    if (rep->submit_lora_op_local(ureq) != LoraScaleStatus::Ok) return false;
+  }
+  for (size_t k = prefix; k < target.size(); ++k) {
+    const std::string key = !target[k].path.empty() ? target[k].path : target[k].name;
+    if (key.empty()) return false;
+    auto lreq = std::make_shared<LoraScaleReq>();
+    lreq->op = LoraOp::LoadAdapter;
+    lreq->path_or_key = key;
+    lreq->scale = target[k].scale;
+    lreq->defer_publish = defer_publish;
+    if (rep->submit_lora_op_local(lreq) != LoraScaleStatus::Ok) return false;
+  }
+  // Verify restored scales & names match `target` exactly.
+  auto pub2 = std::make_shared<LoraScaleReq>();
+  pub2->op = LoraOp::PublishState;
+  if (rep->submit_lora_op_local(pub2) != LoraScaleStatus::Ok) return false;
+  const std::vector<LoraAdapterState> after = rep->lora_adapters_state();
+  if (after.size() != target.size()) return false;
+  for (size_t i = 0; i < target.size(); ++i) {
+    if (after[i].name != target[i].name || std::fabs(after[i].scale - target[i].scale) > 1e-5f) return false;
+  }
+  return true;
+}
+
+LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
+                                                 std::string* bad_key_out) {
+  std::lock_guard batch_lk(lora_batch_mu_);
+  std::vector<Scheduler*> all_reps = collect_replicas();
+  LoraAdmitPauseGuard pause_guard(all_reps);
+
+  // Phase 1: Barrier-quiesce every replica and reject immediately with 0 mutations if any replica is faulted or busy.
+  if (const LoraScaleStatus qst = quiesce_replicas_locked(all_reps); qst != LoraScaleStatus::Ok) return qst;
 
   // Phase 2: Validate EVERY requested adapter identifier & scale against typed adapter state across all replicas.
   std::vector<std::vector<LoraAdapterState>> ads_all;
@@ -3946,14 +4107,9 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
       return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (multi_rep) {
-    auto preq = std::make_shared<LoraScaleReq>();
-    preq->op = LoraOp::PublishState;
-    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
-    if (pst != LoraScaleStatus::Ok) {
-      (void)rollback_replicas(all_reps.size());
-      return LoraScaleStatus::Faulted;
-    }
+  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+    (void)rollback_replicas(all_reps.size());
+    return LoraScaleStatus::Faulted;
   }
   return LoraScaleStatus::Ok;
 }
@@ -3968,38 +4124,26 @@ bool Scheduler::set_lora_scale(const std::string& name_or_idx, float scale) {
 
 LoraScaleStatus Scheduler::load_lora_adapter(const std::string& path, float scale, std::string& err) {
   std::lock_guard batch_lk(lora_batch_mu_);
-  std::vector<Scheduler*> all_reps;
-  all_reps.reserve(1 + peer_replicas_.size());
-  all_reps.push_back(this);
-  for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+  std::vector<Scheduler*> all_reps = collect_replicas();
+  LoraAdmitPauseGuard pause_guard(all_reps);
 
-  struct AdmitPauseGuard {
-    std::vector<Scheduler*>& reps;
-    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
-      for (Scheduler* s : reps) {
-        std::lock_guard lk(s->mu_);
-        s->lora_pause_admit_.store(true, std::memory_order_release);
-      }
-    }
-    ~AdmitPauseGuard() {
-      for (Scheduler* s : reps) {
-        {
-          std::lock_guard lk(s->mu_);
-          s->lora_pause_admit_.store(false, std::memory_order_release);
-        }
-        s->cv_.notify_all();
-      }
-    }
-  } pause_guard(all_reps);
+  if (const LoraScaleStatus qst = quiesce_replicas_locked(all_reps); qst != LoraScaleStatus::Ok) return qst;
 
-  for (Scheduler* s : all_reps) {
-    auto qreq = std::make_shared<LoraScaleReq>();
-    qreq->op = LoraOp::QuiesceCheck;
-    const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
-    if (qst != LoraScaleStatus::Ok) return qst;
-  }
+  std::vector<std::vector<LoraAdapterState>> prev_all;
+  prev_all.reserve(all_reps.size());
+  for (Scheduler* s : all_reps) prev_all.push_back(s->lora_adapters_state());
 
   const bool multi_rep = all_reps.size() > 1;
+  auto rollback_loads = [&](size_t count) -> bool {
+    bool all_ok = true;
+    for (size_t j = 0; j < count; ++j) {
+      if (!rollback_replica_lora_list(all_reps[j], prev_all[j], false)) {
+        all_reps[j]->latch_fault("LoRA hot-load rollback failed across replicas");
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  };
   for (size_t i = 0; i < all_reps.size(); ++i) {
     auto lreq = std::make_shared<LoraScaleReq>();
     lreq->op = LoraOp::LoadAdapter;
@@ -4009,74 +4153,87 @@ LoraScaleStatus Scheduler::load_lora_adapter(const std::string& path, float scal
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(lreq);
     if (st != LoraScaleStatus::Ok) {
       err = lreq->err;
-      for (size_t j = 0; j < i; ++j) {
-        auto ureq = std::make_shared<LoraScaleReq>();
-        ureq->op = LoraOp::UnloadAdapter;
-        ureq->path_or_key = path;
-        (void)all_reps[j]->submit_lora_op_local(ureq);
-      }
-      return st;
+      const bool rb_ok = rollback_loads(i);
+      return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (multi_rep) {
-    auto preq = std::make_shared<LoraScaleReq>();
-    preq->op = LoraOp::PublishState;
-    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
-    if (pst != LoraScaleStatus::Ok) return LoraScaleStatus::Faulted;
+  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+    (void)rollback_loads(all_reps.size());
+    return LoraScaleStatus::Faulted;
   }
   return LoraScaleStatus::Ok;
 }
 
 LoraScaleStatus Scheduler::unload_lora_adapter(const std::string& name_or_idx, std::string& err) {
   std::lock_guard batch_lk(lora_batch_mu_);
-  std::vector<Scheduler*> all_reps;
-  all_reps.reserve(1 + peer_replicas_.size());
-  all_reps.push_back(this);
-  for (auto& p : peer_replicas_) all_reps.push_back(p.get());
+  std::vector<Scheduler*> all_reps = collect_replicas();
+  LoraAdmitPauseGuard pause_guard(all_reps);
 
-  struct AdmitPauseGuard {
-    std::vector<Scheduler*>& reps;
-    explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
-      for (Scheduler* s : reps) {
-        std::lock_guard lk(s->mu_);
-        s->lora_pause_admit_.store(true, std::memory_order_release);
-      }
-    }
-    ~AdmitPauseGuard() {
-      for (Scheduler* s : reps) {
-        {
-          std::lock_guard lk(s->mu_);
-          s->lora_pause_admit_.store(false, std::memory_order_release);
+  if (const LoraScaleStatus qst = quiesce_replicas_locked(all_reps); qst != LoraScaleStatus::Ok) return qst;
+
+  // Phase 2: Snapshot adapter list on all replicas and pre-validate target identically across all replicas.
+  std::vector<std::vector<LoraAdapterState>> prev_all;
+  prev_all.reserve(all_reps.size());
+  for (Scheduler* s : all_reps) prev_all.push_back(s->lora_adapters_state());
+  const auto& ads0 = prev_all[0];
+  int target_idx = -1;
+  if (!ads0.empty()) {
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < ads0.size()) {
+      target_idx = static_cast<int>(idx);
+    } else {
+      for (size_t i = 0; i < ads0.size(); ++i) {
+        if (ads0[i].name == name_or_idx || (!ads0[i].path.empty() && ads0[i].path == name_or_idx)) {
+          target_idx = static_cast<int>(i);
+          break;
         }
-        s->cv_.notify_all();
       }
     }
-  } pause_guard(all_reps);
-
-  for (Scheduler* s : all_reps) {
-    auto qreq = std::make_shared<LoraScaleReq>();
-    qreq->op = LoraOp::QuiesceCheck;
-    const LoraScaleStatus qst = s->submit_lora_op_local(qreq);
-    if (qst != LoraScaleStatus::Ok) return qst;
+  }
+  bool valid_all = (target_idx >= 0);
+  if (valid_all) {
+    for (size_t r = 1; r < prev_all.size(); ++r) {
+      if (static_cast<size_t>(target_idx) >= prev_all[r].size() ||
+          prev_all[r][static_cast<size_t>(target_idx)].name != ads0[static_cast<size_t>(target_idx)].name) {
+        valid_all = false;
+        break;
+      }
+    }
+  }
+  if (!valid_all) {
+    err = "not_found";
+    return LoraScaleStatus::NotFound;
   }
 
   const bool multi_rep = all_reps.size() > 1;
+  auto rollback_unloads = [&](size_t count) -> bool {
+    bool all_ok = true;
+    for (size_t j = 0; j < count; ++j) {
+      if (!rollback_replica_lora_list(all_reps[j], prev_all[j], false)) {
+        all_reps[j]->latch_fault("LoRA hot-unload rollback failed across replicas");
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  };
+  const std::string canonical_idx = std::to_string(target_idx);
   for (size_t i = 0; i < all_reps.size(); ++i) {
     auto ureq = std::make_shared<LoraScaleReq>();
     ureq->op = LoraOp::UnloadAdapter;
-    ureq->path_or_key = name_or_idx;
+    ureq->path_or_key = canonical_idx;
     ureq->defer_publish = (multi_rep && i == 0);
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(ureq);
     if (st != LoraScaleStatus::Ok) {
       err = ureq->err;
-      return st;
+      const bool rb_ok = rollback_unloads(i);
+      return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (multi_rep) {
-    auto preq = std::make_shared<LoraScaleReq>();
-    preq->op = LoraOp::PublishState;
-    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
-    if (pst != LoraScaleStatus::Ok) return LoraScaleStatus::Faulted;
+  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+    (void)rollback_unloads(all_reps.size());
+    return LoraScaleStatus::Faulted;
   }
   return LoraScaleStatus::Ok;
 }

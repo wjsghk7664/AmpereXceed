@@ -715,14 +715,15 @@ void HttpServer::start() {
   }
   const int threads = std::max(4, m.c.threads);
   m.max_concurrent_req = threads;
-  m.svr.new_task_queue = [threads] {
-    // Reserve 2 extra worker threads so /health, /slots, /props, /metrics, and /v1/cancel remain responsive
-    // even when all `threads` inference slots are saturated.
-    return new httplib::ThreadPool(static_cast<size_t>(threads + 2), 0, static_cast<size_t>(threads) * 4);
+  const size_t pool_threads = static_cast<size_t>(std::max(threads * 2 + 4, threads + 16));
+  m.svr.new_task_queue = [pool_threads] {
+    // Decouple connection worker pool from `max_concurrent_req` (`threads`) so idle HTTP/1.1 Keep-Alive
+    // sockets cannot starve /health, /slots, /props, /metrics, /v1/cancel, or new inference admissions.
+    return new httplib::ThreadPool(pool_threads, 0, pool_threads * 4);
   };
   m.svr.set_read_timeout(m.c.read_timeout_s > 0 ? m.c.read_timeout_s : 30);
-  m.svr.set_keep_alive_timeout(m.c.keep_alive_timeout_s > 0 ? m.c.keep_alive_timeout_s : 60);
-  m.svr.set_keep_alive_max_count(static_cast<size_t>(m.c.keep_alive_max_count > 0 ? m.c.keep_alive_max_count : 1000));
+  m.svr.set_keep_alive_timeout(m.c.keep_alive_timeout_s > 0 ? m.c.keep_alive_timeout_s : 5);
+  m.svr.set_keep_alive_max_count(static_cast<size_t>(m.c.keep_alive_max_count > 0 ? m.c.keep_alive_max_count : 100));
   m.svr.set_header_read_timeout(m.c.header_read_timeout_ms > 0 ? m.c.header_read_timeout_ms : 10000);
   m.svr.set_write_timeout(m.c.write_timeout_s > 0 ? m.c.write_timeout_s : 600);
   const size_t max_payload_mib = static_cast<size_t>(m.c.payload_max_mib > 0 ? m.c.payload_max_mib : 64);

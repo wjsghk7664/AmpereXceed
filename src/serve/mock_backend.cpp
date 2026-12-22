@@ -70,7 +70,9 @@ class MockBackend final : public Backend {
     info_.max_context = c_.max_context;
     info_.max_rows = c_.max_rows;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = !c_.clear_snapshots_on_sleep;
     info_.snapshot_bytes = 0;
+    info_.kv_bytes_per_token = c_.kv_bytes_per_token;
     info_.drafter = c_.drafter;
     info_.mode = c_.mode.empty() ? "mock" : c_.mode;
     info_.page_tokens = std::max(1, c_.page_tokens);
@@ -177,6 +179,7 @@ class MockBackend final : public Backend {
   void decode_wait(int lane) override {
     auto& th = lanes_.at(static_cast<size_t>(lane));
     if (th.joinable()) th.join();
+    if (c_.decode_wait_hook) c_.decode_wait_hook(lane);
   }
   ~MockBackend() override {
     for (auto& th : lanes_)
@@ -364,6 +367,10 @@ class MockBackend final : public Backend {
 
   bool sleep() override {
     sleeping_.store(true, std::memory_order_release);
+    if (c_.clear_snapshots_on_sleep) {
+      snaps_.clear();
+      next_snap_ = 1;
+    }
     return true;
   }
   bool wake() override {
@@ -436,6 +443,7 @@ class MockBackend final : public Backend {
   }
 
   bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (c_.lora_load_hook && !c_.lora_load_hook(path, scale, err)) return false;
     if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
       err = "invalid LoRA path or scale";
       return false;
@@ -457,6 +465,7 @@ class MockBackend final : public Backend {
     return true;
   }
   bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    if (c_.lora_unload_hook && !c_.lora_unload_hook(name_or_idx, err)) return false;
     std::lock_guard lk(lora_mu_);
     if (lora_adapters_.empty()) {
       err = "not_found";

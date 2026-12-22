@@ -100,10 +100,23 @@ class KernelRecord:
     barriers: int = 0
     has_regs_metric: bool = False
     has_spill_metric: bool = False
+    unmeasured_occurrences: int = 0
 
     @property
     def is_measured(self) -> bool:
-        return self.has_regs_metric or self.has_spill_metric
+        if self.is_entry:
+            return self.has_regs_metric and self.has_spill_metric and self.unmeasured_occurrences == 0
+        return self.has_spill_metric and self.unmeasured_occurrences == 0
+
+    def missing_metrics_label(self) -> str:
+        missing: List[str] = []
+        if self.is_entry and not self.has_regs_metric:
+            missing.append("missing_regs")
+        if not self.has_spill_metric:
+            missing.append("missing_spills")
+        if not missing and self.unmeasured_occurrences > 0:
+            missing.append(f"unmeasured_occurrences={self.unmeasured_occurrences}")
+        return ",".join(missing) or "unmeasured"
 
     @property
     def total_spill_bytes(self) -> int:
@@ -114,8 +127,8 @@ class KernelRecord:
         return f"{self.arch}::{normalize_mangled(self.mangled)}"
 
 
-def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
-    """Parse ptxas -v diagnostic lines into deduplicated per-(arch, symbol) KernelRecords."""
+def parse_ptxas_log_raw(lines: Iterable[str]) -> List[KernelRecord]:
+    """Parse ptxas -v diagnostic lines into raw per-occurrence KernelRecords (before deduplication)."""
     records: List[KernelRecord] = []
     cur_entry: Optional[KernelRecord] = None
     cur_props_target: Optional[KernelRecord] = None
@@ -171,13 +184,33 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
                 cur_entry.barriers = max(cur_entry.barriers, int(mb.group(1)))
             continue
 
-    # Merge duplicates (e.g. same template instantiated across multiple TUs) keeping worst-case metrics.
+    return records
+
+
+def merge_ptxas_records(raw_records: Sequence[KernelRecord]) -> List[KernelRecord]:
+    """Deduplicate raw records by (arch, normalized_symbol) keeping worst-case metrics and unmeasured counts."""
     merged: Dict[Tuple[str, str], KernelRecord] = {}
-    for rec in records:
+    for rec in raw_records:
         key = (rec.arch, normalize_mangled(rec.mangled))
+        unmeas_inc = 0 if rec.is_measured else 1
         prev = merged.get(key)
         if prev is None:
-            merged[key] = rec
+            merged[key] = KernelRecord(
+                mangled=rec.mangled,
+                arch=rec.arch,
+                is_entry=rec.is_entry,
+                demangled=rec.demangled,
+                regs=rec.regs,
+                lmem=rec.lmem,
+                stack_frame=rec.stack_frame,
+                spill_stores=rec.spill_stores,
+                spill_loads=rec.spill_loads,
+                smem=rec.smem,
+                barriers=rec.barriers,
+                has_regs_metric=rec.has_regs_metric,
+                has_spill_metric=rec.has_spill_metric,
+                unmeasured_occurrences=unmeas_inc,
+            )
         else:
             prev.is_entry = prev.is_entry or rec.is_entry
             prev.regs = max(prev.regs, rec.regs)
@@ -189,8 +222,14 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
             prev.barriers = max(prev.barriers, rec.barriers)
             prev.has_regs_metric = prev.has_regs_metric or rec.has_regs_metric
             prev.has_spill_metric = prev.has_spill_metric or rec.has_spill_metric
+            prev.unmeasured_occurrences += unmeas_inc
 
     return list(merged.values())
+
+
+def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
+    """Parse ptxas -v diagnostic lines into deduplicated per-(arch, symbol) KernelRecords."""
+    return merge_ptxas_records(parse_ptxas_log_raw(lines))
 
 
 def demangle_symbols(symbols: Sequence[str]) -> Dict[str, str]:
@@ -401,7 +440,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             all_lines.extend(lf.read_text(encoding="utf-8", errors="replace").splitlines())
 
-    records = parse_ptxas_log(all_lines)
+    raw_records = parse_ptxas_log_raw(all_lines)
+    records = merge_ptxas_records(raw_records)
     populate_demangled(records)
 
     defaults = AuditThresholds(
@@ -431,21 +471,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.require_kernels:
-        measured_entries = [r for r in records if r.is_entry and r.is_measured]
-        if not measured_entries:
+        measured_raw_entries = [r for r in raw_records if r.is_entry and r.is_measured]
+        if not measured_raw_entries:
             print(
-                "ERROR: ptxas audit parsed 0 measured entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v or truncated log?)",
+                "ERROR: ptxas audit parsed 0 fully-measured entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v or truncated log?)",
                 file=sys.stderr,
             )
             return 2
-        unmeasured_entries = [r for r in records if r.is_entry and not r.is_measured]
-        if unmeasured_entries:
+        unmeasured_raw = [r for r in raw_records if not r.is_measured]
+        if unmeasured_raw:
+            populate_demangled(unmeasured_raw)
             print(
-                f"ERROR: ptxas audit found {len(unmeasured_entries)} unmeasured entry kernel(s) missing register/spill lines:",
+                f"ERROR: ptxas audit found {len(unmeasured_raw)} unmeasured ptxas record(s) missing register/spill metrics:",
                 file=sys.stderr,
             )
-            for rec in sorted(unmeasured_entries, key=lambda r: (r.arch, normalize_mangled(r.mangled)))[:20]:
-                print(f"  [UNMEASURED] {rec.arch} {rec.demangled or rec.mangled}", file=sys.stderr)
+            for rec in sorted(unmeasured_raw, key=lambda r: (r.arch, normalize_mangled(r.mangled)))[:20]:
+                print(
+                    f"  [UNMEASURED] {rec.arch} ({rec.missing_metrics_label()}) {rec.demangled or rec.mangled}",
+                    file=sys.stderr,
+                )
             return 2
 
     allowlist = load_allowlist(args.allowlist)

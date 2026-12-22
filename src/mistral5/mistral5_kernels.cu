@@ -4463,13 +4463,39 @@ __device__ __forceinline__ unsigned long long m5_gtime() {
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
   return t;
 }
-__device__ __forceinline__ void m5_st_u2_vol(uint2* p, uint2 v) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+__device__ __forceinline__ void m5_st_u32_rel_sys(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
-__device__ __forceinline__ uint2 m5_ld_u2_vol(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+__device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
+  uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(p) : "memory");
+#endif
   return v;
+}
+// Release/acquire LL8 packet helpers (PTX ISA §8.2.4 / §8.4.2 / §8.9):
+// Store payload (.x) first, then publish sequence tag (.y) via st.release.sys;
+// receivers poll .y via ld.acquire.sys before reading payload (.x) with cache-bypass cv load.
+__device__ __forceinline__ void m5_st_u2_vol(uint2* p, uint2 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
+  m5_st_u32_rel_sys(u + 1, v.y);
+}
+__device__ __forceinline__ uint32_t m5_ld_ll8_seq_acq(const uint2* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  return m5_ld_u32_acq_sys(u + 1);
+}
+__device__ __forceinline__ uint32_t m5_ld_ll8_payload(const uint2* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint32_t val;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
+  return val;
 }
 __device__ __forceinline__ void m5_st_u32_vol(uint32_t* p, uint32_t v) {
   asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
@@ -4502,22 +4528,6 @@ __device__ __forceinline__ float2 m5_bf16x2_to_f32x2(uint32_t bits) {
 #else
   return make_float2(__uint_as_float((bits & 0xFFFFu) << 16), __uint_as_float(bits & 0xFFFF0000u));
 #endif
-}
-__device__ __forceinline__ void m5_st_u32_rel_sys(uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-#else
-  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-#endif
-}
-__device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
-  uint32_t v;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#else
-  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(p) : "memory");
-#endif
-  return v;
 }
 // Release/acquire LL16 packet helpers (PTX ISA memory consistency):
 // Store payload words (.x/.y/.z) first, then publish sequence tag (.w) via st.release.sys;
@@ -4588,9 +4598,8 @@ __device__ __forceinline__ uint2* m5_sel8_u2(const Ll8Peers8& peers, int idx) {
 __device__ __forceinline__ uint2 m5_ll8_spin_wait(const uint2* mp, uint32_t seq, bool is_host_ring,
                                                   unsigned long long& t_end, bool& timed_out) {
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
-  uint2 rv;
   uint32_t spins = 0u;
-  while ((rv = m5_ld_u2_vol(mp)).y != seq) {
+  while (m5_ld_ll8_seq_acq(mp) != seq) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     if (is_host_ring) __nanosleep(32);
 #endif
@@ -4598,11 +4607,11 @@ __device__ __forceinline__ uint2 m5_ll8_spin_wait(const uint2* mp, uint32_t seq,
       if (!t_end) t_end = m5_gtime() + kTimeoutNs;
       else if (m5_gtime() > t_end) {
         timed_out = true;
-        return rv;
+        return make_uint2(0u, 0u);
       }
     }
   }
-  return rv;
+  return make_uint2(m5_ld_ll8_payload(mp), seq);
 }
 
 // Coalesced 128-bit Block-Flag Host-Ring FP16 AllReduce (LL128-F16):

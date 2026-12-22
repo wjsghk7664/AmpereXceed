@@ -176,13 +176,33 @@ __device__ __forceinline__ void s7_st_rel_gpu64(uint64_t* p, uint64_t v) {
 #endif
 }
 
+// Release/acquire LL8 packet helpers (PTX ISA §8.2.4 / §8.4.2 / §8.9):
+// Write payload word (.x) first, then publish sequence tag (.y) with system-scope release;
+// receivers poll .y with system-scope acquire before reading payload (.x) with cache-bypass cv load.
 __device__ __forceinline__ void s7_st_u2_vol(uint2* p, uint2 v) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#endif
 }
-__device__ __forceinline__ uint2 s7_ld_u2_vol(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-  return v;
+__device__ __forceinline__ uint32_t s7_ld_ll8_seq_acq(const uint2* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint32_t seq;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(seq) : "l"(u + 1) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(seq) : "l"(u + 1) : "memory");
+#endif
+  return seq;
+}
+__device__ __forceinline__ uint32_t s7_ld_ll8_payload(const uint2* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint32_t val;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
+  return val;
 }
 // Release/acquire LL16 packet helpers (PTX ISA §8.2.4 / §8.4.2 / §8.9):
 // Write the 3 FP32 payload words first, then publish sequence tag (.w) with system-scope release;
@@ -1446,16 +1466,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_hc_down_kernel(
       acc += val;
     } else {
       const uint2* mp = my_base + static_cast<size_t>(p) * stride + idx;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (host) __nanosleep(32);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
           else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
         }
       }
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
   }
   if (c < hc_rank) {
@@ -1502,16 +1521,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_hc_mix_kernel(
       acc += part;
     } else {
       const uint2* mp = my_base + static_cast<size_t>(p) * stride + idx;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (host) __nanosleep(32);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
           else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
         }
       }
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
   }
   mixed[idx] = acc / static_cast<float>(d.HC);
@@ -1550,16 +1568,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_kernel(
       acc += val;
     } else {
       const uint2* mp = my_base + static_cast<size_t>(p) * stride + idx;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (host) __nanosleep(32);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
           else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
         }
       }
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
   }
   for (int s = 0; s < d.HC; ++s) {
@@ -1607,16 +1624,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_kernel(
       acc += part;
     } else {
       const uint2* mp = my_base + static_cast<size_t>(p) * stride + idx;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (host) __nanosleep(32);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
           else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
         }
       }
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
   }
   if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
@@ -1688,9 +1704,8 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_allreduce_inject_ss4_kernel(
         continue;
       }
       const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (is_host) __nanosleep(256);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
@@ -1698,7 +1713,7 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_allreduce_inject_ss4_kernel(
         }
       }
       if (timed_out) break;
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
     if (__syncthreads_or(timed_out)) return;
 #pragma unroll
@@ -1775,9 +1790,8 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_allreduce_moe_inject_ss4_kernel
         continue;
       }
       const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (is_host) __nanosleep(256);
         if ((++spins & 16383u) == 0u) {
           if (!t_end) t_end = s7_gtime() + kWaitNs;
@@ -1785,7 +1799,7 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_allreduce_moe_inject_ss4_kernel
         }
       }
       if (timed_out) break;
-      acc += __uint_as_float(rv.x);
+      acc += __uint_as_float(s7_ld_ll8_payload(mp));
     }
     if (__syncthreads_or(timed_out)) return;
     if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
@@ -1863,9 +1877,8 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_f16_allreduce_inject_ss4_kernel
           continue;
         }
         const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp) != seq) {
           if (is_host) __nanosleep(256);
           else if ((spins & 31u) == 31u) __nanosleep(32);
           if ((++spins & 16383u) == 0u) {
@@ -1874,7 +1887,7 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_f16_allreduce_inject_ss4_kernel
           }
         }
         if (timed_out) break;
-        const float2 fp = __half22float2(s7_u32_to_half2(rv.x));
+        const float2 fp = __half22float2(s7_u32_to_half2(s7_ld_ll8_payload(mp)));
         a0 += fp.x; a1 += fp.y;
       }
       if (!timed_out) {
@@ -1969,9 +1982,8 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_f16_allreduce_moe_inject_ss4_ke
           continue;
         }
         const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp) != seq) {
           if (is_host) __nanosleep(256);
           else if ((spins & 31u) == 31u) __nanosleep(32);
           if ((++spins & 16383u) == 0u) {
@@ -1980,7 +1992,7 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_f16_allreduce_moe_inject_ss4_ke
           }
         }
         if (timed_out) break;
-        const float2 fp = __half22float2(s7_u32_to_half2(rv.x));
+        const float2 fp = __half22float2(s7_u32_to_half2(s7_ld_ll8_payload(mp)));
         a0 += fp.x; a1 += fp.y;
       }
       if (!timed_out) {
@@ -2019,10 +2031,10 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_f16_allreduce_moe_inject_ss4_ke
   }
 }
 
-// Wave 3 NVLink LL16 (128-bit st.volatile.global.v4.u32 / ld.volatile.global.v4.u32):
-// Packs 3 FP32 values + 32-bit seq tag per 16B atomic NVLink transaction -> 3x fewer volatile pushes/polls,
-// bit-identical FP32 rank-ordered reduction, zero extra VRAM (reuses 16B-aligned peer_ll8 buffer with 33% slack).
-// Runtime tv->host != 0u fallback uses single-copy-atomic 8B uint2 {val, seq} with __nanosleep() if
+// Wave 3 NVLink LL16 (release/acquire 16B packet: payload words first, then st.release.sys seq tag):
+// Packs 3 FP32 values (or 6 FP16 values) + 32-bit seq tag per 16B packet -> 3x-6x fewer pushes/polls,
+// bit-identical rank-ordered reduction, zero extra VRAM (reuses 16B-aligned peer_ll8 buffer with 33% slack).
+// Runtime tv->host != 0u fallback uses release/acquire 8B uint2 {val, seq} with __nanosleep() if
 // link_tp_ep_stages() downgraded to host_mailbox after CUDA Graph capture.
 __device__ __forceinline__ bool tp_ll16_host_allreduce3(
     const TpEpView* tv, uint32_t epoch, int sync_id, size_t base, size_t total,
@@ -2053,16 +2065,15 @@ __device__ __forceinline__ bool tp_ll16_host_allreduce3(
           acc += v[k];
         } else {
           const uint2* mp = slot_base + static_cast<size_t>(p) * stride;
-          uint2 rv;
           uint32_t spins = 0;
-          while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+          while (s7_ld_ll8_seq_acq(mp) != seq) {
             __nanosleep(32);
             if ((++spins & 16383u) == 0u) {
               if (!t_end) t_end = s7_gtime() + kWaitNs;
               else if (s7_gtime() > t_end) { st[5] = 1ull; return false; }
             }
           }
-          acc += __uint_as_float(rv.x);
+          acc += __uint_as_float(s7_ld_ll8_payload(mp));
         }
       }
       a[k] = acc;
@@ -2390,9 +2401,8 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
       for (int p = 0; p < WORLD; ++p) {
         if (p == rank) { acc += val; continue; }
         const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp) != seq) {
           __nanosleep(256);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
@@ -2400,7 +2410,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
           }
         }
         if (timed_out) break;
-        acc += __uint_as_float(rv.x);
+        acc += __uint_as_float(s7_ld_ll8_payload(mp));
       }
       if (__syncthreads_or(timed_out)) return;
     } else {
@@ -2584,9 +2594,8 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
       for (int p = 0; p < WORLD; ++p) {
         if (p == rank) { acc += part; continue; }
         const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp) != seq) {
           __nanosleep(256);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
@@ -2594,7 +2603,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
           }
         }
         if (timed_out) break;
-        acc += __uint_as_float(rv.x);
+        acc += __uint_as_float(s7_ld_ll8_payload(mp));
       }
       if (__syncthreads_or(timed_out)) return;
     } else {
@@ -2912,9 +2921,8 @@ __global__ void __launch_bounds__(256) tp_ll16_poll_inject_ss4_kernel(
 #pragma unroll
     for (int p = 0; p < WORLD; ++p) {
       const uint2* mp = my_base + static_cast<size_t>(p) * stride;
-      uint2 rv;
       uint32_t spins = 0;
-      while ((rv = s7_ld_u2_vol(mp)).y != seq) {
+      while (s7_ld_ll8_seq_acq(mp) != seq) {
         if (is_host) __nanosleep(256);
         else if ((spins & 31u) == 31u) __nanosleep(32);
         if ((++spins & 16383u) == 0u) {
@@ -2923,7 +2931,7 @@ __global__ void __launch_bounds__(256) tp_ll16_poll_inject_ss4_kernel(
         }
       }
       if (timed_out) break;
-      acc += __half2float(__ushort_as_half(static_cast<uint16_t>(rv.x & 0xffffu)));
+      acc += __half2float(__ushort_as_half(static_cast<uint16_t>(s7_ld_ll8_payload(mp) & 0xffffu)));
     }
     if (__syncthreads_or(timed_out)) return;
 #pragma unroll
@@ -3008,16 +3016,15 @@ __global__ void __launch_bounds__(256, 4) tp_ll8_allreduce_inject_hcnorm_kernel(
       float pv[4];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp + c)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp + c) != seq) {
           if (host) __nanosleep(32);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
-            else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; rv.x = 0u; break; }
+            else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
           }
         }
-        pv[c] = __uint_as_float(rv.x);
+        pv[c] = timed_out ? 0.f : __uint_as_float(s7_ld_ll8_payload(mp + c));
       }
       a0 += pv[0]; a1 += pv[1]; a2 += pv[2]; a3 += pv[3];
     }
@@ -3146,16 +3153,15 @@ __global__ void __launch_bounds__(256, 4) tp_ll8_allreduce_moe_inject_hcnorm_ker
       float pv[4];
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        uint2 rv;
         uint32_t spins = 0;
-        while ((rv = s7_ld_u2_vol(mp + c)).y != seq) {
+        while (s7_ld_ll8_seq_acq(mp + c) != seq) {
           if (host) __nanosleep(32);
           if ((++spins & 16383u) == 0u) {
             if (!t_end) t_end = s7_gtime() + kWaitNs;
-            else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; rv.x = 0u; break; }
+            else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
           }
         }
-        pv[c] = __uint_as_float(rv.x);
+        pv[c] = timed_out ? 0.f : __uint_as_float(s7_ld_ll8_payload(mp + c));
       }
       a0 += pv[0]; a1 += pv[1]; a2 += pv[2]; a3 += pv[3];
     }

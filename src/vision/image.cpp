@@ -1041,4 +1041,83 @@ Gemma4PatchBatch preprocess_gemma4_image(const RgbImage& img,
   return out;
 }
 
+PixtralPatchBatch preprocess_pixtral_image(const RgbImage& img,
+                                           int patch_size,
+                                           int spatial_merge_size,
+                                           int longest_edge,
+                                           int64_t max_pixels,
+                                           const float mean[3],
+                                           const float stdv[3]) {
+  if (img.width <= 0 || img.height <= 0 || patch_size <= 0 || spatial_merge_size <= 0 || longest_edge <= 0) {
+    fail("vision: invalid pixtral preprocess inputs {}x{} patch={} merge={} max_side={}",
+         img.width, img.height, patch_size, spatial_merge_size, longest_edge);
+  }
+  constexpr float kClipMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  constexpr float kClipStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  const float* m = mean ? mean : kClipMean;
+  const float* s = stdv ? stdv : kClipStd;
+
+  int h = img.height;
+  int w = img.width;
+  double ratio = std::max(static_cast<double>(h) / static_cast<double>(longest_edge),
+                          static_cast<double>(w) / static_cast<double>(longest_edge));
+  if (max_pixels > 0) {
+    const double px_ratio = std::sqrt((static_cast<double>(h) * static_cast<double>(w)) / static_cast<double>(max_pixels));
+    if (px_ratio > ratio) ratio = px_ratio;
+  }
+  if (ratio > 1.0) {
+    h = std::max(1, static_cast<int>(std::floor(static_cast<double>(h) / ratio)));
+    w = std::max(1, static_cast<int>(std::floor(static_cast<double>(w) / ratio)));
+  }
+
+  // Pixtral `_num_image_tokens` uses ceil(dim / patch_size), then rounded to a multiple of spatial_merge_size
+  // (at least 1 merged tile per axis) so 2x2 patch_merger covers the full grid cleanly.
+  int grid_h = (h - 1) / patch_size + 1;
+  int grid_w = (w - 1) / patch_size + 1;
+  grid_h = std::max(spatial_merge_size, ((grid_h + spatial_merge_size - 1) / spatial_merge_size) * spatial_merge_size);
+  grid_w = std::max(spatial_merge_size, ((grid_w + spatial_merge_size - 1) / spatial_merge_size) * spatial_merge_size);
+  const int max_grid_side = std::max(spatial_merge_size, (longest_edge / (patch_size * spatial_merge_size)) * spatial_merge_size);
+  grid_h = std::min(grid_h, max_grid_side);
+  grid_w = std::min(grid_w, max_grid_side);
+
+  const int dst_h = grid_h * patch_size;
+  const int dst_w = grid_w * patch_size;
+  const RgbImage resized = (img.height == dst_h && img.width == dst_w) ? img : resize_bicubic_rgb(img, dst_w, dst_h);
+
+  const int num_patches = grid_h * grid_w;
+  const int p2 = patch_size * patch_size;
+  const int patch_dim = 3 * p2;
+
+  PixtralPatchBatch out;
+  out.grid_h = grid_h;
+  out.grid_w = grid_w;
+  out.patch_size = patch_size;
+  out.merge_size = spatial_merge_size;
+  out.num_patches = num_patches;
+  out.num_merged_tokens = (grid_h / spatial_merge_size) * (grid_w / spatial_merge_size);
+  out.patch_dim = patch_dim;
+  out.patches.resize(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
+
+  const float inv255 = 1.0f / 255.0f;
+  const float inv_s[3] = {1.0f / s[0], 1.0f / s[1], 1.0f / s[2]};
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      float* dst = out.patches.data() + static_cast<size_t>(gh * grid_w + gw) * static_cast<size_t>(patch_dim);
+      for (int ky = 0; ky < patch_size; ++ky) {
+        const int y = gh * patch_size + ky;
+        const uint8_t* src_row = resized.rgb.data() +
+                                 (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                  static_cast<size_t>(gw * patch_size)) * 3u;
+        for (int kx = 0; kx < patch_size; ++kx) {
+          const int off = ky * patch_size + kx;
+          dst[0 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 0]) * inv255 - m[0]) * inv_s[0];
+          dst[1 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 1]) * inv255 - m[1]) * inv_s[1];
+          dst[2 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 2]) * inv255 - m[2]) * inv_s[2];
+        }
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace vx::vision

@@ -476,7 +476,8 @@ class Gemma4GpuBackend final : public serve::Backend {
       const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
       std::string mm_lo = explicit_mm;
       for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
+      const bool mm_disabled = flag_on(o, "no-vision") ||
+                               (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
       if (!mm_disabled) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();

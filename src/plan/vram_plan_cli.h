@@ -456,12 +456,14 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
     return it == opts.end() ? nullptr : &it->second;
   };
 
-  if (const auto* mm = find_opt("mmproj")) {
-    if (!is_disabled_tok(*mm)) {
-      fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", *mm);
+  // Mistral 5 / NemoChonk natively supports embedded FITQ 1.0 and standalone Pixtral mmproj Vision.
+  if (const auto* vq = find_opt("vision-quant")) {
+    const std::string vl = to_lower_trim(*vq);
+    if (!vl.empty() && vl != "fp16" && vl != "f16" && vl != "half" &&
+        vl != "int8" && vl != "i8" && vl != "int8row" &&
+        vl != "q4" && vl != "q4_0" && vl != "int4") {
+      fail("mistral5: unknown --vision-quant '{}' (supported: fp16, int8, q4)", *vq);
     }
-  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
-    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
   }
   if (const auto* lr = find_opt("lora")) {
     if (!is_disabled_tok(*lr)) {

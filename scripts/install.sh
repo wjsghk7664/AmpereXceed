@@ -6,7 +6,7 @@
 # Optional env vars:
 #   VX_VERSION=v0.7.2                Install a specific release tag (default: latest)
 #   VX_VARIANT=cuda|host             Select CUDA (default) or host-only archive
-#   VX_INSTALL_DIR=/usr/local/bin    Destination directory (default: $HOME/.local/bin)
+#   VX_INSTALL_DIR=/usr/local/bin    Destination bin directory (default: $HOME/.local/bin)
 #   VX_REPO=wjsghk7664/AmpereXceed   Override GitHub repository
 #   VX_ASSET=<asset-name>            Override release asset filename
 set -euo pipefail
@@ -86,17 +86,49 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+HAS_SUMS=0
 echo "[vx] Fetching SHA256SUMS.txt (${TAG}) from ${REPO}..."
-curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+if curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+  HAS_SUMS=1
+fi
 
 lookup_sha() {
   local target="$1"
+  if [[ "$HAS_SUMS" -ne 1 ]]; then return 0; fi
   awk -v f="$target" '{ name=$2; sub(/^\*/, "", name); if (name == f) { print tolower($1); exit } }' "${TMP_DIR}/SHA256SUMS.txt"
 }
 
 find_matching_asset() {
   local re="$1"
+  if [[ "$HAS_SUMS" -ne 1 ]]; then return 0; fi
   awk -v re="$re" '{ name=$2; sub(/^\*/, "", name); if (name ~ re) { print name; exit } }' "${TMP_DIR}/SHA256SUMS.txt"
+}
+
+lookup_sidecar_sha() {
+  local target="$1"
+  local stem="$target"
+  case "$stem" in
+    *.tar.gz) stem="${stem%.tar.gz}" ;;
+    *.zip)    stem="${stem%.zip}" ;;
+  esac
+  local cand
+  for cand in "${stem}.sha256" "${target}.sha256"; do
+    if curl -fsSL --retry 2 --retry-delay 1 "${BASE_URL}/${cand}" -o "${TMP_DIR}/sidecar.sha256" 2>/dev/null; then
+      local parsed
+      parsed="$(awk -v f="$target" '
+        /^[0-9a-fA-F]{64}([[:space:]]|$)/ {
+          h = tolower($1)
+          if (NF == 1) { print h; exit }
+          name = $2; sub(/^\*/, "", name)
+          if (name == f) { print h; exit }
+        }' "${TMP_DIR}/sidecar.sha256")"
+      if [[ -n "$parsed" ]]; then
+        printf '%s\n' "$parsed"
+        return 0
+      fi
+    fi
+  done
+  return 0
 }
 
 if [[ -n "$ASSET_OVERRIDE" ]]; then
@@ -131,7 +163,10 @@ fi
 
 EXPECTED_SHA="$(lookup_sha "$ASSET")"
 if [[ -z "$EXPECTED_SHA" ]]; then
-  echo "Error: could not find ${ASSET} entry in SHA256SUMS.txt" >&2
+  EXPECTED_SHA="$(lookup_sidecar_sha "$ASSET")"
+fi
+if [[ -z "$EXPECTED_SHA" ]]; then
+  echo "Error: could not find SHA-256 checksum for ${ASSET} in SHA256SUMS.txt or .sha256 sidecar" >&2
   exit 1
 fi
 
@@ -155,6 +190,7 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
 fi
 echo "[vx] SHA-256 verified (${ACTUAL_SHA:0:16}...)"
 
+INSTALL_DIR="${INSTALL_DIR%/}"
 mkdir -p "$INSTALL_DIR"
 if [[ "$ASSET" == *.tar.gz ]]; then
   mkdir -p "${TMP_DIR}/extract"
@@ -165,11 +201,34 @@ if [[ "$ASSET" == *.tar.gz ]]; then
     exit 1
   fi
   BIN_DIR="$(dirname "$VX_BIN")"
-  for b in vx vx-serve vx-spec vx-prefill vx-tier; do
-    if [[ -f "${BIN_DIR}/${b}" ]]; then
-      install -m 0755 "${BIN_DIR}/${b}" "${INSTALL_DIR}/${b}"
+  PKG_ROOT="$(dirname "$BIN_DIR")"
+  for f in "${BIN_DIR}"/*; do
+    if [[ -f "$f" ]]; then
+      install -m 0755 "$f" "${INSTALL_DIR}/$(basename "$f")"
     fi
   done
+  # Preserve full CMake install layout (`share/amperexceed/scripts`, `assets`, `licenses`)
+  # so `vx pull --list`, `vx fetch-mtp`, and popularity assets work immediately from any CWD.
+  if [[ -d "${PKG_ROOT}/share" ]]; then
+    if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
+      PREFIX_DIR="$(dirname "$INSTALL_DIR")"
+      mkdir -p "${PREFIX_DIR}/share"
+      cp -R "${PKG_ROOT}/share/." "${PREFIX_DIR}/share/"
+    else
+      if [[ -d "${PKG_ROOT}/share/amperexceed/scripts" ]]; then
+        mkdir -p "${INSTALL_DIR}/scripts"
+        cp -R "${PKG_ROOT}/share/amperexceed/scripts/." "${INSTALL_DIR}/scripts/"
+      fi
+      if [[ -d "${PKG_ROOT}/share/amperexceed/assets" ]]; then
+        mkdir -p "${INSTALL_DIR}/assets"
+        cp -R "${PKG_ROOT}/share/amperexceed/assets/." "${INSTALL_DIR}/assets/"
+      fi
+      if [[ -d "${PKG_ROOT}/share/licenses" ]]; then
+        mkdir -p "${INSTALL_DIR}/licenses"
+        cp -R "${PKG_ROOT}/share/licenses/." "${INSTALL_DIR}/licenses/"
+      fi
+    fi
+  fi
 else
   install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
 fi

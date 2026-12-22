@@ -281,7 +281,8 @@ class GpuBackend final : public Backend {
     gpu::Config c;
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
     const std::string raw_ctx = get(eff_opts, "ctx", get(eff_opts, "max-context", ""));
-    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get(eff_opts, "ctx-auto", "0") == "1");
+    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" ||
+                              (raw_ctx.empty() && get(eff_opts, "ctx-auto", "0") == "1"));
     const bool pin_ctx = !ctx_is_auto && (eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0);
     const bool pin_device = eff_opts.count("device") > 0;
     const bool pin_prefill = eff_opts.count("no-prefill") > 0 || eff_opts.count("prefill-ws-mb") > 0;
@@ -1491,12 +1492,24 @@ class GpuBackend final : public Backend {
             d_cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
           }
         }
+        if (const std::string auto_dr = get(o, "auto-drafter", ""); !auto_dr.empty()) {
+          d_cands.push_back(utf8_path(auto_dr));
+        }
         return pick_valid_drafter(d_cands);
+      };
+      auto is_drafter_disable_env = [](std::string_view sv) -> bool {
+        std::string lo;
+        lo.reserve(sv.size());
+        for (unsigned char ch : sv) lo.push_back(static_cast<char>(std::tolower(ch)));
+        return lo == "0" || lo == "off" || lo == "none" || lo == "false" || lo == "disabled";
       };
       if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
         const auto env_drafter = platform::env_utf8("VX_DRAFTER");
         const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
-        if (explicit_env_drafter) {
+        const bool env_drafter_disabled = explicit_env_drafter && is_drafter_disable_env(*env_drafter);
+        if (env_drafter_disabled) {
+          // Respect VX_DRAFTER=off|none|0|false|disabled (skip embedded/auto MTP discovery cleanly).
+        } else if (explicit_env_drafter) {
           const std::string_view ev(*env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
             if (!mb.has_embedded_mtp) {
@@ -1529,9 +1542,16 @@ class GpuBackend final : public Backend {
                          "[vx serve] note: VX_DFLASH2_MODEL requires single-GPU or --parallel tp_ep (all tap layers on one rank); falling back to embedded/file MTP drafter on pipeline-parallel stages\n");
           }
           sc.drafter = resolve_auto_mtp();
+          if (!d2_model_on) {
+            if (const std::string auto_d2 = get(o, "auto-dflash-dir", ""); !auto_d2.empty()) {
+              std::fprintf(stderr,
+                           "[vx serve] note: detected sibling HF DFlash2 directory '%s' (to enable DFlash2, set VX_DFLASH2_MODEL=\"%s\")\n",
+                           auto_d2.c_str(), auto_d2.c_str());
+            }
+          }
         }
         drafter_was_auto = !sc.drafter.empty() && !explicit_env_drafter;
-        if (sc.drafter.empty() && !d2_standalone) {
+        if (sc.drafter.empty() && !d2_standalone && !env_drafter_disabled) {
           std::fprintf(stderr,
                        "[vx serve] note: MTP drafter (embedded GGUF MTP / .vxd) not found; running target-only decode (pass --drafter <path.vxd|path.gguf|@embedded> to enable speculative decoding)\n");
         }
@@ -1786,7 +1806,11 @@ class GpuBackend final : public Backend {
           vision::is_vision_disabled(o.count("no-vision") && get(o, "no-vision", "1") != "0", explicit_mmproj_res);
       if (!vis_disabled) {
         const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
-        const std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
+        std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
+        if (mm_res.empty() && explicit_mmproj_res.empty()) {
+          const auto env_mm = platform::env_utf8("VX_MMPROJ");
+          if (!env_mm || env_mm->empty()) mm_res = get(o, "auto-mmproj", "");
+        }
         if (!mm_res.empty() || vision::has_vision_tensors(mf)) {
           const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
           const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
@@ -2307,15 +2331,31 @@ class GpuBackend final : public Backend {
       }
       const std::string explicit_mmproj = get(o, "mmproj", "");
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
+      const auto env_mm = platform::env_utf8("VX_MMPROJ");
+      const bool explicit_mm_req = !explicit_mmproj.empty() || (env_mm && !env_mm->empty());
       if (vision::is_vision_disabled(o.count("no-vision") && get(o, "no-vision", "1") != "0", explicit_mmproj)) {
         // explicitly disabled (--no-vision, --mmproj off, or VX_MMPROJ=off)
       } else {
-        const std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
-        if (!mm_path.empty()) {
-          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Qwen4VL, mb.hp.n_embd);
-          vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
-        } else if (vision::has_vision_tensors(mf)) {
-          vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);
+        bool from_auto_discovered_mmproj = false;
+        try {
+          std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
+          if (mm_path.empty() && !explicit_mm_req) {
+            mm_path = get(o, "auto-mmproj", "");
+          }
+          if (!mm_path.empty()) {
+            from_auto_discovered_mmproj = !explicit_mm_req;
+            (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Qwen4VL, mb.hp.n_embd);
+            vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
+          } else if (vision::has_vision_tensors(mf)) {
+            vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);
+          }
+        } catch (const std::exception& e) {
+          if (!from_auto_discovered_mmproj ||
+              vision::is_mmproj_compat_fatal(vision::VisionArch::Qwen4VL, explicit_mmproj,
+                                             o.count("vision-quant") > 0, o.count("vision-max-tokens") > 0)) {
+            throw;
+          }
+          notes += std::format("vision: auto-discovered mmproj skipped ({})\n", e.what());
         }
         if (vision_enc_) {
           if (explicit_vis_max_tok > 0) {

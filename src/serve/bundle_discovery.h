@@ -15,7 +15,8 @@ namespace vx::serve {
 struct DiscoveredServeBundle {
   std::filesystem::path model_path;    // Primary .gguf (shard 1) or .fitq file
   std::vector<std::filesystem::path> shard_paths;  // Exact 1-per-index verified shard paths (or {model_path} for single)
-  std::filesystem::path drafter_path;  // Auto-discovered sibling DFlash / MTP drafter (optional)
+  std::filesystem::path drafter_path;  // Auto-discovered sibling .vxd/.gguf MTP drafter file ONLY (optional)
+  std::filesystem::path dflash_dir;    // Auto-discovered sibling HF DFlash2 directory (config.json + .safetensors, optional)
   std::filesystem::path vision_path;   // Auto-discovered sibling mmproj vision projector (optional)
   std::string model_id;                // Stable display/router ID (dir-qualified <subdir>/<stem> for subdirs, shard-1 stem for splits)
   std::string display_name;            // Short base stem (without -00001-of-NNNNN for split GGUF)
@@ -56,12 +57,14 @@ std::vector<CachedServeModelInfo> list_cached_serve_models(
     const std::filesystem::path& cache_dir_override = {});
 
 // Remove a cached model bundle strictly within canonical cache root by exact listed ID,
-// unambiguous qualified alias, or explicit `hf:org/repo`.
-// Refuses ambiguous queries or repository/model-ID collisions rather than deleting the wrong model.
+// unambiguous alias, or explicit `hf:org/repo` (whole-repo deletion is restricted to `hf:` prefix).
+// Refuses ambiguous queries, queries colliding with external visible directories (`extra_dirs`, e.g. `./models`),
+// or partial shard deletion failures.
 bool remove_cached_serve_model(std::string_view query,
                                std::string& removed_id_out,
                                std::string& err_out,
-                               const std::filesystem::path& cache_dir_override = {});
+                               const std::filesystem::path& cache_dir_override = {},
+                               const std::vector<std::filesystem::path>& extra_dirs = {});
 
 // Load `.toml` or `.json` configuration into flat `kebab-case -> string` pairs.
 bool load_serve_config_file(const std::filesystem::path& path,

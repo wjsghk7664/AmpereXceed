@@ -578,8 +578,13 @@ int cmd_plan(const Args& a) {
            (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O');
   };
   if (a.has("ctx") && a.has("max-context")) {
-    const int c1 = is_auto_str(a.get("ctx")) ? 32768 : parse_strict_int(a.get("ctx"), "--ctx");
-    const int c2 = is_auto_str(a.get("max-context")) ? 32768 : parse_strict_int(a.get("max-context"), "--max-context");
+    const bool a1 = is_auto_str(a.get("ctx"));
+    const bool a2 = is_auto_str(a.get("max-context"));
+    if (a1 != a2) {
+      fail("conflicting --ctx '{}' and --max-context '{}'", a.get("ctx"), a.get("max-context"));
+    }
+    const int c1 = a1 ? 32768 : parse_strict_int(a.get("ctx"), "--ctx");
+    const int c2 = a2 ? 32768 : parse_strict_int(a.get("max-context"), "--max-context");
     if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
     in.ctx = c1;
   } else if (a.has("max-context")) {

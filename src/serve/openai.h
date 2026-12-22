@@ -28,6 +28,10 @@ namespace vx::serve {
 class Tokenizer;
 class ChatTemplate;
 class VocabTrie;
+class ResponseStore;
+
+// Creates a server-lifetime bounded LRU store for OpenAI Responses API (`previous_response_id`, GET/DELETE).
+std::shared_ptr<ResponseStore> make_response_store(size_t max_entries = 256);
 
 // Rejects JSON payloads that exceed nesting depth, per-object key count, total object keys, or total JSON node limits
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
@@ -69,6 +73,8 @@ struct ApiConfig {
   int penalty_last_n = 64;          // server-default penalty lookback window (-1 = full history)
   // Optional path validator for runtime `POST /v1/lora` {"action":"load","path":...} (enforces --swap-dir / host policy).
   std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
+  // Optional shared Responses API store attached at server lifetime so history survives model hot-swaps.
+  std::shared_ptr<ResponseStore> response_store;
 };
 
 struct HttpReply {

@@ -21,7 +21,7 @@ struct HttpConfig {
   std::string host = "127.0.0.1";
   int port = 8080;              // 0 = any free port (tests)
   std::string api_key;          // required unless host is a loopback address
-  std::string cors_allow_origin = "*";  // "*" by default; "" disables CORS headers & blocks cross-origin localhost
+  std::string cors_allow_origin;  // "" disables CORS headers & blocks cross-origin localhost; set explicitly via --cors-origin
   int threads = 32;             // connection threads (each streaming request holds one)
   int read_timeout_s = 30;      // socket read timeout in seconds
   int keep_alive_timeout_s = 5;        // HTTP/1.1 Keep-Alive idle timeout in seconds
@@ -58,6 +58,7 @@ class HttpServer {
                         std::string& err_out);
   void publish_api(Api* api);
   void set_model_catalog(std::vector<HttpModelEntry> catalog);
+  void upsert_catalog_entry(HttpModelEntry entry, std::string replace_id = {});
   // Live model hot-swap / load (`POST /v1/models/swap`, `POST /v1/models/load`) & unload (`POST /v1/models/unload`).
   using SwapFn = std::function<HttpReply(const std::string& body, std::function<void(Api*)> publish)>;
   using UnloadFn = std::function<HttpReply(std::function<void(Api*)> publish)>;

@@ -214,13 +214,19 @@ const I18N = {
 let lang = localStorage.getItem("ax_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("ax_theme") || "dark";
 function makeChatId(){ return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7); }
+function makeMsgId(){ return "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7); }
 function normalizeChat(c){
   if (!c || typeof c !== "object") return null;
   const id = (typeof c.id === "string" && c.id) ? c.id : makeChatId();
+  const msgs = Array.isArray(c.messages)
+    ? c.messages.map(m => (m && typeof m === "object")
+        ? Object.assign({}, m, { id: (typeof m.id === "string" && m.id) ? m.id : makeMsgId() })
+        : null).filter(Boolean)
+    : [];
   return {
     id,
     title: typeof c.title === "string" ? c.title : "",
-    messages: Array.isArray(c.messages) ? c.messages : [],
+    messages: msgs,
     rev: Number.isFinite(c.rev) ? c.rev : 1,
     updatedAt: Number.isFinite(c.updatedAt) ? c.updatedAt : Date.now()
   };
@@ -245,12 +251,27 @@ function pruneTombstones(map){
   for (const [k, ts] of entries.slice(0, 512)) out[k] = ts;
   return out;
 }
+function chatContentLen(c){
+  let n = 0;
+  for (const m of (c && Array.isArray(c.messages) ? c.messages : [])){
+    if (m && typeof m.text === "string") n += m.text.length;
+    if (m && typeof m.reasoning === "string") n += m.reasoning.length;
+  }
+  return n;
+}
 function pickNewerChat(a, b){
   if (!a) return b;
   if (!b) return a;
   if ((b.rev || 0) !== (a.rev || 0)) return (b.rev || 0) > (a.rev || 0) ? b : a;
   if ((b.updatedAt || 0) !== (a.updatedAt || 0)) return (b.updatedAt || 0) > (a.updatedAt || 0) ? b : a;
-  return (b.messages.length > a.messages.length) ? b : a;
+  if (b.messages.length !== a.messages.length) return (b.messages.length > a.messages.length) ? b : a;
+  return chatContentLen(b) >= chatContentLen(a) ? b : a;
+}
+function isChatDeleted(chatId){
+  if (!chatId) return false;
+  if (deletedChats && deletedChats[chatId]) return true;
+  const sd = readStoredDeleted();
+  return Boolean(sd && sd[chatId]);
 }
 function mergeChatsWithStorage(localChats, localDeleted){
   const storedChats = readStoredChats();
@@ -261,15 +282,12 @@ function mergeChatsWithStorage(localChats, localDeleted){
   }
   const byId = new Map();
   for (const c of storedChats){
-    const delAt = mergedDeleted[c.id] || 0;
-    if (delAt >= (c.updatedAt || 0)) continue;
+    if (mergedDeleted[c.id]) continue;
     byId.set(c.id, c);
   }
   for (const c of localChats){
     const nc = normalizeChat(c);
-    if (!nc) continue;
-    const delAt = mergedDeleted[nc.id] || 0;
-    if (delAt >= (nc.updatedAt || 0)) continue;
+    if (!nc || mergedDeleted[nc.id]) continue;
     byId.set(nc.id, pickNewerChat(byId.get(nc.id), nc));
   }
   const mergedChats = Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -280,12 +298,47 @@ function touchChat(c){
   c.rev = (Number.isFinite(c.rev) ? c.rev : 0) + 1;
   c.updatedAt = Date.now();
 }
+function syncTurnToLiveChat(turn, snapshotMsg, doTouch = false){
+  if (!turn || isChatDeleted(turn.chatId)) return null;
+  const liveChat = chats.find(x => x.id === turn.chatId);
+  if (!liveChat) return null;
+  let liveMsg = liveChat.messages.find(m => m.id === turn.msgId);
+  if (!liveMsg){
+    liveMsg = Object.assign({}, snapshotMsg, {
+      id: turn.msgId,
+      tool_calls: Array.isArray(snapshotMsg.tool_calls) ? snapshotMsg.tool_calls.slice() : []
+    });
+    liveChat.messages.push(liveMsg);
+  } else {
+    liveMsg.text = snapshotMsg.text;
+    liveMsg.reasoning = snapshotMsg.reasoning;
+    liveMsg.tool_calls = Array.isArray(snapshotMsg.tool_calls) ? snapshotMsg.tool_calls.slice() : [];
+    liveMsg.thinkSec = snapshotMsg.thinkSec;
+    liveMsg.meta = snapshotMsg.meta;
+  }
+  if (doTouch) touchChat(liveChat);
+  return liveChat;
+}
+function showErrorBanner(msg){
+  const b = $("loadBanner");
+  if (!b) return;
+  b.textContent = msg;
+  b.dataset.error = "1";
+  b.classList.add("show");
+}
+function clearErrorBanner(){
+  const b = $("loadBanner");
+  if (!b || b.dataset.error !== "1") return;
+  delete b.dataset.error;
+  b.classList.remove("show");
+}
 let deletedChats = readStoredDeleted();
-let chats = readStoredChats();
+let chats = readStoredChats().filter(c => !deletedChats[c.id]);
 if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
+let activeTurn = null;    // { chatId, msgId, draft }
 let abortCtrl = null;
 let serverInfo = { model: "default", vision: false, max_context: 4096, loaded: true };
 let modelLoadedMap = {};
@@ -477,6 +530,7 @@ function wireCopyButtons(container, blocks){
         clearEditMode(deletingEdited);
       }
       deletedChats[c.id] = Date.now();
+      if (activeTurn && activeTurn.chatId === c.id && abortCtrl) abortCtrl.abort();
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length) chats.push({ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() });
       if (activeChatId === c.id) activeChatId = chats[0].id;
@@ -660,7 +714,7 @@ function authHeaders(){
       banner.classList.add("show");
       return;
     }
-    banner.classList.remove("show");
+    if (banner.dataset.error !== "1") banner.classList.remove("show");
     serverInfo = d;
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
@@ -745,11 +799,13 @@ async function ensureModelLoaded(modelId, signal){
 )HTML";
 
     static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(){
-  const c = activeChat();
+  const turnChatId = activeChatId;
+  const c0 = chats.find(x => x.id === turnChatId);
+  if (!c0 || isChatDeleted(turnChatId)) return;
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
-  for (const m of c.messages){
+  for (const m of c0.messages){
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -763,16 +819,21 @@ async function ensureModelLoaded(modelId, signal){
   }
 
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
-  const aMsg = { role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
-  c.messages.push(aMsg);
-  touchChat(c);
+  const msgId = makeMsgId();
+  const draftMsg = { id: msgId, role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
+  const turn = { chatId: turnChatId, msgId, draft: draftMsg };
+  c0.messages.push(Object.assign({}, draftMsg, { tool_calls: [] }));
+  touchChat(c0);
+  saveChats();
   renderChat();
   const nodes = chatEl.querySelectorAll(".msg.assistant");
-  const wrap = nodes[nodes.length - 1];
-  const bodyEl = wrap.querySelector(".md");
+  const wrap = nodes.length ? nodes[nodes.length - 1] : null;
+  const bodyEl = wrap ? wrap.querySelector(".md") : null;
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
+  let turnError = null;
 
+  activeTurn = turn;
   abortCtrl = new AbortController();
   sendBtn.textContent = t("stop");
   sendBtn.className = "danger";
@@ -803,20 +864,22 @@ async function ensureModelLoaded(modelId, signal){
       method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: abortCtrl.signal
     });
     if (!resp.ok){
-      aMsg.text = `HTTP ${resp.status}: ` + await resp.text();
-      bodyEl.textContent = aMsg.text;
+      turnError = `HTTP ${resp.status}: ` + await resp.text();
       return;
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
+    const isDomAttached = () => activeChatId === turnChatId && bodyEl && bodyEl.isConnected;
     const paintMd = () => {
-      const r = renderMarkdown(aMsg.text);
+      if (!isDomAttached()) return;
+      const r = renderMarkdown(draftMsg.text);
       bodyEl.innerHTML = r.html;
       wireCopyButtons(bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
     };
-    while (true){
+    let sseErr = false;
+    while (!sseErr){
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -829,53 +892,78 @@ async function ensureModelLoaded(modelId, signal){
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") continue;
           const ev = JSON.parse(payload);
+          if (ev && ev.error){
+            turnError = (typeof ev.error === "string") ? ev.error : (ev.error.message || JSON.stringify(ev.error));
+            sseErr = true;
+            try { reader.cancel(); } catch {}
+            break;
+          }
           if (ev.choices && ev.choices.length){
             const delta = ev.choices[0].delta || {};
             if (delta.reasoning_content){
-              if (!thinkDetails){
-                thinkT0 = performance.now();
-                thinkDetails = document.createElement("details");
-                thinkDetails.className = "think";
-                thinkDetails.open = true;
-                thinkSum = document.createElement("summary");
-                thinkBody = document.createElement("div");
-                thinkBody.className = "think-body";
-                thinkDetails.appendChild(thinkSum);
-                thinkDetails.appendChild(thinkBody);
-                wrap.insertBefore(thinkDetails, bodyEl);
+              draftMsg.reasoning += delta.reasoning_content;
+              if (!thinkT0) thinkT0 = performance.now();
+              draftMsg.thinkSec = (performance.now() - thinkT0) / 1000;
+              syncTurnToLiveChat(turn, draftMsg, false);
+              if (isDomAttached()){
+                if (!thinkDetails){
+                  thinkDetails = document.createElement("details");
+                  thinkDetails.className = "think";
+                  thinkDetails.open = true;
+                  thinkSum = document.createElement("summary");
+                  thinkBody = document.createElement("div");
+                  thinkBody.className = "think-body";
+                  thinkDetails.appendChild(thinkSum);
+                  thinkDetails.appendChild(thinkBody);
+                  wrap.insertBefore(thinkDetails, bodyEl);
+                }
+                thinkSum.textContent = `${t("thinking")} (${draftMsg.thinkSec.toFixed(1)}s)`;
+                thinkBody.textContent = draftMsg.reasoning;
               }
-              aMsg.reasoning += delta.reasoning_content;
-              aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
-              thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
-              thinkBody.textContent = aMsg.reasoning;
             }
             if (delta.content){
-              if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
-              aMsg.text += delta.content;
+              if (thinkDetails && thinkDetails.open && !draftMsg.text) thinkDetails.open = false;
+              draftMsg.text += delta.content;
+              syncTurnToLiveChat(turn, draftMsg, false);
               const now = performance.now();
               if (now - renderTick > 45){ renderTick = now; paintMd(); }
             }
             if (delta.tool_calls && delta.tool_calls.length){
-              for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
+              for (const tc of delta.tool_calls) draftMsg.tool_calls.push(tc);
+              syncTurnToLiveChat(turn, draftMsg, false);
             }
           }
           if (ev.meta_info) finalMeta = ev.meta_info;
           if (ev.usage) finalUsage = ev.usage;
         }
+        if (sseErr) break;
       }
     }
     paintMd();
     if (finalMeta && finalUsage){
       const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
-      aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
+      draftMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
     }
   } catch (e){
-    if (e.name !== "AbortError") aMsg.text += `\n[Error: ${e.message}]`;
+    if (e && e.name !== "AbortError") turnError = e.message || String(e);
   } finally {
     abortCtrl = null;
+    activeTurn = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    touchChat(c);
+    const hasPayload = Boolean(draftMsg.text || draftMsg.reasoning || draftMsg.tool_calls.length);
+    if (turnError) showErrorBanner("Error: " + turnError);
+    if (!isChatDeleted(turnChatId)){
+      const liveChat = chats.find(x => x.id === turnChatId);
+      if (liveChat){
+        if (turnError && !hasPayload){
+          liveChat.messages = liveChat.messages.filter(m => m.id !== msgId);
+          touchChat(liveChat);
+        } else {
+          syncTurnToLiveChat(turn, draftMsg, true);
+        }
+      }
+    }
     saveChats(); renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
@@ -885,6 +973,7 @@ function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
+  clearErrorBanner();
   const c = activeChat();
   if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
     c.messages = c.messages.slice(0, editingState.index);
@@ -893,7 +982,7 @@ function sendOrStop(){
     clearEditMode(false);
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
-  c.messages.push({ role: "user", text, images: pendingImages.slice() });
+  c.messages.push({ id: makeMsgId(), role: "user", text, images: pendingImages.slice() });
   touchChat(c);
   promptEl.value = "";
   promptEl.style.height = "auto";
@@ -973,15 +1062,20 @@ window.addEventListener("storage", e => {
   if (e.key === "ax_lang" && e.newValue){ lang = e.newValue; applyI18n(); renderSidebar(); return; }
   if (e.key === "ax_theme" && e.newValue){ theme = e.newValue; applyTheme(); return; }
   if (e.key === "ax_chats" || e.key === "ax_deleted_chats"){
-    const streamingChat = abortCtrl ? activeChat() : null;
-    if (streamingChat) touchChat(streamingChat);
     const merged = mergeChatsWithStorage(chats, deletedChats);
     chats = merged.mergedChats;
     deletedChats = merged.mergedDeleted;
+    if (activeTurn){
+      if (isChatDeleted(activeTurn.chatId)){
+        if (abortCtrl) abortCtrl.abort();
+      } else {
+        syncTurnToLiveChat(activeTurn, activeTurn.draft, false);
+      }
+    }
     if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
     if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
     renderSidebar();
-    if (!abortCtrl) renderChat();
+    if (!abortCtrl || !activeTurn || activeChatId !== activeTurn.chatId) renderChat();
   }
 });
 

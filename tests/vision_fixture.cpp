@@ -1010,6 +1010,7 @@ void test_mistral5_pixtral_vision_and_serving() {
     check(!vx::vision::is_vision_disabled(false, mm_s), "explicit --mmproj path overrides VX_MMPROJ=off");
     check(vx::vision::discover_mmproj_path(mm_s, "").empty(), "discover_mmproj_path honors VX_MMPROJ=off");
     // Shared mmproj compatibility fatality policy (identical between /v1/models/swap Phase 2 and backends)
+    ScopedEnv ev_vq_clear("VX_VISION_QUANT", nullptr);
     check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Qwen4VL, "", false, false),
           "is_mmproj_compat_fatal is always true for Qwen4VL");
     check(!vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, false),

@@ -17,19 +17,22 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import struct
 import sys
+import uuid
 from pathlib import Path
 
 ALIGN = 64
 COPY_CHUNK = 16 * 1024 * 1024  # 16 MiB streaming copy
 
-# Known non-manifest model companion files (only copied when missing in dst_dir; never clobbers unrelated user files).
-_KNOWN_OPTIONAL_COMPANIONS = frozenset({
+# Inference-relevant companion files: tracked entries (meta.source_files) are updated atomically with the .fitq;
+# untracked entries are copied when absent and rejected before modifying dst_dir if an existing file differs.
+_RUNTIME_COMPANION_NAMES = frozenset({
     "config.json",
     "params.json",
     "generation_config.json",
@@ -45,6 +48,10 @@ _KNOWN_OPTIONAL_COMPANIONS = frozenset({
     "chat_template.json",
     "vocab.json",
     "merges.txt",
+})
+
+# Non-runtime documentation/license companions: if untracked in meta.source_files, copied only when absent.
+_DOC_COMPANION_NAMES = frozenset({
     "LICENSE",
     "LICENSE.md",
     "LICENSE.txt",
@@ -52,11 +59,15 @@ _KNOWN_OPTIONAL_COMPANIONS = frozenset({
 })
 
 
-def _is_optional_companion(name: str) -> bool:
-    if name in _KNOWN_OPTIONAL_COMPANIONS:
+def _is_runtime_companion(name: str) -> bool:
+    if name in _RUNTIME_COMPANION_NAMES:
         return True
     lo = name.lower()
     return lo.endswith(".gguf") and "mtp" in lo
+
+
+def _is_doc_companion(name: str) -> bool:
+    return name in _DOC_COMPANION_NAMES
 
 
 def _safe_rel_path(rel_name: str) -> Path:
@@ -64,6 +75,38 @@ def _safe_rel_path(rel_name: str) -> Path:
     if rp.is_absolute() or ".." in rp.parts or not rp.parts:
         raise ValueError(f"unsafe relative path in meta.source_files: {rel_name!r}")
     return rp
+
+
+@contextlib.contextmanager
+def _output_dir_lock(dst_dir: Path, run_id: str):
+    """Acquire an exclusive per-directory lockfile via atomic O_CREAT|O_EXCL to prevent concurrent mutations."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = dst_dir / ".fitq_strip_vision.lock"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"concurrent fitq_strip_vision operation already active on {dst_dir} (lockfile: {lock_path})"
+        ) from exc
+    try:
+        try:
+            os.write(fd, f"pid={os.getpid()} run={run_id}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+    except Exception:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def align64(n: int) -> int:
@@ -207,13 +250,16 @@ def _stage_companions(
     src_fitq_name: str,
     dst_dir: Path,
     source_files: dict,
+    run_id: str,
 ) -> list[tuple[Path, Path]]:
-    """Stage allowlisted model companions into `.strip_tmp` files without modifying any existing target file.
+    """Stage allowlisted model companions into per-run `.strip_tmp.<run_id>` files without touching existing targets.
 
     - Manifest-governed files (`meta.source_files`) are strictly verified and staged whenever missing or stale.
-    - Known optional model companions (README/LICENSE/MTP sidecars not in `meta.source_files`) are staged only if
-      absent in `dst_dir`.
-    - Arbitrary unrelated files (e.g. user notes) are never touched or overwritten.
+    - Untracked inference-relevant companions (`tokenizer.json`, `tekken.json`, `config.json`, `*mtp*.gguf`, etc.)
+      are staged if absent, skipped if byte-identical, and rejected BEFORE modifying dst_dir if an existing file has
+      a different SHA-256 (preventing silent version mixing without clobbering user files).
+    - Untracked doc/license companions (`README.md`, `LICENSE*`) are copied only when absent.
+    - Unrelated files (e.g. `notes.txt`) are never touched or overwritten.
     """
     _validate_source_files_in_dir(src_dir, source_files, "source")
 
@@ -232,16 +278,28 @@ def _stage_companions(
         rp = Path(ent.name)
         if rp in manifest_entries:
             continue
-        if _is_optional_companion(ent.name) and not (dst_dir / rp).exists():
-            plan.append((ent, dst_dir / rp, None))
+        target = dst_dir / rp
+        if _is_runtime_companion(ent.name):
+            if target.exists():
+                if not target.is_file() or sha256_file(target) != sha256_file(ent):
+                    raise ValueError(
+                        f"existing untracked runtime companion {target} differs from source {ent}; "
+                        f"remove stale companion files or write to an empty output directory"
+                    )
+            else:
+                plan.append((ent, target, None))
+        elif _is_doc_companion(ent.name) and not target.exists():
+            plan.append((ent, target, None))
 
     staged: list[tuple[Path, Path]] = []
+    created_tmps: list[Path] = []
     try:
         for src_ent, target, meta_ent in plan:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.is_file() and sha256_file(target) == sha256_file(src_ent):
                 continue
-            tmp_c = target.with_name(target.name + ".strip_tmp")
+            tmp_c = target.with_name(f"{target.name}.strip_tmp.{run_id}")
+            created_tmps.append(tmp_c)
             shutil.copy2(src_ent, tmp_c)
             if meta_ent is not None:
                 want_bytes = meta_ent.get("bytes")
@@ -252,7 +310,7 @@ def _stage_companions(
                     raise ValueError(f"staged companion {tmp_c} sha256 mismatch vs meta.source_files")
             staged.append((tmp_c, target))
     except Exception:
-        for tmp_p, _ in staged:
+        for tmp_p in created_tmps:
             tmp_p.unlink(missing_ok=True)
         raise
     return staged
@@ -262,33 +320,58 @@ def _commit_staged_transaction(
     staged_pairs: list[tuple[Path, Path]],
     dst_dir: Path,
     source_files: dict | None,
+    run_id: str,
 ) -> None:
-    """Atomically swap all staged files into place with automatic rollback to `.strip_bak` on any failure."""
+    """Atomically swap staged files into place with backup-preserving rollback on failure."""
+    if not staged_pairs:
+        return
+
+    # Single-file fast path: direct atomic os.replace() never moves or risks the existing target on failure.
+    if len(staged_pairs) == 1:
+        tmp_p, target = staged_pairs[0]
+        try:
+            if source_files is not None:
+                _validate_source_files_in_dir(dst_dir, source_files, "output")
+            os.replace(tmp_p, target)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            raise
+        return
+
     swapped: list[tuple[Path, Path | None]] = []
     try:
         for tmp_p, target in staged_pairs:
             bak_p: Path | None = None
             if target.exists():
-                bak_p = target.with_name(target.name + ".strip_bak")
+                bak_p = target.with_name(f"{target.name}.strip_bak.{run_id}")
                 os.replace(target, bak_p)
             swapped.append((target, bak_p))
             os.replace(tmp_p, target)
         if source_files is not None:
             _validate_source_files_in_dir(dst_dir, source_files, "output")
-    except Exception:
+    except Exception as orig_exc:
+        unrestored: list[str] = []
         for target, bak_p in reversed(swapped):
-            try:
-                if bak_p is not None and bak_p.exists():
+            if bak_p is not None and bak_p.exists():
+                try:
                     os.replace(bak_p, target)
-                else:
+                except OSError as rb_err:
+                    # CRITICAL: preserve un-restored backup file on disk so the user never loses the original model.
+                    unrestored.append(f"{target} (backup preserved at {bak_p}: {rb_err})")
+            else:
+                try:
                     target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for tmp_p, _ in staged_pairs:
+            try:
+                tmp_p.unlink(missing_ok=True)
             except OSError:
                 pass
-        for tmp_p, _ in staged_pairs:
-            tmp_p.unlink(missing_ok=True)
-        for _, bak_p in swapped:
-            if bak_p is not None:
-                bak_p.unlink(missing_ok=True)
+        if unrestored:
+            raise RuntimeError(
+                f"commit failed ({orig_exc}); rollback incomplete — backups preserved: {'; '.join(unrestored)}"
+            ) from orig_exc
         raise
     for _, bak_p in swapped:
         if bak_p is not None:
@@ -302,6 +385,8 @@ def strip_fitq_vision(
     *,
     copy_companions_from: Path | None = None,
 ) -> dict:
+    if src_path.resolve() == dst_path.resolve():
+        raise ValueError("input and output paths must differ (refusing unsafe in-place overwrite)")
     verify_fitq_container(src_path, verify_payload=False)
     hdr, src_payload_off, src_size = read_fitq_header(src_path)
     src_tensors: dict = hdr["tensors"]
@@ -390,60 +475,63 @@ def strip_fitq_vision(
     padded_hdr_len = align64(16 + len(hdr_final_bytes)) - 16
     hdr_pad = b" " * (padded_hdr_len - len(hdr_final_bytes))
 
-    # Phase 1: Stage stripped .fitq AND all allowlisted companions into `.strip_tmp` files and verify
-    # EVERY artifact BEFORE touching ANY existing file in dst_path.parent!
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_path.with_name(dst_path.name + ".strip_tmp")
-    staged_pairs: list[tuple[Path, Path]] = []
-    try:
-        with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
-            fout.write(b"FITQ")
-            fout.write(struct.pack("<IQ", 1, padded_hdr_len))
-            fout.write(hdr_final_bytes)
-            fout.write(hdr_pad)
-            written_rel = 0
-            for tname, t_spans in copy_plan:
-                th = hashlib.sha256()
-                for src_abs_off, dst_rel_off, nb in t_spans:
-                    if dst_rel_off > written_rel:
-                        fout.write(b"\x00" * (dst_rel_off - written_rel))
-                        written_rel = dst_rel_off
-                    fin.seek(src_abs_off)
-                    rem = nb
-                    while rem > 0:
-                        chunk = fin.read(min(COPY_CHUNK, rem))
-                        if not chunk:
-                            raise IOError(f"unexpected EOF reading {src_path} at offset {src_abs_off}")
-                        th.update(chunk)
-                        fout.write(chunk)
-                        rem -= len(chunk)
-                    written_rel += nb
-                got_tsha = th.hexdigest()
-                if got_tsha != src_tsha[tname]:
-                    raise ValueError(
-                        f"source payload corrupted for {tname!r}: expected tensor_sha256={src_tsha[tname]}, got={got_tsha}"
-                    )
-        if verify:
-            verify_fitq_container(tmp_path, verify_payload=True)
-        staged_pairs.append((tmp_path, dst_path))
-        if copy_companions_from is not None:
-            staged_pairs.extend(
-                _stage_companions(copy_companions_from, src_path.name, dst_path.parent, src_source_files)
-            )
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        for tp, _ in staged_pairs:
-            tp.unlink(missing_ok=True)
-        raise
+    # Serialize mutations to dst_path.parent with an exclusive lockfile + per-run unique temp/backup filenames.
+    run_id = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
+    with _output_dir_lock(dst_path.parent, run_id):
+        # Phase 1: Stage stripped .fitq AND all allowlisted companions into `.strip_tmp.<run_id>` files and verify
+        # EVERY artifact BEFORE touching ANY existing file in dst_path.parent!
+        tmp_path = dst_path.with_name(f"{dst_path.name}.strip_tmp.{run_id}")
+        staged_pairs: list[tuple[Path, Path]] = []
+        try:
+            with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
+                fout.write(b"FITQ")
+                fout.write(struct.pack("<IQ", 1, padded_hdr_len))
+                fout.write(hdr_final_bytes)
+                fout.write(hdr_pad)
+                written_rel = 0
+                for tname, t_spans in copy_plan:
+                    th = hashlib.sha256()
+                    for src_abs_off, dst_rel_off, nb in t_spans:
+                        if dst_rel_off > written_rel:
+                            fout.write(b"\x00" * (dst_rel_off - written_rel))
+                            written_rel = dst_rel_off
+                        fin.seek(src_abs_off)
+                        rem = nb
+                        while rem > 0:
+                            chunk = fin.read(min(COPY_CHUNK, rem))
+                            if not chunk:
+                                raise IOError(f"unexpected EOF reading {src_path} at offset {src_abs_off}")
+                            th.update(chunk)
+                            fout.write(chunk)
+                            rem -= len(chunk)
+                        written_rel += nb
+                    got_tsha = th.hexdigest()
+                    if got_tsha != src_tsha[tname]:
+                        raise ValueError(
+                            f"source payload corrupted for {tname!r}: expected tensor_sha256={src_tsha[tname]}, got={got_tsha}"
+                        )
+            if verify:
+                verify_fitq_container(tmp_path, verify_payload=True)
+            staged_pairs.append((tmp_path, dst_path))
+            if copy_companions_from is not None:
+                staged_pairs.extend(
+                    _stage_companions(copy_companions_from, src_path.name, dst_path.parent, src_source_files, run_id)
+                )
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            for tp, _ in staged_pairs:
+                tp.unlink(missing_ok=True)
+            raise
 
-    # Phase 2: Transactional atomic commit with automatic rollback on any mid-swap error.
-    _commit_staged_transaction(
-        staged_pairs,
-        dst_path.parent,
-        src_source_files if copy_companions_from is not None else None,
-    )
+        # Phase 2: Transactional atomic commit with backup-preserving rollback on any mid-swap error.
+        _commit_staged_transaction(
+            staged_pairs,
+            dst_path.parent,
+            src_source_files if copy_companions_from is not None else None,
+            run_id,
+        )
 
-    dst_size = dst_path.stat().st_size
+        dst_size = dst_path.stat().st_size
 
     return {
         "src_bytes": src_size,

@@ -66,6 +66,13 @@ const char* vision_arch_name(VisionArch a);
 // true when `--no-vision`, explicit `--mmproj 0|off|none|false`, or unset `--mmproj` with `VX_MMPROJ=0|off|none|false`.
 bool is_vision_disabled(bool no_vision_flag, std::string_view explicit_mmproj = "");
 
+// Single source of truth for whether an mmproj compatibility error must be fatal (vs auto-discovery skip).
+// Shared identically by /v1/models/swap Phase 2 pre-flight and Qwen4/Gemma4/Mistral5 backend loaders.
+bool is_mmproj_compat_fatal(VisionArch arch,
+                            std::string_view explicit_mmproj,
+                            bool has_vision_quant_opt,
+                            bool has_vision_max_tokens_opt);
+
 // Pre-flight mmproj compatibility validator (opens metadata only, verifies VisionArch and projection_dim == expected_llm_hidden).
 VisionConfig validate_mmproj_compatibility(const std::string& mmproj_path,
                                            VisionArch expected_arch,

@@ -1754,8 +1754,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (want_gpu && next_rt->m.mb) {
         const auto& hp = next_rt->m.mb->hp;
         const std::string explicit_mm = next_a.has("mmproj") ? next_a.get("mmproj") : std::string{};
-        const auto env_mm = platform::env_utf8("VX_MMPROJ");
-        const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
         const bool no_vis = next_a.has("no-vision") && next_a.get("no-vision", "1") != "0";
         if (!vision::is_vision_disabled(no_vis, explicit_mm)) {
           const vision::VisionArch expected_arch =
@@ -1773,7 +1771,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
           const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
           if (!mm_path.empty()) {
-            if (explicit_mm_req || expected_arch == vision::VisionArch::Qwen4VL) {
+            if (vision::is_mmproj_compat_fatal(expected_arch, explicit_mm,
+                                               next_a.has("vision-quant"), next_a.has("vision-max-tokens"))) {
               (void)vision::validate_mmproj_compatibility(mm_path, expected_arch, hp.n_embd);
             }
           } else if (next_rt->m.mf && vision::has_vision_tensors(*next_rt->m.mf)) {

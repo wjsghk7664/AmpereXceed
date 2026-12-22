@@ -607,6 +607,27 @@ bool is_vision_disabled(bool no_vision_flag, std::string_view explicit_mmproj) {
   return false;
 }
 
+bool is_mmproj_compat_fatal(VisionArch arch,
+                            std::string_view explicit_mmproj,
+                            bool has_vision_quant_opt,
+                            bool has_vision_max_tokens_opt) {
+  if (arch == VisionArch::Qwen4VL) return true;
+  const auto env_mm = platform::env_utf8("VX_MMPROJ");
+  const bool explicit_mm_req =
+      (!explicit_mmproj.empty() && !is_vision_disable_token(explicit_mmproj)) ||
+      (explicit_mmproj.empty() && env_mm && !env_mm->empty() && !is_vision_disable_token(*env_mm));
+  if (explicit_mm_req) return true;
+  if (arch == VisionArch::Mistral5) {
+    const auto env_vq = platform::env_utf8("VX_VISION_QUANT");
+    const bool has_env_vq = env_vq && !env_vq->empty();
+    return has_vision_quant_opt || has_vision_max_tokens_opt || has_env_vq;
+  }
+  if (arch == VisionArch::Gemma4) {
+    return has_vision_max_tokens_opt;
+  }
+  return false;
+}
+
 VisionConfig validate_mmproj_compatibility(const std::string& mmproj_path,
                                            VisionArch expected_arch,
                                            int expected_llm_hidden) {
@@ -2257,17 +2278,6 @@ VisionSpan VisionEncoder::encode_bytes(const uint8_t* data,
   cache_store(actual_key, span, ran_cuda);
   if (actual_tag != req_tag) cache_store(key, span, ran_cuda);
   return span;
-}
-
-bool is_vision_disable_token(std::string_view raw) {
-  std::string lo;
-  lo.reserve(raw.size());
-  for (char c : raw) {
-    if (!std::isspace(static_cast<unsigned char>(c))) {
-      lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-  }
-  return lo == "0" || lo == "off" || lo == "none" || lo == "false";
 }
 
 }  // namespace vx::vision

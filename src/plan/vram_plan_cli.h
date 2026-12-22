@@ -14,6 +14,7 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
+#include "core/parse_util.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "plan/ledger.h"
@@ -476,6 +477,12 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
           parsed != vision::VisionWeightQuant::FP16) {
         fail("mistral5: VX_VISION_QUANT='{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
              *env_vq, mode_nm);
+      }
+    }
+    if (const auto* vmt_s = find_opt("vision-max-tokens"); vmt_s && !vision::is_vision_disabled(no_vis, explicit_mm)) {
+      const int vmt = cli::parse_strict_int(*vmt_s, "--vision-max-tokens");
+      if (vmt < 4 || vmt > 16384) {
+        fail("mistral5: --vision-max-tokens {}: expected in [4, 16384]", vmt);
       }
     }
   }

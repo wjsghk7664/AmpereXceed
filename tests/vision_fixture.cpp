@@ -1009,6 +1009,25 @@ void test_mistral5_pixtral_vision_and_serving() {
     check(vx::vision::is_vision_disabled(false, ""), "is_vision_disabled honors VX_MMPROJ=off when --mmproj is unset");
     check(!vx::vision::is_vision_disabled(false, mm_s), "explicit --mmproj path overrides VX_MMPROJ=off");
     check(vx::vision::discover_mmproj_path(mm_s, "").empty(), "discover_mmproj_path honors VX_MMPROJ=off");
+    // Shared mmproj compatibility fatality policy (identical between /v1/models/swap Phase 2 and backends)
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Qwen4VL, "", false, false),
+          "is_mmproj_compat_fatal is always true for Qwen4VL");
+    check(!vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, false),
+          "is_mmproj_compat_fatal allows auto-discovery skip on Mistral5 when no explicit vision flags set");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, true),
+          "is_mmproj_compat_fatal is true for Mistral5 with --vision-max-tokens");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", true, false),
+          "is_mmproj_compat_fatal is true for Mistral5 with --vision-quant");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, mm_s, false, false),
+          "is_mmproj_compat_fatal is true for Mistral5 with explicit --mmproj");
+    check(!vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Gemma4, "", false, false) &&
+              vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Gemma4, "", false, true),
+          "is_mmproj_compat_fatal honors --vision-max-tokens on Gemma4");
+    {
+      ScopedEnv ev_vq("VX_VISION_QUANT", "q4");
+      check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, false),
+            "is_mmproj_compat_fatal is true for Mistral5 when VX_VISION_QUANT is set");
+    }
   }
 
   // FITQ companion integrity check in parse_vision_config() (same-length tampering of preprocessor_config.json must throw)
@@ -1108,7 +1127,7 @@ void test_mistral5_pixtral_vision_and_serving() {
 
 #ifdef VX_HAVE_CUDA
   vx::vision::init_cuda_vision_backend();
-  if (vx::vision::get_cuda_vision_forward() != nullptr) {
+  if (vx::vision::get_cuda_vision_forward() != nullptr && vx::vision::cuda_vision_has_device()) {
     bool ran_fp16 = false, ran_i8 = false, ran_q4 = false;
     const auto sp_gpu_fp16 = enc_fp16->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_fp16);
     const auto sp_gpu_i8 = enc_i8->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_i8);

@@ -472,9 +472,9 @@ class Gemma4GpuBackend final : public serve::Backend {
     // Load optional Gemma 4 27L SigLIP Vision Encoder BEFORE creating Gemma4Engine so max_batch and SWA ring
     // headroom are sized to fit full images intact (preserving bidirectional image attention even when > prefill_chunk!).
     std::string vision_notes;
+    const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
     bool from_auto_discovered_mmproj = false;
     try {
-      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
       const auto env_mm = platform::env_utf8("VX_MMPROJ");
       const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
       if (!vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm)) {
@@ -506,7 +506,11 @@ class Gemma4GpuBackend final : public serve::Backend {
         }
       }
     } catch (const std::exception& e) {
-      if (!from_auto_discovered_mmproj || has_opt(o, "mmproj")) throw;
+      if (!from_auto_discovered_mmproj ||
+          vision::is_mmproj_compat_fatal(vision::VisionArch::Gemma4, explicit_mm,
+                                         false, has_opt(o, "vision-max-tokens"))) {
+        throw;
+      }
       vision_notes = std::format("gemma4: vision encoder auto-discovery skipped ({})\n", e.what());
     }
 

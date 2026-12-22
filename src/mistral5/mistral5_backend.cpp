@@ -606,9 +606,9 @@ class Mistral5GpuBackend final : public serve::Backend {
     // Native Mistral 5 / NemoChonk Pixtral Vision Encoder (embedded FITQ 1.0 or standalone mmproj GGUF).
     // Embedded FITQ vision uses on-demand lazy Int8Row loading by default (0 B RAM/VRAM on text-only serving,
     // 1.56 GiB Int8Row or 0.92 GiB Q4_0 when an image arrives, 0 B persistent VRAM via 1-layer CUDA streaming).
+    const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
     bool from_auto_discovered_mmproj = false;
     try {
-      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
       const auto env_mm = platform::env_utf8("VX_MMPROJ");
       const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
       const bool mm_disabled = vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm);
@@ -677,8 +677,9 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
       }
     } catch (const std::exception& e) {
-      if (!from_auto_discovered_mmproj || has_opt(o, "mmproj") || has_opt(o, "vision-quant") ||
-          has_opt(o, "vision-max-tokens") || platform::env_utf8("VX_VISION_QUANT").has_value()) {
+      if (!from_auto_discovered_mmproj ||
+          vision::is_mmproj_compat_fatal(vision::VisionArch::Mistral5, explicit_mm,
+                                         has_opt(o, "vision-quant"), has_opt(o, "vision-max-tokens"))) {
         throw;
       }
       notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());

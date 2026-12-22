@@ -117,6 +117,8 @@ CudaVisionForwardFn get_cuda_vision_forward();
 #ifdef VX_HAVE_CUDA
 // Implemented in src/vision/vision_cuda.cu (vxcuda). Calling this guarantees MSVC/LD pulls in vision_cuda.cu.obj.
 void init_cuda_vision_backend();
+// Returns true iff at least one CUDA device is present in the runtime environment.
+bool cuda_vision_has_device();
 #endif
 
 }  // namespace vx::vision

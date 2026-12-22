@@ -28,6 +28,43 @@ from pathlib import Path
 ALIGN = 64
 COPY_CHUNK = 16 * 1024 * 1024  # 16 MiB streaming copy
 
+# Known non-manifest model companion files (only copied when missing in dst_dir; never clobbers unrelated user files).
+_KNOWN_OPTIONAL_COMPANIONS = frozenset({
+    "config.json",
+    "params.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "tekken.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "chat_template.json",
+    "vocab.json",
+    "merges.txt",
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.txt",
+    "README.md",
+})
+
+
+def _is_optional_companion(name: str) -> bool:
+    if name in _KNOWN_OPTIONAL_COMPANIONS:
+        return True
+    lo = name.lower()
+    return lo.endswith(".gguf") and "mtp" in lo
+
+
+def _safe_rel_path(rel_name: str) -> Path:
+    rp = Path(rel_name)
+    if rp.is_absolute() or ".." in rp.parts or not rp.parts:
+        raise ValueError(f"unsafe relative path in meta.source_files: {rel_name!r}")
+    return rp
+
 
 def align64(n: int) -> int:
     return (n + (ALIGN - 1)) & ~(ALIGN - 1)
@@ -139,12 +176,141 @@ def verify_fitq_container(path: Path, *, verify_payload: bool = True) -> tuple[i
     return len(tensors), n_parts
 
 
-def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> dict:
+def _validate_source_files_in_dir(root_dir: Path, source_files: dict, label: str) -> None:
+    if not isinstance(source_files, dict):
+        return
+    for rel_name, meta_ent in source_files.items():
+        if not isinstance(meta_ent, dict):
+            continue
+        rp = _safe_rel_path(rel_name)
+        ent_path = root_dir / rp
+        if not ent_path.is_file():
+            raise ValueError(f"{label} companion missing for meta.source_files[{rel_name!r}]: {ent_path}")
+        want_bytes = meta_ent.get("bytes")
+        if want_bytes is not None and ent_path.stat().st_size != int(want_bytes):
+            raise ValueError(
+                f"{label} companion {ent_path} size mismatch vs meta.source_files "
+                f"(expected={want_bytes}, got={ent_path.stat().st_size})"
+            )
+        want_sha = meta_ent.get("sha256")
+        if want_sha:
+            got_sha = sha256_file(ent_path)
+            if got_sha != want_sha:
+                raise ValueError(
+                    f"{label} companion {ent_path} sha256 mismatch vs meta.source_files "
+                    f"(expected={want_sha}, got={got_sha})"
+                )
+
+
+def _stage_companions(
+    src_dir: Path,
+    src_fitq_name: str,
+    dst_dir: Path,
+    source_files: dict,
+) -> list[tuple[Path, Path]]:
+    """Stage allowlisted model companions into `.strip_tmp` files without modifying any existing target file.
+
+    - Manifest-governed files (`meta.source_files`) are strictly verified and staged whenever missing or stale.
+    - Known optional model companions (README/LICENSE/MTP sidecars not in `meta.source_files`) are staged only if
+      absent in `dst_dir`.
+    - Arbitrary unrelated files (e.g. user notes) are never touched or overwritten.
+    """
+    _validate_source_files_in_dir(src_dir, source_files, "source")
+
+    manifest_entries: dict[Path, dict] = {}
+    if isinstance(source_files, dict):
+        for rel_name, meta_ent in source_files.items():
+            if isinstance(meta_ent, dict):
+                manifest_entries[_safe_rel_path(rel_name)] = meta_ent
+
+    plan: list[tuple[Path, Path, dict | None]] = []  # (src_ent, target, manifest_meta_or_None)
+    for rp in sorted(manifest_entries.keys()):
+        plan.append((src_dir / rp, dst_dir / rp, manifest_entries[rp]))
+    for ent in sorted(src_dir.iterdir()):
+        if ent.name == src_fitq_name or not ent.is_file():
+            continue
+        rp = Path(ent.name)
+        if rp in manifest_entries:
+            continue
+        if _is_optional_companion(ent.name) and not (dst_dir / rp).exists():
+            plan.append((ent, dst_dir / rp, None))
+
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for src_ent, target, meta_ent in plan:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and sha256_file(target) == sha256_file(src_ent):
+                continue
+            tmp_c = target.with_name(target.name + ".strip_tmp")
+            shutil.copy2(src_ent, tmp_c)
+            if meta_ent is not None:
+                want_bytes = meta_ent.get("bytes")
+                if want_bytes is not None and tmp_c.stat().st_size != int(want_bytes):
+                    raise ValueError(f"staged companion {tmp_c} size mismatch vs meta.source_files")
+                want_sha = meta_ent.get("sha256")
+                if want_sha and sha256_file(tmp_c) != want_sha:
+                    raise ValueError(f"staged companion {tmp_c} sha256 mismatch vs meta.source_files")
+            staged.append((tmp_c, target))
+    except Exception:
+        for tmp_p, _ in staged:
+            tmp_p.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def _commit_staged_transaction(
+    staged_pairs: list[tuple[Path, Path]],
+    dst_dir: Path,
+    source_files: dict | None,
+) -> None:
+    """Atomically swap all staged files into place with automatic rollback to `.strip_bak` on any failure."""
+    swapped: list[tuple[Path, Path | None]] = []
+    try:
+        for tmp_p, target in staged_pairs:
+            bak_p: Path | None = None
+            if target.exists():
+                bak_p = target.with_name(target.name + ".strip_bak")
+                os.replace(target, bak_p)
+            swapped.append((target, bak_p))
+            os.replace(tmp_p, target)
+        if source_files is not None:
+            _validate_source_files_in_dir(dst_dir, source_files, "output")
+    except Exception:
+        for target, bak_p in reversed(swapped):
+            try:
+                if bak_p is not None and bak_p.exists():
+                    os.replace(bak_p, target)
+                else:
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for tmp_p, _ in staged_pairs:
+            tmp_p.unlink(missing_ok=True)
+        for _, bak_p in swapped:
+            if bak_p is not None:
+                bak_p.unlink(missing_ok=True)
+        raise
+    for _, bak_p in swapped:
+        if bak_p is not None:
+            bak_p.unlink(missing_ok=True)
+
+
+def strip_fitq_vision(
+    src_path: Path,
+    dst_path: Path,
+    verify: bool = True,
+    *,
+    copy_companions_from: Path | None = None,
+) -> dict:
     verify_fitq_container(src_path, verify_payload=False)
     hdr, src_payload_off, src_size = read_fitq_header(src_path)
     src_tensors: dict = hdr["tensors"]
     src_meta: dict = hdr["meta"]
     src_tsha: dict = src_meta["tensor_sha256"]
+    src_source_files: dict = src_meta.get("source_files") or {}
+
+    if copy_companions_from is not None:
+        _validate_source_files_in_dir(copy_companions_from, src_source_files, "source")
 
     # Identify kept vs removed tensors (also drop any signs record referenced ONLY by removed vision tensors).
     vision_names = {k for k, rec in src_tensors.items() if rec.get("role") == "vision"}
@@ -224,10 +390,11 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
     padded_hdr_len = align64(16 + len(hdr_final_bytes)) - 16
     hdr_pad = b" " * (padded_hdr_len - len(hdr_final_bytes))
 
-    # Stream-write into temporary file, verify every kept tensor's actual SHA-256 on the fly AND re-verify
-    # the written temporary container BEFORE atomically replacing dst_path!
+    # Phase 1: Stage stripped .fitq AND all allowlisted companions into `.strip_tmp` files and verify
+    # EVERY artifact BEFORE touching ANY existing file in dst_path.parent!
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    tmp_path = dst_path.with_name(dst_path.name + ".strip_tmp")
+    staged_pairs: list[tuple[Path, Path]] = []
     try:
         with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
             fout.write(b"FITQ")
@@ -258,11 +425,23 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
                     )
         if verify:
             verify_fitq_container(tmp_path, verify_payload=True)
-        os.replace(tmp_path, dst_path)
+        staged_pairs.append((tmp_path, dst_path))
+        if copy_companions_from is not None:
+            staged_pairs.extend(
+                _stage_companions(copy_companions_from, src_path.name, dst_path.parent, src_source_files)
+            )
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
+        for tp, _ in staged_pairs:
+            tp.unlink(missing_ok=True)
         raise
+
+    # Phase 2: Transactional atomic commit with automatic rollback on any mid-swap error.
+    _commit_staged_transaction(
+        staged_pairs,
+        dst_path.parent,
+        src_source_files if copy_companions_from is not None else None,
+    )
 
     dst_size = dst_path.stat().st_size
 
@@ -275,70 +454,8 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
         "kept_tensors": len(kept_names),
         "weights_sha256": new_meta["weights_sha256"],
         "signature": sig,
-        "source_files": src_meta.get("source_files") or {},
+        "source_files": src_source_files,
     }
-
-
-def _validate_source_files_in_dir(root_dir: Path, source_files: dict, label: str) -> None:
-    if not isinstance(source_files, dict):
-        return
-    for rel_name, meta_ent in source_files.items():
-        if not isinstance(meta_ent, dict):
-            continue
-        ent_path = root_dir / rel_name
-        if not ent_path.is_file():
-            raise ValueError(f"{label} companion missing for meta.source_files[{rel_name!r}]: {ent_path}")
-        want_bytes = meta_ent.get("bytes")
-        if want_bytes is not None and ent_path.stat().st_size != int(want_bytes):
-            raise ValueError(
-                f"{label} companion {ent_path} size mismatch vs meta.source_files "
-                f"(expected={want_bytes}, got={ent_path.stat().st_size})"
-            )
-        want_sha = meta_ent.get("sha256")
-        if want_sha:
-            got_sha = sha256_file(ent_path)
-            if got_sha != want_sha:
-                raise ValueError(
-                    f"{label} companion {ent_path} sha256 mismatch vs meta.source_files "
-                    f"(expected={want_sha}, got={got_sha})"
-                )
-
-
-def sync_companions(src_dir: Path, src_fitq_name: str, dst_dir: Path, source_files: dict) -> None:
-    """Copy or atomically refresh companion files so dst_dir never mixes stale configs with the new .fitq."""
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    # 1. Verify source directory companions against meta.source_files before touching dst_dir.
-    _validate_source_files_in_dir(src_dir, source_files, "source")
-
-    # 2. Collect top-level companions plus any nested relative paths listed in meta.source_files.
-    rel_paths: set[Path] = set()
-    for ent in sorted(src_dir.iterdir()):
-        if ent.name != src_fitq_name and ent.is_file():
-            rel_paths.add(Path(ent.name))
-    if isinstance(source_files, dict):
-        for rel_name in source_files.keys():
-            rp = Path(rel_name)
-            if (src_dir / rp).is_file():
-                rel_paths.add(rp)
-
-    # 3. Copy/refresh every companion file atomically (skip only when existing target has identical SHA-256).
-    for rp in sorted(rel_paths):
-        src_ent = src_dir / rp
-        target = dst_dir / rp
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and sha256_file(target) == sha256_file(src_ent):
-            continue
-        tmp_c = target.with_name(target.name + ".tmp")
-        try:
-            shutil.copy2(src_ent, tmp_c)
-            os.replace(tmp_c, target)
-        except Exception:
-            if tmp_c.exists():
-                tmp_c.unlink(missing_ok=True)
-            raise
-
-    # 4. Post-check destination companions against meta.source_files.
-    _validate_source_files_in_dir(dst_dir, source_files, "output")
 
 
 def main() -> int:
@@ -350,7 +467,7 @@ def main() -> int:
     ap.add_argument(
         "--copy-companions",
         action="store_true",
-        help="When input/output are directories, copy companion config/tokenizer/MTP files to output directory",
+        help="When input/output are directories, atomically sync model companion config/tokenizer/MTP files to output directory",
     )
     ap.add_argument("--no-verify", action="store_true", help="Skip post-write FITQ 1.0 integrity self-verification")
     args = ap.parse_args()
@@ -374,15 +491,12 @@ def main() -> int:
         print("error: input and output paths must differ (refusing unsafe in-place overwrite)", file=sys.stderr)
         return 2
 
-    # Pre-validate source companions BEFORE replacing output FITQ when --copy-companions is requested.
-    if args.copy_companions and src.is_dir():
-        hdr_in, _, _ = read_fitq_header(src_fitq)
-        _validate_source_files_in_dir(src, hdr_in.get("meta", {}).get("source_files") or {}, "source")
-
-    res = strip_fitq_vision(src_fitq, dst_fitq, verify=not args.no_verify)
-
-    if args.copy_companions and src.is_dir():
-        sync_companions(src, src_fitq.name, dst_dir, res.get("source_files") or {})
+    res = strip_fitq_vision(
+        src_fitq,
+        dst_fitq,
+        verify=not args.no_verify,
+        copy_companions_from=(src if (args.copy_companions and src.is_dir()) else None),
+    )
 
     print(
         f"OK: {src_fitq.name} -> {dst_fitq} | "

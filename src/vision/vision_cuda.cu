@@ -1125,4 +1125,9 @@ void init_cuda_vision_backend() {
   register_cuda_vision_forward(&vision_cuda_forward_impl);
 }
 
+bool cuda_vision_has_device() {
+  int count = 0;
+  return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
 }  // namespace vx::vision

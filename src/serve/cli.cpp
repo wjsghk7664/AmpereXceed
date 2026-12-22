@@ -1751,6 +1751,44 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
+      if (want_gpu && next_rt->m.mb) {
+        const auto& hp = next_rt->m.mb->hp;
+        const std::string explicit_mm = next_a.has("mmproj") ? next_a.get("mmproj") : std::string{};
+        const auto env_mm = platform::env_utf8("VX_MMPROJ");
+        const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+        const bool no_vis = next_a.has("no-vision") && next_a.get("no-vision", "1") != "0";
+        if (!vision::is_vision_disabled(no_vis, explicit_mm)) {
+          const vision::VisionArch expected_arch =
+              hp.is_mistral5() ? vision::VisionArch::Mistral5
+                               : (hp.is_gemma4() ? vision::VisionArch::Gemma4 : vision::VisionArch::Qwen4VL);
+          std::string model_p;
+          if (next_rt->m.mf) {
+            if (next_rt->m.mf->is_fitq() && next_rt->m.mf->fitq()) {
+              model_p = platform::path_to_utf8(next_rt->m.mf->fitq()->path());
+            } else if (!next_rt->m.mf->shards().empty()) {
+              model_p = platform::path_to_utf8(next_rt->m.mf->shards().front().path);
+            }
+          } else if (!next_a.pos.empty()) {
+            model_p = next_a.pos[0];
+          }
+          const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+          if (!mm_path.empty()) {
+            if (explicit_mm_req || expected_arch == vision::VisionArch::Qwen4VL) {
+              (void)vision::validate_mmproj_compatibility(mm_path, expected_arch, hp.n_embd);
+            }
+          } else if (next_rt->m.mf && vision::has_vision_tensors(*next_rt->m.mf)) {
+            const auto vcfg = vision::parse_vision_config(*next_rt->m.mf);
+            if (vcfg.vision_arch != expected_arch) {
+              fail("vision: embedded vision architecture '{}' does not match text model architecture '{}'",
+                   vision::vision_arch_name(vcfg.vision_arch), vision::vision_arch_name(expected_arch));
+            }
+            if (hp.n_embd > 0 && vcfg.projection_dim != hp.n_embd) {
+              fail("vision: embedded vision projection_dim={} does not match text model hidden_size={}",
+                   vcfg.projection_dim, hp.n_embd);
+            }
+          }
+        }
+      }
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
           fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));

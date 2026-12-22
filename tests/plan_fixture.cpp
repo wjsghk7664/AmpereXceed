@@ -7744,7 +7744,8 @@ int main(int argc, char** argv) {
         r_u32("mistral5.attention.key_length", 256);
         r_u32("mistral5.attention.value_length", 256);
         r_i32_arr("mistral5.feed_forward_length", {0, 0, 0});
-        r_i32_arr("mistral5.expert_feed_forward_length", {1792, 4096, 2560});
+        const int effs[3] = {1792, 4096, 2560};
+        r_i32_arr("mistral5.expert_feed_forward_length", {effs[0], effs[1], effs[2]});
         r_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5f);
         r_f32("mistral5.attention.layer_norm_epsilon", 1e-6f);
         r_u32("mistral5.ssm.conv_kernel", 4);
@@ -7775,7 +7776,6 @@ int main(int argc, char** argv) {
         add_rt("output.weight", 0u, {256, 4});
         add_rt("output_norm.weight", 0u, {256});
         add_rt("wide_res_readout.weight", 0u, {3});
-        const int effs[3] = {1792, 4096, 2560};
         for (int l = 0; l < 3; ++l) {
           const std::string rpfx = "blk." + std::to_string(l) + ".";
           add_rt(rpfx + "attn_norm.weight", 0u, {8});
@@ -8169,11 +8169,33 @@ int main(int argc, char** argv) {
         vx::plan::validate_mistral5_cli_opts({{"kv", "k32"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "i4"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_def);
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "bogus"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects invalid --vision-quant");
+        // Exact & Lossless precision modes must reject lossy --vision-quant / VX_VISION_QUANT unless vision is disabled
+        const auto sel_exact = vx::serve::build_serve_selection({{"mode", "exact"}});
+        const auto sel_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_exact);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"no-vision", "1"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"mmproj", "off"}}, sel_exact);
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_exact); },
+                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant q4 in --mode exact");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_lossless); },
+                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant int8 in --mode lossless");
+        {
+          ScopedEnv ev_vq("VX_VISION_QUANT", "q4");
+          expect_throws([&] { vx::plan::validate_mistral5_cli_opts({}, sel_lossless); },
+                        "PASS 59: validate_mistral5_cli_opts rejects VX_VISION_QUANT=q4 in --mode lossless");
+          vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_lossless);
+          vx::plan::validate_mistral5_cli_opts({}, sel_def);
+        }
         vx::plan::validate_mistral5_cli_opts(
             {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"},
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},

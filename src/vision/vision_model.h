@@ -48,6 +48,7 @@ struct VisionConfig {
   bool has_post_ln = false;
   bool add_pre_mm_projector_layer_norm = false;  // Mistral 5 pre_mm_projector_norm (RMSNorm)
   bool projector_gelu_tanh = true;               // Mistral 5 vision_language_adapter GELU tanh approx
+  bool source_is_int8row = false;                // True when FITQ vision linears are natively stored as int8row
   VisionWeightQuant weight_quant = VisionWeightQuant::FP16;
   int64_t min_pixels = 65536;
   int64_t default_max_pixels = 1003520;  // ~1024x980 (~1000 vision tokens); configurable via VX_VISION_MAX_PIXELS
@@ -56,9 +57,19 @@ struct VisionConfig {
   int n_tensors = 0;
 };
 
-// Parses vision linear weight storage quant ("fp16", "int8", "int8row", "q4", "q4_0").
+// Parses vision linear weight storage quant ("fp16", "f16", "half", "int8", "i8", "int8row", "q4", "q4_0", "int4", "i4", "auto").
 VisionWeightQuant parse_vision_quant(std::string_view s, VisionWeightQuant dflt = VisionWeightQuant::Int8Row);
 const char* vision_weight_quant_name(VisionWeightQuant q);
+const char* vision_arch_name(VisionArch a);
+
+// Single source of truth for disabling vision across all backends (Qwen4, Gemma4, Mistral5):
+// true when `--no-vision`, explicit `--mmproj 0|off|none|false`, or unset `--mmproj` with `VX_MMPROJ=0|off|none|false`.
+bool is_vision_disabled(bool no_vision_flag, std::string_view explicit_mmproj = "");
+
+// Pre-flight mmproj compatibility validator (opens metadata only, verifies VisionArch and projection_dim == expected_llm_hidden).
+VisionConfig validate_mmproj_compatibility(const std::string& mmproj_path,
+                                           VisionArch expected_arch,
+                                           int expected_llm_hidden);
 
 // Returns true if `mf` contains supported vision encoder tensors (Qwen4VL, Gemma4 SigLIP, or Mistral5/Pixtral FITQ/GGUF).
 bool has_vision_tensors(const gguf::ModelFiles& mf);
@@ -116,13 +127,15 @@ class VisionEncoder {
   VisionSpan encode_image(const RgbImage& img,
                           const std::string& digest_hex = "",
                           int64_t max_pixels_override = -1,
-                          int cuda_device = 0) const;
+                          int cuda_device = 0,
+                          bool* ran_cuda_out = nullptr) const;
 
   // Decodes raw compressed image bytes (PNG/JPEG/etc.), hashes them with SHA-256, and encodes.
   VisionSpan encode_bytes(const uint8_t* data,
                           size_t len,
                           int64_t max_pixels_override = -1,
-                          int cuda_device = 0) const;
+                          int cuda_device = 0,
+                          bool* ran_cuda_out = nullptr) const;
 
   // Helper exposed for unit tests: exact align_corners=true bilinear 2D position embedding interpolation
   // in spatial-merge order [gh * gw, hidden_size].
@@ -135,39 +148,44 @@ class VisionEncoder {
   void build_pixtral_rope_2d(int gh, int gw, std::vector<float>& cos_out, std::vector<float>& sin_out) const;
 
  private:
+  // Immutable ref-counted weight snapshot so concurrent `unload_weights()` (e.g. from /v1/sleep or --idle-sleep)
+  // never frees weight buffers while an in-flight CPU or CUDA image encode is reading them.
+  struct VisionWeights {
+    std::vector<uint16_t> patch_w;      // [H, patch_dim] FP16 (W0 + W1 for still images)
+    std::vector<float> patch_b;         // [H] FP32
+    std::vector<float> pre_ln_w;        // Mistral5 vision_encoder.ln_pre.weight [H] FP32
+    std::vector<float> pos_embd;        // [num_pos, H] FP32
+    std::vector<VisionLayerWeights> layers;
+    std::vector<float> post_ln_w;       // [H] FP32 (Qwen4VL post_ln / Mistral5 pre_mm_projector_norm)
+    std::vector<float> post_ln_b;       // [H] FP32
+    std::vector<uint16_t> mm_merger_w;  // Mistral5 patch_merger.merging_layer [H, H*s*s] FP16
+    std::vector<uint8_t> mm_merger_q;
+    std::vector<float> mm_merger_s;
+    std::vector<uint16_t> mm0_w;        // Qwen4VL [merge_dim, merge_dim] / Mistral5 w_in [out_dim, H] FP16
+    std::vector<uint8_t> mm0_q;
+    std::vector<float> mm0_s;
+    std::vector<float> mm0_b;           // [merge_dim] FP32
+    std::vector<uint16_t> mm2_w;        // Qwen4VL [out_dim, merge_dim] / Gemma4 [out_dim, H] / Mistral5 w_out [out_dim, out_dim]
+    std::vector<uint8_t> mm2_q;
+    std::vector<float> mm2_s;
+    std::vector<float> mm2_b;           // [out_dim] FP32 (optional on Gemma4 / Mistral5)
+    std::vector<float> std_bias;        // Gemma4 optional [H] FP32
+    std::vector<float> std_scale;       // Gemma4 optional [H] FP32
+  };
+
   VisionConfig cfg_;
   bool max_pixels_explicit_ = false;
   std::string source_path_;
   int expected_llm_hidden_ = 0;
   bool lazy_mode_ = false;
   mutable std::mutex load_mu_;
-  mutable bool weights_ready_ = false;
+  mutable std::shared_ptr<const VisionWeights> weights_;
 
-  mutable std::vector<uint16_t> patch_w_;      // [H, patch_dim] FP16 (W0 + W1 for still images)
-  mutable std::vector<float> patch_b_;         // [H] FP32
-  mutable std::vector<float> pre_ln_w_;        // Mistral5 vision_encoder.ln_pre.weight [H] FP32
-  mutable std::vector<float> pos_embd_;        // [num_pos, H] FP32
-  mutable std::vector<VisionLayerWeights> layers_;
-  mutable std::vector<float> post_ln_w_;       // [H] FP32 (Qwen4VL post_ln / Mistral5 pre_mm_projector_norm)
-  mutable std::vector<float> post_ln_b_;       // [H] FP32
-  mutable std::vector<uint16_t> mm_merger_w_;  // Mistral5 patch_merger.merging_layer [H, H*s*s] FP16
-  mutable std::vector<uint8_t> mm_merger_q_;
-  mutable std::vector<float> mm_merger_s_;
-  mutable std::vector<uint16_t> mm0_w_;        // Qwen4VL [merge_dim, merge_dim] / Mistral5 w_in [out_dim, H] FP16
-  mutable std::vector<uint8_t> mm0_q_;
-  mutable std::vector<float> mm0_s_;
-  mutable std::vector<float> mm0_b_;           // [merge_dim] FP32
-  mutable std::vector<uint16_t> mm2_w_;        // Qwen4VL [out_dim, merge_dim] / Gemma4 [out_dim, H] / Mistral5 w_out [out_dim, out_dim]
-  mutable std::vector<uint8_t> mm2_q_;
-  mutable std::vector<float> mm2_s_;
-  mutable std::vector<float> mm2_b_;           // [out_dim] FP32 (optional on Gemma4 / Mistral5)
-  mutable std::vector<float> std_bias_;        // Gemma4 optional [H] FP32
-  mutable std::vector<float> std_scale_;       // Gemma4 optional [H] FP32
+  std::shared_ptr<VisionWeights> build_weights(const gguf::ModelFiles& mf) const;
+  std::shared_ptr<const VisionWeights> acquire_weights() const;
 
-  void populate_weights(const gguf::ModelFiles& mf) const;
-  void ensure_weights_loaded() const;
-
-  void forward_cpu(const float* patches,
+  void forward_cpu(const VisionWeights& w,
+                   const float* patches,
                    const float* pos_emb,
                    const float* rope_cos,
                    const float* rope_sin,
@@ -175,7 +193,8 @@ class VisionEncoder {
                    int n_merged,
                    float* out_embeds) const;
 
-  void forward_cpu_gemma4(const float* patches,
+  void forward_cpu_gemma4(const VisionWeights& w,
+                          const float* patches,
                           const float* pos_emb,
                           const float* rope_cos,
                           const float* rope_sin,
@@ -185,7 +204,8 @@ class VisionEncoder {
                           int n_merged,
                           float* out_embeds) const;
 
-  void forward_cpu_mistral5(const float* patches,
+  void forward_cpu_mistral5(const VisionWeights& w,
+                            const float* patches,
                             const float* rope_cos,
                             const float* rope_sin,
                             int grid_h,
@@ -194,17 +214,20 @@ class VisionEncoder {
                             int n_merged,
                             float* out_embeds) const;
 
+  std::vector<float> interpolate_pos_embed_impl(const VisionWeights& w, int gh, int gw) const;
+
   VisionSpan encode_image_impl(const RgbImage& img,
                                const std::string& digest_hex,
                                int64_t max_px,
                                int cuda_device,
                                bool* ran_cuda_out = nullptr) const;
-  bool cache_lookup(const std::string& key, VisionSpan& out) const;
-  void cache_store(const std::string& key, const VisionSpan& span) const;
+  bool cache_lookup(const std::string& key, VisionSpan& out, bool* ran_cuda_out = nullptr) const;
+  void cache_store(const std::string& key, const VisionSpan& span, bool ran_cuda) const;
 
   struct CacheEntry {
     std::string key;
     VisionSpan span;
+    bool ran_cuda = false;
   };
   size_t cache_cap_ = 16;
   mutable std::mutex cache_mu_;

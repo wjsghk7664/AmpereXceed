@@ -53,8 +53,19 @@ def read_fitq_header(path: Path) -> tuple[dict, int, int]:
     return hdr, 16 + hdr_len, file_size
 
 
-def verify_fitq_container(path: Path) -> tuple[int, int]:
-    """Verify FITQ 1.0 prefix, signature, weights_sha256, and strict §3.3 part layout."""
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(COPY_CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_fitq_container(path: Path, *, verify_payload: bool = True) -> tuple[int, int]:
+    """Verify FITQ 1.0 prefix, signature, weights_sha256, strict §3.3 part layout, and per-tensor payload SHA-256."""
     hdr, payload_off, file_size = read_fitq_header(path)
     with path.open("rb") as f:
         f.seek(16)
@@ -86,27 +97,50 @@ def verify_fitq_container(path: Path) -> tuple[int, int]:
     if sig != want_sig:
         raise ValueError(f"signature mismatch: header={sig} computed={want_sig}")
 
-    # Verify strict §3.3 sorted part layout, alignment, and zero trailing bytes
+    # Verify strict §3.3 sorted part layout, zero-filled alignment gaps, zero trailing bytes, and actual tensor SHA-256.
     plen = file_size - payload_off
     end = 0
     first = True
     n_parts = 0
-    for tname in sorted(tensors.keys()):
-        parts = tensors[tname]["parts"]
-        for pname in sorted(parts.keys()):
-            off, nb = parts[pname]
-            want_off = 0 if first else align64(end)
-            first = False
-            if off != want_off:
-                raise ValueError(f"tensors[{tname!r}].parts[{pname!r}]: offset {off} != expected {want_off}")
-            end = off + nb
-            n_parts += 1
+    with path.open("rb") as f:
+        for tname in sorted(tensors.keys()):
+            parts = tensors[tname]["parts"]
+            th = hashlib.sha256() if verify_payload else None
+            for pname in sorted(parts.keys()):
+                off, nb = int(parts[pname][0]), int(parts[pname][1])
+                want_off = 0 if first else align64(end)
+                first = False
+                if off != want_off:
+                    raise ValueError(f"tensors[{tname!r}].parts[{pname!r}]: offset {off} != expected {want_off}")
+                if verify_payload:
+                    if off > end:
+                        f.seek(payload_off + end)
+                        gap = f.read(off - end)
+                        if any(gap):
+                            raise ValueError(f"non-zero alignment gap before tensors[{tname!r}].parts[{pname!r}]")
+                    f.seek(payload_off + off)
+                    rem = nb
+                    while rem > 0:
+                        chunk = f.read(min(COPY_CHUNK, rem))
+                        if not chunk:
+                            raise ValueError(f"unexpected EOF verifying tensors[{tname!r}].parts[{pname!r}]")
+                        th.update(chunk)
+                        rem -= len(chunk)
+                end = off + nb
+                n_parts += 1
+            if verify_payload:
+                got_tsha = th.hexdigest()
+                if got_tsha != tsha[tname]:
+                    raise ValueError(
+                        f"tensor_sha256 mismatch for {tname!r}: header={tsha[tname]} actual={got_tsha}"
+                    )
     if end != plen:
         raise ValueError(f"payload size {plen} != final part end {end}")
     return len(tensors), n_parts
 
 
 def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> dict:
+    verify_fitq_container(src_path, verify_payload=False)
     hdr, src_payload_off, src_size = read_fitq_header(src_path)
     src_tensors: dict = hdr["tensors"]
     src_meta: dict = hdr["meta"]
@@ -139,7 +173,7 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
     # Plan new 64-byte aligned offsets in strict sorted (tensor_name, part_name) order (§3.3).
     new_tensors: dict = {}
     new_tsha: dict = {}
-    copy_plan: list[tuple[int, int, int]] = []  # (src_abs_off, dst_rel_off, nbytes)
+    copy_plan: list[tuple[str, list[tuple[int, int, int]]]] = []  # (tname, [(src_abs_off, dst_rel_off, nbytes)])
     cur_end = 0
     first = True
     dropped_bytes = 0
@@ -151,13 +185,15 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
         rec = dict(src_tensors[tname])
         old_parts = rec["parts"]
         new_parts = {}
+        t_spans: list[tuple[int, int, int]] = []
         for pname in sorted(old_parts.keys()):
             old_off, nb = int(old_parts[pname][0]), int(old_parts[pname][1])
             new_off = 0 if first else align64(cur_end)
             first = False
             new_parts[pname] = [new_off, nb]
-            copy_plan.append((src_payload_off + old_off, new_off, nb))
+            t_spans.append((src_payload_off + old_off, new_off, nb))
             cur_end = new_off + nb
+        copy_plan.append((tname, t_spans))
         rec["parts"] = new_parts
         new_tensors[tname] = rec
         new_tsha[tname] = src_tsha[tname]
@@ -187,9 +223,9 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
 
     padded_hdr_len = align64(16 + len(hdr_final_bytes)) - 16
     hdr_pad = b" " * (padded_hdr_len - len(hdr_final_bytes))
-    dst_payload_off = 16 + padded_hdr_len
 
-    # Stream-write into temporary file and atomically rename on completion.
+    # Stream-write into temporary file, verify every kept tensor's actual SHA-256 on the fly AND re-verify
+    # the written temporary container BEFORE atomically replacing dst_path!
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
     try:
@@ -199,19 +235,29 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
             fout.write(hdr_final_bytes)
             fout.write(hdr_pad)
             written_rel = 0
-            for src_abs_off, dst_rel_off, nb in copy_plan:
-                if dst_rel_off > written_rel:
-                    fout.write(b"\x00" * (dst_rel_off - written_rel))
-                    written_rel = dst_rel_off
-                fin.seek(src_abs_off)
-                rem = nb
-                while rem > 0:
-                    chunk = fin.read(min(COPY_CHUNK, rem))
-                    if not chunk:
-                        raise IOError(f"unexpected EOF reading {src_path} at offset {src_abs_off}")
-                    fout.write(chunk)
-                    rem -= len(chunk)
-                written_rel += nb
+            for tname, t_spans in copy_plan:
+                th = hashlib.sha256()
+                for src_abs_off, dst_rel_off, nb in t_spans:
+                    if dst_rel_off > written_rel:
+                        fout.write(b"\x00" * (dst_rel_off - written_rel))
+                        written_rel = dst_rel_off
+                    fin.seek(src_abs_off)
+                    rem = nb
+                    while rem > 0:
+                        chunk = fin.read(min(COPY_CHUNK, rem))
+                        if not chunk:
+                            raise IOError(f"unexpected EOF reading {src_path} at offset {src_abs_off}")
+                        th.update(chunk)
+                        fout.write(chunk)
+                        rem -= len(chunk)
+                    written_rel += nb
+                got_tsha = th.hexdigest()
+                if got_tsha != src_tsha[tname]:
+                    raise ValueError(
+                        f"source payload corrupted for {tname!r}: expected tensor_sha256={src_tsha[tname]}, got={got_tsha}"
+                    )
+        if verify:
+            verify_fitq_container(tmp_path, verify_payload=True)
         os.replace(tmp_path, dst_path)
     except Exception:
         if tmp_path.exists():
@@ -219,8 +265,6 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
         raise
 
     dst_size = dst_path.stat().st_size
-    if verify:
-        verify_fitq_container(dst_path)
 
     return {
         "src_bytes": src_size,
@@ -231,7 +275,70 @@ def strip_fitq_vision(src_path: Path, dst_path: Path, verify: bool = True) -> di
         "kept_tensors": len(kept_names),
         "weights_sha256": new_meta["weights_sha256"],
         "signature": sig,
+        "source_files": src_meta.get("source_files") or {},
     }
+
+
+def _validate_source_files_in_dir(root_dir: Path, source_files: dict, label: str) -> None:
+    if not isinstance(source_files, dict):
+        return
+    for rel_name, meta_ent in source_files.items():
+        if not isinstance(meta_ent, dict):
+            continue
+        ent_path = root_dir / rel_name
+        if not ent_path.is_file():
+            raise ValueError(f"{label} companion missing for meta.source_files[{rel_name!r}]: {ent_path}")
+        want_bytes = meta_ent.get("bytes")
+        if want_bytes is not None and ent_path.stat().st_size != int(want_bytes):
+            raise ValueError(
+                f"{label} companion {ent_path} size mismatch vs meta.source_files "
+                f"(expected={want_bytes}, got={ent_path.stat().st_size})"
+            )
+        want_sha = meta_ent.get("sha256")
+        if want_sha:
+            got_sha = sha256_file(ent_path)
+            if got_sha != want_sha:
+                raise ValueError(
+                    f"{label} companion {ent_path} sha256 mismatch vs meta.source_files "
+                    f"(expected={want_sha}, got={got_sha})"
+                )
+
+
+def sync_companions(src_dir: Path, src_fitq_name: str, dst_dir: Path, source_files: dict) -> None:
+    """Copy or atomically refresh companion files so dst_dir never mixes stale configs with the new .fitq."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    # 1. Verify source directory companions against meta.source_files before touching dst_dir.
+    _validate_source_files_in_dir(src_dir, source_files, "source")
+
+    # 2. Collect top-level companions plus any nested relative paths listed in meta.source_files.
+    rel_paths: set[Path] = set()
+    for ent in sorted(src_dir.iterdir()):
+        if ent.name != src_fitq_name and ent.is_file():
+            rel_paths.add(Path(ent.name))
+    if isinstance(source_files, dict):
+        for rel_name in source_files.keys():
+            rp = Path(rel_name)
+            if (src_dir / rp).is_file():
+                rel_paths.add(rp)
+
+    # 3. Copy/refresh every companion file atomically (skip only when existing target has identical SHA-256).
+    for rp in sorted(rel_paths):
+        src_ent = src_dir / rp
+        target = dst_dir / rp
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and sha256_file(target) == sha256_file(src_ent):
+            continue
+        tmp_c = target.with_name(target.name + ".tmp")
+        try:
+            shutil.copy2(src_ent, tmp_c)
+            os.replace(tmp_c, target)
+        except Exception:
+            if tmp_c.exists():
+                tmp_c.unlink(missing_ok=True)
+            raise
+
+    # 4. Post-check destination companions against meta.source_files.
+    _validate_source_files_in_dir(dst_dir, source_files, "output")
 
 
 def main() -> int:
@@ -267,16 +374,15 @@ def main() -> int:
         print("error: input and output paths must differ (refusing unsafe in-place overwrite)", file=sys.stderr)
         return 2
 
+    # Pre-validate source companions BEFORE replacing output FITQ when --copy-companions is requested.
+    if args.copy_companions and src.is_dir():
+        hdr_in, _, _ = read_fitq_header(src_fitq)
+        _validate_source_files_in_dir(src, hdr_in.get("meta", {}).get("source_files") or {}, "source")
+
     res = strip_fitq_vision(src_fitq, dst_fitq, verify=not args.no_verify)
 
     if args.copy_companions and src.is_dir():
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for ent in sorted(src.iterdir()):
-            if ent.name == src_fitq.name or not ent.is_file():
-                continue
-            target = dst_dir / ent.name
-            if not target.exists():
-                shutil.copy2(ent, target)
+        sync_companions(src, src_fitq.name, dst_dir, res.get("source_files") or {})
 
     print(
         f"OK: {src_fitq.name} -> {dst_fitq} | "

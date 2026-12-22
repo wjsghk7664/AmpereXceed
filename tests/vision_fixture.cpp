@@ -1,6 +1,7 @@
 // Comprehensive host + optional CUDA unit tests for Qwen4 Vision Encoding, 3D Interleaved M-RoPE,
 // OpenAI/Ollama multimodal APIs, prefix-cache image isolation, logprobs/top_logprobs, and completions echo.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -910,14 +912,208 @@ void test_mistral5_pixtral_vision_and_serving() {
     enc_lazy->unload_weights();
     check(!enc_lazy->weights_loaded() && enc_lazy->loaded_weight_bytes() == 0,
           "VisionEncoder::unload_weights releases weight RAM back to 0 B");
+
+    // Concurrent encode_bytes() + unload_weights() thread-safety stress test (immutable VisionWeights snapshot)
+    std::atomic<bool> stop_unloader{false};
+    std::atomic<int> err_count{0};
+    std::thread unloader([&] {
+      while (!stop_unloader.load(std::memory_order_relaxed)) {
+        enc_lazy->unload_weights();
+        std::this_thread::yield();
+      }
+    });
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 3; ++t) {
+      workers.emplace_back([&] {
+        for (int it = 0; it < 12; ++it) {
+          try {
+            enc_lazy->clear_cache();
+            const auto sp = enc_lazy->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+            if (cos_sim(*sp_i8.embeds, *sp.embeds) <= 0.99999) ++err_count;
+          } catch (...) {
+            ++err_count;
+          }
+        }
+      });
+    }
+    for (auto& th : workers) th.join();
+    stop_unloader.store(true, std::memory_order_relaxed);
+    unloader.join();
+    check(err_count.load() == 0, "Concurrent encode_bytes + unload_weights completes with zero races/errors");
+  }
+
+  // Strict --vision-max-tokens upper bound on non-square & large images (patch=14, merge=2)
+  {
+    auto test_budget = [&](int w, int h, int max_tok, const char* label) {
+      vx::vision::RgbImage big;
+      big.width = w;
+      big.height = h;
+      big.rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 128u);
+      const int64_t max_px = static_cast<int64_t>(max_tok) * 28LL * 28LL;
+      const auto pbb = vx::vision::preprocess_pixtral_image(big, 14, 2, 1540, max_px, mean, stdv);
+      check(pbb.num_merged_tokens > 0 && pbb.num_merged_tokens <= max_tok, label);
+    };
+    test_budget(1280, 720, 128, "Pixtral preprocess 1280x720 honors strict max_tokens=128 budget");
+    test_budget(1024, 1024, 512, "Pixtral preprocess 1024x1024 honors strict max_tokens=512 budget");
+    test_budget(1920, 1080, 1024, "Pixtral preprocess 1920x1080 honors strict max_tokens=1024 budget");
+  }
+
+  // Pre-flight mmproj compatibility validator (architecture + projection_dim)
+  {
+    const std::string mm_s = vx::platform::path_to_utf8(mm_path);
+    const auto vcfg_ok = vx::vision::validate_mmproj_compatibility(mm_s, vx::vision::VisionArch::Mistral5, 48);
+    check(vcfg_ok.vision_arch == vx::vision::VisionArch::Mistral5 && vcfg_ok.projection_dim == 48,
+          "validate_mmproj_compatibility accepts matching Mistral5 mmproj");
+    auto expect_compat_fail = [&](vx::vision::VisionArch arch, int hdim, const char* msg) {
+      bool threw = false;
+      try {
+        (void)vx::vision::validate_mmproj_compatibility(mm_s, arch, hdim);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw, msg);
+    };
+    expect_compat_fail(vx::vision::VisionArch::Qwen4VL, 48, "validate_mmproj_compatibility rejects Qwen4VL arch mismatch");
+    expect_compat_fail(vx::vision::VisionArch::Gemma4, 48, "validate_mmproj_compatibility rejects Gemma4 arch mismatch");
+    expect_compat_fail(vx::vision::VisionArch::Mistral5, 64, "validate_mmproj_compatibility rejects projection_dim mismatch");
+  }
+
+  // Unified is_vision_disabled + VX_MMPROJ=off handling across all backends
+  {
+    const std::string mm_s = vx::platform::path_to_utf8(mm_path);
+    check(vx::vision::is_vision_disabled(true, ""), "is_vision_disabled honors --no-vision");
+    check(vx::vision::is_vision_disabled(false, "off") && vx::vision::is_vision_disabled(false, "0") &&
+              vx::vision::is_vision_disabled(false, "NONE") && vx::vision::is_vision_disabled(false, "false"),
+          "is_vision_disabled honors explicit --mmproj off|0|none|false");
+    check(vx::vision::discover_mmproj_path(mm_s, "off").empty(),
+          "discover_mmproj_path treats explicit --mmproj off as disabled");
+    struct ScopedEnv {
+      std::string name;
+      std::optional<std::string> prev;
+      ScopedEnv(const char* k, const char* v) : name(k), prev(vx::platform::env_utf8(k)) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+      }
+      ~ScopedEnv() {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), prev ? prev->c_str() : "");
+#else
+        if (prev) setenv(name.c_str(), prev->c_str(), 1); else unsetenv(name.c_str());
+#endif
+      }
+    };
+    ScopedEnv ev_mm("VX_MMPROJ", "off");
+    check(vx::vision::is_vision_disabled(false, ""), "is_vision_disabled honors VX_MMPROJ=off when --mmproj is unset");
+    check(!vx::vision::is_vision_disabled(false, mm_s), "explicit --mmproj path overrides VX_MMPROJ=off");
+    check(vx::vision::discover_mmproj_path(mm_s, "").empty(), "discover_mmproj_path honors VX_MMPROJ=off");
+  }
+
+  // FITQ companion integrity check in parse_vision_config() (same-length tampering of preprocessor_config.json must throw)
+  {
+    const auto fitq_dir = tmp_dir / "synth_fitq_vis";
+    std::filesystem::create_directories(fitq_dir);
+    const std::string pre_ok = "{\"image_mean\":[0.25,0.50,0.75],\"image_std\":[0.20,0.20,0.20]}\n";
+    const auto pre_path = fitq_dir / "preprocessor_config.json";
+    {
+      std::ofstream pf(pre_path, std::ios::binary);
+      pf.write(pre_ok.data(), static_cast<std::streamsize>(pre_ok.size()));
+    }
+    const std::string pre_sha = vx::vision::sha256_hex_bytes(
+        reinterpret_cast<const uint8_t*>(pre_ok.data()), pre_ok.size());
+
+    auto write_exact_f32_fitq = [&](const std::filesystem::path& out_p) {
+      struct FSpec { std::string name; std::vector<int64_t> shape; size_t nbytes; };
+      std::vector<FSpec> fs = {
+          {"vision_encoder.patch_conv.weight", {64, 3, 4, 4}, 64u * 3u * 4u * 4u * 4u},
+          {"vision_encoder.transformer.layers.0.feed_forward.w1.weight", {64, 64}, 64u * 64u * 4u},
+          {"vision_language_adapter.w_in.weight", {48, 64}, 48u * 64u * 4u},
+          {"vision_language_adapter.w_out.weight", {48, 48}, 48u * 48u * 4u},
+      };
+      std::sort(fs.begin(), fs.end(), [](const FSpec& a, const FSpec& b) { return a.name < b.name; });
+      std::vector<uint8_t> payload;
+      nlohmann::json j_tensors = nlohmann::json::object();
+      nlohmann::json j_tsha = nlohmann::json::object();
+      uint64_t cur = 0;
+      for (size_t i = 0; i < fs.size(); ++i) {
+        const uint64_t off = (i == 0) ? 0ULL : ((cur + 63ULL) & ~63ULL);
+        if (off > cur) payload.resize(static_cast<size_t>(off), 0);
+        std::vector<uint8_t> zeros(fs[i].nbytes, 0);
+        payload.insert(payload.end(), zeros.begin(), zeros.end());
+        cur = off + fs[i].nbytes;
+        j_tensors[fs[i].name] = {
+            {"dtype", "F32"},
+            {"kind", "exact"},
+            {"layer", -1},
+            {"parts", {{"data", {off, fs[i].nbytes}}}},
+            {"role", "vision"},
+            {"shape", fs[i].shape},
+        };
+        j_tsha[fs[i].name] = vx::vision::sha256_hex_bytes(zeros.data(), zeros.size());
+      }
+      const std::string w_in = "{\"tensor_sha256\":" + j_tsha.dump() + ",\"tensors\":" + j_tensors.dump() + "}";
+      const std::string w_sha = vx::vision::sha256_hex_bytes(
+          reinterpret_cast<const uint8_t*>(w_in.data()), w_in.size());
+      nlohmann::json j_meta = {
+          {"activation_route", "test"},
+          {"model", {{"model_type", "mistral5"}}},
+          {"names", {{"embedding", "e"}, {"experts", "experts"}, {"head", "h"}, {"layers", "layers"}}},
+          {"signature", std::string(64, '0')},
+          {"snapshot", "test"},
+          {"source_files", {{"preprocessor_config.json", {{"bytes", pre_ok.size()}, {"sha256", pre_sha}}}}},
+          {"tensor_sha256", j_tsha},
+          {"weights_sha256", w_sha},
+      };
+      nlohmann::json j_hdr = {{"format", "FITQ"}, {"meta", j_meta}, {"tensors", j_tensors}, {"version", 1}};
+      const std::string hdr_zero = j_hdr.dump();
+      const std::string sig = vx::vision::sha256_hex_bytes(
+          reinterpret_cast<const uint8_t*>(hdr_zero.data()), hdr_zero.size());
+      j_hdr["meta"]["signature"] = sig;
+      std::string hdr_final = j_hdr.dump();
+      const uint64_t padded_len = ((16ULL + hdr_final.size() + 63ULL) & ~63ULL) - 16ULL;
+      hdr_final.append(static_cast<size_t>(padded_len - hdr_final.size()), ' ');
+      std::ofstream fout(out_p, std::ios::binary);
+      fout.write("FITQ", 4);
+      const uint32_t ver = 1;
+      fout.write(reinterpret_cast<const char*>(&ver), 4);
+      fout.write(reinterpret_cast<const char*>(&padded_len), 8);
+      fout.write(hdr_final.data(), static_cast<std::streamsize>(hdr_final.size()));
+      fout.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    };
+    write_exact_f32_fitq(fitq_dir / "model.fitq");
+    const auto fmf_ok = vx::gguf::ModelFiles::open(fitq_dir);
+    const auto fcfg_ok = vx::vision::parse_vision_config(fmf_ok);
+    check(fcfg_ok.vision_arch == vx::vision::VisionArch::Mistral5 &&
+              std::abs(fcfg_ok.image_mean[0] - 0.25f) < 1e-6f && !fcfg_ok.source_is_int8row,
+          "FITQ parse_vision_config verifies intact preprocessor_config.json and reads image_mean");
+
+    // Same-length 1-byte tamper in preprocessor_config.json (0.25 -> 0.35) MUST be caught by parse_vision_config!
+    const std::string pre_bad = "{\"image_mean\":[0.35,0.50,0.75],\"image_std\":[0.20,0.20,0.20]}\n";
+    check(pre_bad.size() == pre_ok.size(), "tampered preprocessor_config.json keeps identical byte length");
+    {
+      std::ofstream pf(pre_path, std::ios::binary | std::ios::trunc);
+      pf.write(pre_bad.data(), static_cast<std::streamsize>(pre_bad.size()));
+    }
+    const auto fmf_bad = vx::gguf::ModelFiles::open(fitq_dir);
+    bool threw_tamper = false;
+    try {
+      (void)vx::vision::parse_vision_config(fmf_bad);
+    } catch (const std::exception&) {
+      threw_tamper = true;
+    }
+    check(threw_tamper, "FITQ parse_vision_config catches same-length tampering of companion preprocessor_config.json");
   }
 
 #ifdef VX_HAVE_CUDA
   vx::vision::init_cuda_vision_backend();
   if (vx::vision::get_cuda_vision_forward() != nullptr) {
-    const auto sp_gpu_fp16 = enc_fp16->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0);
-    const auto sp_gpu_i8 = enc_i8->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0);
-    const auto sp_gpu_q4 = enc_q4->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0);
+    bool ran_fp16 = false, ran_i8 = false, ran_q4 = false;
+    const auto sp_gpu_fp16 = enc_fp16->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_fp16);
+    const auto sp_gpu_i8 = enc_i8->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_i8);
+    const auto sp_gpu_q4 = enc_q4->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_q4);
+    check(ran_fp16 && ran_i8 && ran_q4, "Mistral5 Pixtral CUDA parity test actually executed on CUDA (no silent CPU fallback)");
     check(cos_sim(*sp_fp16.embeds, *sp_gpu_fp16.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU FP16 parity");
     check(cos_sim(*sp_i8.embeds, *sp_gpu_i8.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU Int8Row parity");
     check(cos_sim(*sp_q4.embeds, *sp_gpu_q4.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU Q4_0 parity");

@@ -22,6 +22,7 @@
 #include "probe/probe.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
+#include "vision/vision_model.h"
 
 namespace vx::plan {
 
@@ -457,12 +458,25 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
   };
 
   // Mistral 5 / NemoChonk natively supports embedded FITQ 1.0 and standalone Pixtral mmproj Vision.
-  if (const auto* vq = find_opt("vision-quant")) {
-    const std::string vl = to_lower_trim(*vq);
-    if (!vl.empty() && vl != "fp16" && vl != "f16" && vl != "half" &&
-        vl != "int8" && vl != "i8" && vl != "int8row" &&
-        vl != "q4" && vl != "q4_0" && vl != "int4") {
-      fail("mistral5: unknown --vision-quant '{}' (supported: fp16, int8, q4)", *vq);
+  {
+    const std::string explicit_mm = find_opt("mmproj") ? *find_opt("mmproj") : std::string{};
+    const bool no_vis = find_opt("no-vision") && !is_disabled_tok(*find_opt("no-vision"));
+    const bool strict_lossless = (sel.mode == kern::Mode::Exact || sel.lossless_preset);
+    const char* mode_nm = sel.lossless_preset ? "lossless" : "exact";
+    if (const auto* vq = find_opt("vision-quant")) {
+      const auto parsed = vision::parse_vision_quant(*vq, vision::VisionWeightQuant::FP16);
+      if (strict_lossless && !vision::is_vision_disabled(no_vis, explicit_mm) &&
+          parsed != vision::VisionWeightQuant::FP16) {
+        fail("mistral5: --vision-quant '{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+             *vq, mode_nm);
+      }
+    } else if (const auto env_vq = platform::env_utf8("VX_VISION_QUANT"); env_vq && !trim_sv(*env_vq).empty()) {
+      const auto parsed = vision::parse_vision_quant(*env_vq, vision::VisionWeightQuant::FP16);
+      if (strict_lossless && !vision::is_vision_disabled(no_vis, explicit_mm) &&
+          parsed != vision::VisionWeightQuant::FP16) {
+        fail("mistral5: VX_VISION_QUANT='{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+             *env_vq, mode_nm);
+      }
     }
   }
   if (const auto* lr = find_opt("lora")) {

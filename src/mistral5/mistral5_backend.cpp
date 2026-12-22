@@ -606,28 +606,33 @@ class Mistral5GpuBackend final : public serve::Backend {
     // Native Mistral 5 / NemoChonk Pixtral Vision Encoder (embedded FITQ 1.0 or standalone mmproj GGUF).
     // Embedded FITQ vision uses on-demand lazy Int8Row loading by default (0 B RAM/VRAM on text-only serving,
     // 1.56 GiB Int8Row or 0.92 GiB Q4_0 when an image arrives, 0 B persistent VRAM via 1-layer CUDA streaming).
+    bool from_auto_discovered_mmproj = false;
     try {
       const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
-      std::string mm_lo = explicit_mm;
-      for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
       const auto env_mm = platform::env_utf8("VX_MMPROJ");
-      std::string env_mm_lo = env_mm ? *env_mm : std::string{};
-      for (char& ch : env_mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      const bool mm_disabled = flag_on(o, "no-vision") ||
-                               (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false") ||
-                               (explicit_mm.empty() &&
-                                (env_mm_lo == "0" || env_mm_lo == "off" || env_mm_lo == "none" || env_mm_lo == "false"));
+      const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+      const bool mm_disabled = vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm);
+      const bool strict_lossless = (cfg_.exact_mode || mode_label == "exact" || mode_label == "lossless");
       if (!mm_disabled) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();
 #endif
         vision::VisionWeightQuant vq =
-            (cfg_.exact_mode || cfg_.reproducible) ? vision::VisionWeightQuant::FP16
+            (strict_lossless || cfg_.reproducible) ? vision::VisionWeightQuant::FP16
                                                    : vision::VisionWeightQuant::Int8Row;
         if (has_opt(o, "vision-quant")) {
-          vq = vision::parse_vision_quant(get_opt(o, "vision-quant"), vq);
+          const std::string raw_vq = get_opt(o, "vision-quant");
+          vq = vision::parse_vision_quant(raw_vq, vq);
+          if (strict_lossless && vq != vision::VisionWeightQuant::FP16) {
+            fail("mistral5: --vision-quant '{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+                 raw_vq, mode_label);
+          }
         } else if (const auto env_vq = platform::env_utf8("VX_VISION_QUANT"); env_vq && !env_vq->empty()) {
           vq = vision::parse_vision_quant(*env_vq, vq);
+          if (strict_lossless && vq != vision::VisionWeightQuant::FP16) {
+            fail("mistral5: VX_VISION_QUANT='{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+                 *env_vq, mode_label);
+          }
         }
         bool lazy_vis = mf.is_fitq();
         if (const auto env_lz = platform::env_utf8("VX_VISION_LAZY"); env_lz && !env_lz->empty()) {
@@ -641,6 +646,8 @@ class Mistral5GpuBackend final : public serve::Backend {
                 : (mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path));
         const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
         if (!mm_path.empty()) {
+          from_auto_discovered_mmproj = !explicit_mm_req;
+          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Mistral5, ei.n_embd);
           vision_enc_ = vision::VisionEncoder::load_file(mm_path, ei.n_embd, vq);
         } else if (vision::has_vision_tensors(mf)) {
           if (lazy_vis && mf.is_fitq()) {
@@ -659,13 +666,21 @@ class Mistral5GpuBackend final : public serve::Backend {
                               static_cast<int64_t>(vision_enc_->config().spatial_merge_size);
             vision_enc_->set_default_max_pixels(static_cast<int64_t>(vmt) * f * f);
           }
+          if (vq == vision::VisionWeightQuant::Q4_0) {
+            info_.lossy.push_back("vision_q4");
+          } else if (vq == vision::VisionWeightQuant::Int8Row && !vision_enc_->config().source_is_int8row) {
+            info_.lossy.push_back("vision_int8");
+          }
           info_.has_vision = true;
           info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
           notes += vision_enc_->summary() + "\n";
         }
       }
     } catch (const std::exception& e) {
-      if (has_opt(o, "mmproj") || has_opt(o, "vision-quant") || has_opt(o, "vision-max-tokens")) throw;
+      if (!from_auto_discovered_mmproj || has_opt(o, "mmproj") || has_opt(o, "vision-quant") ||
+          has_opt(o, "vision-max-tokens") || platform::env_utf8("VX_VISION_QUANT").has_value()) {
+        throw;
+      }
       notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());
     }
   }

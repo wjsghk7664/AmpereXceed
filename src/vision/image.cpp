@@ -1070,15 +1070,48 @@ PixtralPatchBatch preprocess_pixtral_image(const RgbImage& img,
     w = std::max(1, static_cast<int>(std::floor(static_cast<double>(w) / ratio)));
   }
 
-  // Pixtral `_num_image_tokens` uses ceil(dim / patch_size), then rounded to a multiple of spatial_merge_size
-  // (at least 1 merged tile per axis) so 2x2 patch_merger covers the full grid cleanly.
-  int grid_h = (h - 1) / patch_size + 1;
-  int grid_w = (w - 1) / patch_size + 1;
-  grid_h = std::max(spatial_merge_size, ((grid_h + spatial_merge_size - 1) / spatial_merge_size) * spatial_merge_size);
-  grid_w = std::max(spatial_merge_size, ((grid_w + spatial_merge_size - 1) / spatial_merge_size) * spatial_merge_size);
-  const int max_grid_side = std::max(spatial_merge_size, (longest_edge / (patch_size * spatial_merge_size)) * spatial_merge_size);
-  grid_h = std::min(grid_h, max_grid_side);
-  grid_w = std::min(grid_w, max_grid_side);
+  // Pixtral `_num_image_tokens` uses ceil(dim / patch_size), rounded to spatial_merge_size,
+  // while strictly honoring the merged-token budget derived from `max_pixels` (never exceeding `--vision-max-tokens`).
+  const int factor = patch_size * spatial_merge_size;
+  const int max_merged_side = std::max(1, longest_edge / factor);
+  int mh = std::clamp((h + factor - 1) / factor, 1, max_merged_side);
+  int mw = std::clamp((w + factor - 1) / factor, 1, max_merged_side);
+  if (max_pixels > 0) {
+    const int64_t factor_px = static_cast<int64_t>(factor) * static_cast<int64_t>(factor);
+    const int64_t max_tok = std::max<int64_t>(1, max_pixels / factor_px);
+    if (static_cast<int64_t>(mh) * static_cast<int64_t>(mw) > max_tok) {
+      const double scale = std::sqrt(static_cast<double>(max_tok) /
+                                     (static_cast<double>(mh) * static_cast<double>(mw)));
+      mh = std::clamp(static_cast<int>(std::floor(static_cast<double>(mh) * scale)), 1, max_merged_side);
+      mw = std::clamp(static_cast<int>(std::floor(static_cast<double>(mw) * scale)), 1, max_merged_side);
+      while (static_cast<int64_t>(mh) * static_cast<int64_t>(mw) > max_tok && (mh > 1 || mw > 1)) {
+        if (mw >= mh && mw > 1) --mw;
+        else if (mh > 1) --mh;
+        else break;
+      }
+      // Step up along the aspect-preserving axis when doing so stays strictly within `max_tok`.
+      const double aspect = static_cast<double>(img.width) / static_cast<double>(img.height);
+      for (;;) {
+        const bool can_w = (mw + 1 <= max_merged_side) &&
+                           (static_cast<int64_t>(mh) * static_cast<int64_t>(mw + 1) <= max_tok);
+        const bool can_h = (mh + 1 <= max_merged_side) &&
+                           (static_cast<int64_t>(mh + 1) * static_cast<int64_t>(mw) <= max_tok);
+        if (!can_w && !can_h) break;
+        const double cur_err = std::abs(static_cast<double>(mw) / static_cast<double>(mh) - aspect);
+        const double err_w = can_w ? std::abs(static_cast<double>(mw + 1) / static_cast<double>(mh) - aspect) : 1e9;
+        const double err_h = can_h ? std::abs(static_cast<double>(mw) / static_cast<double>(mh + 1) - aspect) : 1e9;
+        if (can_w && (!can_h || err_w <= err_h) && err_w <= cur_err + 0.15) {
+          ++mw;
+        } else if (can_h && err_h <= cur_err + 0.15) {
+          ++mh;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  const int grid_h = mh * spatial_merge_size;
+  const int grid_w = mw * spatial_merge_size;
 
   const int dst_h = grid_h * patch_size;
   const int dst_w = grid_w * patch_size;

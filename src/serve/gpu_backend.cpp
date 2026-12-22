@@ -1317,6 +1317,9 @@ class GpuBackend final : public Backend {
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
     sc.allow_dflash2 = allow_d2_session;
+    sc.adaptive_draft_k = !explicit_draft_opt.has_value() &&
+                          (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+                          !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     sc.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
     sc.auto_max_rows = !explicit_rows;
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());

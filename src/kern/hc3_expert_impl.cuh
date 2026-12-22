@@ -2448,7 +2448,10 @@ void launch_fused_route_prep_ep4(
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
             int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon,
-            bool xq_ready, const void* xq_override) {
+            bool xq_ready, const void* xq_override,
+            const float* direct_wts, float* direct_ybuf, bool* used_direct_ybuf,
+            bool allow_fused_gu_swiglu, int ep_world) {
+  if (used_direct_ybuf) *used_direct_ybuf = false;
   struct DevCaps {
     std::atomic<int> ready{0};
     int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
@@ -2567,18 +2570,27 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
         fitq_xq, L.up_off, L.gu_row,                                                                                   \
-        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms);                                                                 \
+        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world);                                \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
 #undef XFQAFG
       default: vx::fail("hc3::launch: no ampere fused fitq gu kernel for ggml type {}", gu_type);
     }
+    const bool do_w2_direct = (direct_wts != nullptr && direct_ybuf != nullptr && fitq_k::fitq_down_v2_enabled() &&
+                               rows >= 1 && rows <= 16 && ((d.H % 8) == 0));
+    if (do_w2_direct) {
+      VX_CK(cudaMemsetAsync(direct_ybuf, 0, static_cast<size_t>(rows) * static_cast<size_t>(d.H) * sizeof(float), s));
+      if (used_direct_ybuf) *used_direct_ybuf = true;
+    }
+    const int* tok_opt = do_w2_direct ? G->ent_tok : nullptr;
+    const float* wts_opt = do_w2_direct ? direct_wts : nullptr;
+    float* ybuf_opt = do_w2_direct ? direct_ybuf : nullptr;
     switch (down_type) {
 #define XFQAFD(T)                                                                                                      \
   case T:                                                                                                              \
     fitq_k::launch_fitq_ampere_down_fused<T>(max_groups, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,        \
                                              sc.gate, L.down_off, L.d_row, L.n_ff, L.n_embd, dbuf,                     \
-                                             rows, cells, hq_sc, hq_ready, sms);                                       \
+                                             rows, cells, hq_sc, hq_ready, sms, tok_opt, wts_opt, ybuf_opt, ep_world); \
     break;
       XFQAFD(T_FITQ_T2) XFQAFD(T_FITQ_T2P5) XFQAFD(T_FITQ_T3) XFQAFD(T_FITQ_T3P5) XFQAFD(T_FITQ_T4) XFQAFD(T_FITQ_T5)
 #undef XFQAFD

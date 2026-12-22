@@ -1,0 +1,486 @@
+// Wave 2 (Pillar 5A-5D) comprehensive pure-host policy, math-parity, and KV COW fixture for AmpereXceed.
+// Compiles cleanly under both Windows MSVC /W4 /WX (-DVX_CUDA=OFF) and Linux CUDA 12.9 (-DVX_CUDA=ON).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include "gpu/kv_page_pool.h"
+#include "kern/skinny_moe_policy.h"
+#include "multi/dcp_policy.h"
+#include "multi/exec_topology.h"
+#include "prefill/pf_wave2_policy.h"
+#include "spec/batch_cohort_policy.h"
+#include "spec/paged_attn_policy.h"
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    ++g_fail;
+  }
+}
+
+float det_val(uint32_t seed) {
+  uint32_t x = seed * 747796405u + 2891336453u;
+  x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+  x = (x >> 22u) ^ x;
+  return (static_cast<float>(x & 0xFFFFu) / 32768.0f) - 1.0f;
+}
+
+// =================================================================================================
+// 1. Pillar 5A — Multi-row Sparse QSA Block-Union + Exact Parity & Prefill Policy Gates
+// =================================================================================================
+void test_pillar5a_sparse_qsa_union_and_policies() {
+  using namespace vx::prefill;
+  constexpr int kRows = 16;
+  constexpr int kNKv = 256;
+  constexpr int kHd = 256;
+
+  // Build 16 sorted per-row top-K index lists with shared prefixes, disjoint islands, and empty intermediate tiles.
+  std::vector<std::vector<int32_t>> sel_rows(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    for (int t = 0; t < 16; ++t) sel_rows[static_cast<size_t>(r)].push_back(t);
+    if ((r & 1) == 0) {
+      for (int t = 20 + r; t < 60; t += 2) sel_rows[static_cast<size_t>(r)].push_back(t);
+    }
+    if (r >= 8) {
+      for (int t = 120; t < 180; t += 3) sel_rows[static_cast<size_t>(r)].push_back(t);
+    }
+    for (int t = 200 + r * 3; t < 200 + r * 3 + 5 && t < kNKv; ++t) {
+      sel_rows[static_cast<size_t>(r)].push_back(t);
+    }
+    auto& row = sel_rows[static_cast<size_t>(r)];
+    std::sort(row.begin(), row.end());
+    row.erase(std::unique(row.begin(), row.end()), row.end());
+  }
+
+  const SparseQsaUnion u = build_sparse_qsa_union(sel_rows);
+  check(!u.tokens.empty() && u.tokens.size() == u.row_masks.size(), "5A: sparse union non-empty and aligned");
+  for (size_t i = 1; i < u.tokens.size(); ++i) {
+    check(u.tokens[i] > u.tokens[i - 1], "5A: sparse union tokens strictly ascending");
+  }
+  for (int r = 0; r < kRows; ++r) {
+    std::vector<int32_t> reconstructed;
+    for (size_t i = 0; i < u.tokens.size(); ++i) {
+      if (((u.row_masks[i] >> r) & 1u) != 0u) reconstructed.push_back(u.tokens[i]);
+    }
+    check(reconstructed == sel_rows[static_cast<size_t>(r)], "5A: union mask reconstructs exact row top-K set");
+  }
+
+  std::vector<float> q_mat(static_cast<size_t>(kRows) * kHd);
+  std::vector<float> k_mat(static_cast<size_t>(kNKv) * kHd);
+  std::vector<float> v_mat(static_cast<size_t>(kNKv) * kHd);
+  for (size_t i = 0; i < q_mat.size(); ++i) q_mat[i] = det_val(static_cast<uint32_t>(i + 11));
+  for (size_t i = 0; i < k_mat.size(); ++i) k_mat[i] = det_val(static_cast<uint32_t>(i + 10007));
+  for (size_t i = 0; i < v_mat.size(); ++i) v_mat[i] = det_val(static_cast<uint32_t>(i + 90001));
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kHd));
+  std::vector<float> out_union(static_cast<size_t>(kRows) * kHd, 0.0f);
+  ref_sparse_attn_block_union(q_mat.data(), k_mat.data(), v_mat.data(), sel_rows, kHd, scale, out_union.data());
+
+  float max_err = 0.0f;
+  std::vector<float> out_single(kHd, 0.0f);
+  for (int r = 0; r < kRows; ++r) {
+    ref_sparse_attn_single_row(q_mat.data() + static_cast<size_t>(r) * kHd, k_mat.data(), v_mat.data(),
+                               sel_rows[static_cast<size_t>(r)], kHd, scale, out_single.data());
+    for (int d = 0; d < kHd; ++d) {
+      const float err = std::fabs(out_union[static_cast<size_t>(r) * kHd + static_cast<size_t>(d)] -
+                                  out_single[static_cast<size_t>(d)]);
+      if (err > max_err) max_err = err;
+    }
+  }
+  check(max_err < 1e-5f, "5A: multi-row Br=16 union sparse FA2 matches single-row exact sparse attention (<1e-5)");
+
+  check(pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 enabled on valid QSA");
+  check(!pf_sparse_fa2_eligible(3, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 falls back on tiny tail <4");
+  check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, true, true), "5A: sparse FA2 off in exact/repro");
+  check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, true, false, true), "5A: sparse FA2 off in HiLo");
+  check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, false), "5A: sparse FA2 off when env=0");
+
+  check(pf_moe_prefer_zerosync_t64(256, 2048, 512, true, false, false, false, false, true),
+        "5A: zero-sync MoE enabled for FITQ n_f>=64");
+  check(!pf_moe_prefer_zerosync_t64(32, 2048, 512, true, false, false, false, false, true),
+        "5A: zero-sync MoE disabled for small n_f<64");
+  check(!pf_moe_prefer_zerosync_t64(256, 2048, 512, true, false, false, false, true, true),
+        "5A: zero-sync MoE disabled in exact/repro");
+  check(!pf_moe_prefer_zerosync_t64(256, 2048, 512, true, false, false, false, false, false),
+        "5A: zero-sync MoE disabled when env=0");
+
+  check(pf_gdn_wy2_ch64_eligible(128, 128, 128, true, false, true), "5A: GDN WY2 CH=64 enabled at rows>=64");
+  check(!pf_gdn_wy2_ch64_eligible(48, 128, 128, true, false, true), "5A: GDN WY2 CH=64 falls back to CH=32 at rows<64");
+  check(!pf_gdn_wy2_ch64_eligible(128, 128, 128, true, true, true), "5A: GDN WY2 CH=64 disabled in exact/repro");
+}
+
+// =================================================================================================
+// 2. Pillar 5B.1 — SM-Adaptive Split-K PagedAttn Policy (68 / 80 / 108 / 128 SMs & S = min(R, 4))
+// =================================================================================================
+void test_pillar5b_paged_attn_splitk() {
+  using namespace vx::spec;
+  using namespace vx::multi;
+
+  check(compute_paged_attn_splits(80, 1, 2, 64) == 1, "5B.1: n_tok < 128 uses 1 split");
+  const int sp68 = compute_paged_attn_splits(68, 1, 2, 4096);
+  const int sp80 = compute_paged_attn_splits(80, 1, 2, 4096);
+  const int sp108 = compute_paged_attn_splits(108, 1, 2, 4096);
+  const int sp128 = compute_paged_attn_splits(128, 1, 2, 4096);
+  check(sp68 == 64 && sp80 == 64 && sp108 == 64 && sp128 == 64, "5B.1: R=1 clamps cleanly to max 64 splits at 4K");
+
+  // At R=4, kv_heads=2 (denom=8), splits scale strictly across 68 / 80 / 108 / 128 SMs!
+  const int r4_68 = compute_paged_attn_splits(68, 4, 2, 4096);    // 136/8 = 17
+  const int r4_80 = compute_paged_attn_splits(80, 4, 2, 4096);    // 160/8 = 20
+  const int r4_108 = compute_paged_attn_splits(108, 4, 2, 4096);  // 216/8 = 27
+  const int r4_128 = compute_paged_attn_splits(128, 4, 2, 4096);  // 256/8 = 32
+  check(r4_68 == 17 && r4_80 == 20 && r4_108 == 27 && r4_128 == 32,
+        "5B.1: n_splits scales across 68/80/108/128 SMs");
+  check(r4_68 < r4_80 && r4_80 < r4_108 && r4_108 < r4_128, "5B.1: strictly monotonic SM scaling");
+
+  check(compute_paged_attn_row_group(1) == 1, "5B.1: R=1 -> S=1");
+  check(compute_paged_attn_row_group(2) == 2, "5B.1: R=2 -> S=2");
+  check(compute_paged_attn_row_group(4) == 4, "5B.1: R=4 -> S=4");
+  check(compute_paged_attn_row_group(16) == 4, "5B.1: R=16 -> S=4");
+
+  ExecTopologyDesc t108{};
+  t108.sm_count = 108;
+  t108.arch_cc = 80;
+  const auto p_def = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, true, false, false, false, true);
+  check(p_def.n_splits == 27 && p_def.row_group == 4 && p_def.use_inplace_reduce,
+        "5B.1: Default mode enables SM-adaptive fused Split-K on 108-SM Ampere");
+  const auto p_lossless = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, false, true, false, false, true);
+  check(p_lossless.use_inplace_reduce, "5B.1: Lossless preset enables fused Split-K");
+  const auto p_exact = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, false, false, false, false, true);
+  check(!p_exact.use_inplace_reduce, "5B.1: Exact mode falls back to deterministic 2-pass combine");
+  const auto p_repro = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, true, false, true, false, true);
+  check(!p_repro.use_inplace_reduce, "5B.1: Reproducible/batch-invariant disables atomic in-place combine");
+  const auto p_verify = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, true, false, false, true, true);
+  check(!p_verify.use_inplace_reduce, "5B.1: Verify mode disables atomic in-place combine");
+  const auto p_envoff = plan_paged_attn_splitk(t108, 4, 2, 2048, 32, true, false, false, false, false);
+  check(!p_envoff.use_inplace_reduce, "5B.1: VX_PAGED_SPLITK_FUSED=0 disables atomic in-place combine");
+}
+
+// =================================================================================================
+// 3. Pillar 5B.2 — Topology-Adaptive DCP Policy Matrix + Exact Online LSE Shard Merge
+// =================================================================================================
+void test_pillar5b_dcp_topology_and_lse() {
+  using namespace vx::multi;
+
+  auto make_topo = [](int world, int rank, CommLinkKind lk, double p2p_gbs, int sms = 108) {
+    ExecTopologyDesc t{};
+    t.world = world;
+    t.rank = rank;
+    t.link_kind = lk;
+    t.min_p2p_gbs = p2p_gbs;
+    t.sm_count = sms;
+    t.arch_cc = 86;
+    return t;
+  };
+
+  check(!plan_decode_dcp(make_topo(1, 0, CommLinkKind::SingleGpu, 0.0), 32768, 2, true, false, false, false).enable,
+        "5B.2: DCP OFF on 1x PCIe");
+  check(!plan_decode_dcp(make_topo(2, 0, CommLinkKind::PcieP2P, 24.0), 32768, 2, true, false, false, false).enable,
+        "5B.2: DCP OFF on slow 2x PCIe (<50 GB/s)");
+  check(plan_decode_dcp(make_topo(2, 0, CommLinkKind::PcieP2P, 60.0), 8192, 2, true, false, false, false).enable,
+        "5B.2: DCP ON on fast >=50 GB/s 2x P2P at ctx>=8192");
+  check(plan_decode_dcp(make_topo(2, 1, CommLinkKind::NvLinkMesh, 120.0), 16384, 2, true, false, false, false).enable,
+        "5B.2: DCP ON on 2x NVLink at 16K ctx");
+  check(!plan_decode_dcp(make_topo(2, 1, CommLinkKind::NvLinkMesh, 120.0), 2048, 2, true, false, false, false).enable,
+        "5B.2: DCP auto-OFF on 2x NVLink at short ctx with even kv_heads");
+  const auto p3 = plan_decode_dcp(make_topo(3, 2, CommLinkKind::NvLinkMesh, 100.0), 2048, 2, true, false, false, false);
+  check(p3.enable && p3.world == 3 && p3.rank == 2 && p3.peer_count == 2 &&
+            p3.reason == DcpReason::EnabledUnevenKvHeads,
+        "5B.2: DCP auto-ON on odd 3x NVLink EP-3/TP-3 (kv_heads=2 % 3 != 0)");
+  const auto p4 = plan_decode_dcp(make_topo(4, 3, CommLinkKind::NvLinkMesh, 150.0), 8192, 2, true, false, false, false);
+  check(p4.enable && p4.world == 4 && p4.peer_count == 3, "5B.2: DCP ON on 4x NVLink at 8K ctx");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::PcieP2P, 8.0), 32768, 2, true, false, false, false).enable,
+        "5B.2: DCP OFF on 4x Cross-NUMA slow PCIe");
+  check(!plan_decode_dcp(make_topo(2, 0, CommLinkKind::HostMailbox, 0.0), 32768, 2, true, false, false, false).enable,
+        "5B.2: DCP OFF on IOMMU HostMailbox");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::PipelineHop, 150.0), 32768, 2, true, false, false, false).enable,
+        "5B.2: DCP OFF on PipelineHop PP");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::NvLinkMesh, 150.0), 32768, 2, false, false, false, false).enable,
+        "5B.2: DCP OFF in exact mode");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::NvLinkMesh, 150.0), 32768, 2, true, false, true, false).enable,
+        "5B.2: DCP OFF in batch-invariant/reproducible mode");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::NvLinkMesh, 150.0), 32768, 2, true, false, false, true).enable,
+        "5B.2: DCP OFF in verify mode");
+  check(!plan_decode_dcp(make_topo(4, 0, CommLinkKind::NvLinkMesh, 150.0), 32768, 2, true, false, false, false, 0).enable,
+        "5B.2: DCP OFF when VX_DECODE_DCP=0");
+
+  constexpr int kPageTok = 64;
+  constexpr int kNKv = 320;
+  constexpr int kHd = 256;
+  std::vector<float> q(kHd), K(static_cast<size_t>(kNKv) * kHd), V(static_cast<size_t>(kNKv) * kHd);
+  for (int i = 0; i < kHd; ++i) q[static_cast<size_t>(i)] = det_val(static_cast<uint32_t>(i + 7));
+  for (size_t i = 0; i < K.size(); ++i) K[i] = det_val(static_cast<uint32_t>(i + 3001));
+  for (size_t i = 0; i < V.size(); ++i) V[i] = det_val(static_cast<uint32_t>(i + 7001));
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kHd));
+
+  std::vector<int32_t> all_toks(kNKv);
+  for (int t = 0; t < kNKv; ++t) all_toks[static_cast<size_t>(t)] = t;
+  std::vector<float> ref_o(kHd, 0.0f);
+  vx::prefill::ref_sparse_attn_single_row(q.data(), K.data(), V.data(), all_toks, kHd, scale, ref_o.data());
+
+  for (int world : {2, 3, 4}) {
+    std::vector<DcpShardHead> shards(static_cast<size_t>(world));
+    std::vector<DcpShardHead> shards_norm(static_cast<size_t>(world));
+    int owned_pages = 0;
+    for (int pg = 0; pg < (kNKv / kPageTok); ++pg) {
+      int owners = 0;
+      for (int r = 0; r < world; ++r) {
+        if (dcp_rank_owns_logical_page(pg, r, world)) ++owners;
+      }
+      check(owners == 1, "5B.2: every logical KV page owned by exactly 1 DCP rank");
+      owned_pages += owners;
+    }
+    check(owned_pages == (kNKv / kPageTok), "5B.2: DCP page sharding covers all logical pages");
+
+    for (int r = 0; r < world; ++r) {
+      auto& sh = shards[static_cast<size_t>(r)];
+      sh.o.assign(kHd, 0.0f);
+      sh.m = -std::numeric_limits<float>::infinity();
+      sh.l = 0.0f;
+      for (int t = 0; t < kNKv; ++t) {
+        if (!dcp_rank_owns_logical_page(t / kPageTok, r, world)) continue;
+        float s = 0.0f;
+        for (int d = 0; d < kHd; ++d) s += q[static_cast<size_t>(d)] * K[static_cast<size_t>(t) * kHd + static_cast<size_t>(d)];
+        s *= scale;
+        const float m_new = std::max(sh.m, s);
+        const float alpha = std::isfinite(sh.m) ? std::exp(sh.m - m_new) : 0.0f;
+        const float w = std::exp(s - m_new);
+        for (int d = 0; d < kHd; ++d) {
+          sh.o[static_cast<size_t>(d)] = sh.o[static_cast<size_t>(d)] * alpha +
+                                         w * V[static_cast<size_t>(t) * kHd + static_cast<size_t>(d)];
+        }
+        sh.l = sh.l * alpha + w;
+        sh.m = m_new;
+      }
+      shards_norm[static_cast<size_t>(r)] = sh;
+      if (sh.l > 0.0f) {
+        for (float& x : shards_norm[static_cast<size_t>(r)].o) x /= sh.l;
+      }
+    }
+    const auto merged_unnorm = dcp_merge_shards_ref(shards, kHd, false);
+    const auto merged_norm = dcp_merge_shards_ref(shards_norm, kHd, true);
+    float max_err_u = 0.0f, max_err_n = 0.0f;
+    for (int d = 0; d < kHd; ++d) {
+      max_err_u = std::max(max_err_u, std::fabs(merged_unnorm[static_cast<size_t>(d)] - ref_o[static_cast<size_t>(d)]));
+      max_err_n = std::max(max_err_n, std::fabs(merged_norm[static_cast<size_t>(d)] - ref_o[static_cast<size_t>(d)]));
+    }
+    check(max_err_u < 1e-6f && max_err_n < 1e-6f, "5B.2: DCP online LSE shard merge matches exact full attention (<1e-6)");
+  }
+}
+
+// =================================================================================================
+// 4. Pillar 5C — Skinny MoE SM-Scaled Split-K Policy & Fused SwiGLU -> FitqAct128 Parity
+// =================================================================================================
+void test_pillar5c_skinny_moe_policy_and_parity() {
+  using namespace vx::kern::hc3;
+
+  // Small-M fused GU+SwiGLU -> FitqAct128 & Split-K occupancy across 1x and 4x EP + 68/80/108/128 SMs
+  const auto p_1x_r1 = plan_skinny_moe_fitq(80, 1, 8, 2048, 512, 1, true, true, true, false, true);
+  check(p_1x_r1.use_fused_gu_swiglu && p_1x_r1.gu_sk == 4, "5C: 1x R=1 uses fused GU+SwiGLU with SK=4");
+
+  const auto p_4x_r6 = plan_skinny_moe_fitq(108, 6, 12, 2048, 512, 4, true, true, true, false, true);
+  check(p_4x_r6.use_fused_gu_swiglu && p_4x_r6.gu_sk >= 2, "5C: 4x EP rows=6 extends Split-K occupancy");
+
+  // SM-scaled dn_gy across 68 / 80 / 108 / 128 SMs (n_embd=2048 -> x_ctas=64)
+  const auto d68 = plan_skinny_moe_fitq(68, 4, 32, 2048, 512, 1, true, true, true, false, true);
+  const auto d80 = plan_skinny_moe_fitq(80, 4, 32, 2048, 512, 1, true, true, true, false, true);
+  const auto d108 = plan_skinny_moe_fitq(108, 4, 32, 2048, 512, 1, true, true, true, false, true);
+  const auto d128 = plan_skinny_moe_fitq(128, 4, 32, 2048, 512, 1, true, true, true, false, true);
+  check(d68.dn_gy == 4 && d80.dn_gy == 4 && d108.dn_gy == 6 && d128.dn_gy == 6,
+        "5C: dn_gy scales dynamically across 68/80/108/128 SMs");
+
+  check(!plan_skinny_moe_fitq(108, 32, 256, 2048, 512, 1, true, true, true, false, true).use_fused_gu_swiglu,
+        "5C: M>16 bypasses small-M fused kernel");
+  check(!plan_skinny_moe_fitq(108, 4, 32, 2048, 512, 1, true, true, false, false, true).use_fused_gu_swiglu,
+        "5C: exact mode bypasses fused GU+SwiGLU");
+  check(!plan_skinny_moe_fitq(108, 4, 32, 2048, 512, 1, true, true, true, true, true).use_fused_gu_swiglu,
+        "5C: strict deterministic mode bypasses fused GU+SwiGLU");
+  check(!plan_skinny_moe_fitq(108, 4, 32, 2048, 512, 1, true, true, true, false, false).use_fused_gu_swiglu,
+        "5C: env=0 bypasses fused GU+SwiGLU");
+
+  // Numerical parity check of fused silu(g)*u -> R_128(h) -> FitqAct128
+  float gate[128], up[128], expected_h[128];
+  float max_h = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    gate[i] = 2.0f * det_val(static_cast<uint32_t>(i + 501));
+    up[i] = 1.5f * det_val(static_cast<uint32_t>(i + 809));
+    expected_h[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+    max_h = std::max(max_h, std::fabs(expected_h[i]));
+  }
+  const HostFitqAct128 act = skinny_moe_swiglu_fitq_act128_ref(gate, up);
+  check(act.scale > 0.0f && act.pad[0] == 0u && act.pad[1] == 0u, "5C: HostFitqAct128 valid scale and zero pad");
+
+  // Unpack qs[0..31] back into 128 rotated floats, check sum_a, and invert rot128_inv!
+  float rot_rec[128] = {};
+  int32_t check_sum = 0;
+  for (int lane = 0; lane < 32; ++lane) {
+    const uint32_t u = static_cast<uint32_t>(act.qs[lane]);
+    for (int k = 0; k < 4; ++k) {
+      const int8_t qi = static_cast<int8_t>((u >> (8 * k)) & 0xFFu);
+      check_sum += static_cast<int32_t>(qi);
+      rot_rec[lane * 4 + k] = static_cast<float>(qi) * act.scale;
+    }
+  }
+  check(act.sum_a == static_cast<float>(check_sum), "5C: FitqAct128 sum_a exact match");
+  vx::quant::fitq::rot128_inv(rot_rec);
+  float max_rec_err = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    max_rec_err = std::max(max_rec_err, std::fabs(rot_rec[i] - expected_h[i]));
+  }
+  check(max_rec_err < 0.02f * max_h, "5C: fused SwiGLU -> FitqAct128 inverse reconstruction matches silu(g)*u");
+}
+
+// =================================================================================================
+// 5. Pillar 5D.1 — VRAM-Aware Graph Buckets & Mixed-K Micro-Cohort Partitioning
+// =================================================================================================
+void test_pillar5d_buckets_and_cohorts() {
+  using namespace vx::spec;
+
+  const auto b_rich = build_vram_aware_graph_buckets(128, 16, 4ull * 1024ull * 1024ull * 1024ull, false, false, true);
+  const std::vector<int> exp_rich = {1, 2, 4, 5, 8, 12, 16, 24, 32, 40, 64, 96, 128};
+  check(b_rich == exp_rich, "5D.1: rich VRAM > 1 GiB selects full C=4/8/16 continuous-batching buckets");
+
+  const auto b_tight = build_vram_aware_graph_buckets(64, 8, 512ull * 1024ull * 1024ull, false, false, false);
+  const std::vector<int> exp_tight = {1, 2, 4, 8, 16, 32, 64};
+  check(b_tight == exp_tight, "5D.1: tight VRAM <= 1 GiB selects compact bucket set");
+
+  const std::vector<SlotDraftBudget> mixed = {{0, 5}, {1, 16}, {2, 8}, {3, 16}, {4, 5}};
+  const auto cohorts = partition_mixed_k_cohorts(mixed, true, 4);
+  check(cohorts.size() == 2, "5D.1: mixed prose/code batch splits into exactly 2 micro-cohorts");
+  check(cohorts[0].block_b == 8 && cohorts[0].slot_indices == std::vector<int>({0, 2, 4}),
+        "5D.1: low-B prose cohort groups {0,2,4} at B=8 preserving order");
+  check(cohorts[1].block_b == 16 && cohorts[1].slot_indices == std::vector<int>({1, 3}),
+        "5D.1: high-B code cohort groups {1,3} at B=16 preserving order");
+
+  const std::vector<SlotDraftBudget> hom = {{0, 14}, {1, 16}, {2, 15}};
+  const auto c_hom = partition_mixed_k_cohorts(hom, true, 4);
+  check(c_hom.size() == 1 && c_hom[0].block_b == 16 && c_hom[0].slot_indices.size() == 3,
+        "5D.1: homogeneous batch stays 1 cohort");
+
+  const auto c_off = partition_mixed_k_cohorts(mixed, false, 4);
+  check(c_off.size() == 1 && c_off[0].block_b == 16 && c_off[0].slot_indices.size() == 5,
+        "5D.1: cohorting disabled keeps single uniform cohort");
+}
+
+// =================================================================================================
+// 6. Pillar 5D.2 — KvPagePool Zero-Copy COW Radix Prefix Pages + 2D Block-Table Collapse
+// =================================================================================================
+void test_pillar5d_kv_cow_and_2d_bt() {
+  using namespace vx::gpu;
+
+  for (bool collapse_2d : {true, false}) {
+    constexpr int32_t kSlots = 4;
+    constexpr int32_t kQsa = 10;
+    constexpr int32_t kMaxPages = 8;
+    constexpr int32_t kUsable = 16;
+    constexpr int32_t kSink = 16;
+    const size_t expected_elems =
+        static_cast<size_t>(kSlots) * static_cast<size_t>(collapse_2d ? 1 : kQsa) * static_cast<size_t>(kMaxPages);
+
+    std::vector<int32_t> host_bt(expected_elems, -1);
+    KvPagePool pool;
+    pool.init(kSlots, kQsa, kMaxPages, 64, kUsable, kUsable + 1, kSink, false, host_bt.data(), 0, 0, collapse_2d);
+
+    check(pool.bt_layers_stored() == (collapse_2d ? 1 : kQsa), "5D.2: bt_layers_stored matches 2D/3D mode");
+    check(pool.bt_total_elems() == expected_elems, "5D.2: 2D collapse shrinks block_table 10x");
+    check(pool.collapse_2d_invariant_ok(), "5D.2: initial block_table satisfies 2D invariant");
+
+    int upload_calls = 0;
+    int copy_calls = 0;
+    pool.ensure_pages(0, 192, 0,
+                      [&](int32_t, int32_t) { ++copy_calls; },
+                      [&](int) { ++upload_calls; });
+    const auto prefix_pages = pool.get_slot_pages(0, 3);
+    check(prefix_pages.size() == 3 && copy_calls == 0 && pool.unique_live_page_count() == 3,
+          "5D.2: slot 0 allocates 3 unique physical pages with 0 copies");
+
+    pool.retain_pages(prefix_pages);
+    for (int32_t p : prefix_pages) check(pool.page_refcount(p) == 2, "5D.2: radix retain bumps refcount to 2");
+
+    pool.attach_shared_prefix_pages(1, prefix_pages, [&](int) { ++upload_calls; });
+    pool.attach_shared_prefix_pages(2, prefix_pages, [&](int) { ++upload_calls; });
+    check(pool.unique_live_page_count() == 3, "5D.2: shared prefix attach creates ZERO duplicate KV pages");
+    check(pool.get_slot_pages(1, 3) == prefix_pages && pool.get_slot_pages(2, 3) == prefix_pages,
+          "5D.2: slots 0/1/2 share identical physical prefix page_ids");
+    for (int32_t p : prefix_pages) check(pool.page_refcount(p) == 4, "5D.2: refcount == 4 (radix + 3 slots)");
+    check(pool.collapse_2d_invariant_ok(), "5D.2: shared prefix attach preserves 2D block_table invariant");
+
+    int32_t copied_dst = -1, copied_src = -1;
+    const int32_t orig_p2 = prefix_pages[2];
+    const int32_t cow_p2 = pool.ensure_writable_page(
+        1, 2,
+        [&](int32_t dst, int32_t src) {
+          ++copy_calls;
+          copied_dst = dst;
+          copied_src = src;
+        },
+        [&](int) { ++upload_calls; });
+    check(copy_calls == 1 && cow_p2 != orig_p2 && copied_dst == cow_p2 && copied_src == orig_p2,
+          "5D.2: ensure_writable_page performs COW clone when refcount > 1");
+    check(pool.page_refcount(orig_p2) == 3 && pool.page_refcount(cow_p2) == 1,
+          "5D.2: COW decrements old refcount and gives new page exclusive refcount=1");
+    check(pool.get_slot_pages(0, 3)[2] == orig_p2 && pool.get_slot_pages(2, 3)[2] == orig_p2,
+          "5D.2: COW on slot 1 leaves sibling slots 0 and 2 untouched");
+    check(pool.collapse_2d_invariant_ok(), "5D.2: COW preserves 2D block_table invariant");
+
+    const int32_t same_p2 = pool.ensure_writable_page(
+        1, 2,
+        [&](int32_t, int32_t) { ++copy_calls; },
+        [&](int) { ++upload_calls; });
+    check(same_p2 == cow_p2 && copy_calls == 1, "5D.2: exclusively owned page skips COW copy");
+
+    const int free_before = pool.free_page_count();
+    bool threw = false;
+    try {
+      (void)pool.ensure_writable_page(
+          2, 1,
+          [&](int32_t, int32_t) {},
+          [&](int) { throw std::runtime_error("simulated upload failure"); });
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check(threw && pool.free_page_count() == free_before && pool.get_slot_pages(2, 3)[1] == prefix_pages[1] &&
+              pool.page_refcount(prefix_pages[1]) == 4,
+          "5D.2: failed COW upload rolls back cleanly with zero leaked pages");
+
+    pool.free_slot(0);
+    pool.free_slot(1);
+    pool.free_slot(2);
+    check(pool.unique_live_page_count() == 3, "5D.2: radix cache still pins 3 prefix pages after slots freed");
+    for (int32_t p : prefix_pages) check(pool.page_refcount(p) == 1, "5D.2: radix-only refcount == 1");
+    check(pool.page_refcount(cow_p2) == 0, "5D.2: slot 1 COW page reclaimed immediately on free_slot");
+
+    pool.release_pages(prefix_pages);
+    check(pool.unique_live_page_count() == 0 && pool.free_page_count() == kUsable,
+          "5D.2: full reclamation returns 100% of physical pages with zero leaks");
+    check(pool.collapse_2d_invariant_ok(), "5D.2: empty pool satisfies 2D block_table invariant");
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_pillar5a_sparse_qsa_union_and_policies();
+  test_pillar5b_paged_attn_splitk();
+  test_pillar5b_dcp_topology_and_lse();
+  test_pillar5c_skinny_moe_policy_and_parity();
+  test_pillar5d_buckets_and_cohorts();
+  test_pillar5d_kv_cow_and_2d_bt();
+
+  if (g_fail != 0) {
+    std::fprintf(stderr, "vx-wave2-policy-fixture: %d checks FAILED\n", g_fail);
+    return 1;
+  }
+  std::printf("vx-wave2-policy-fixture: ALL Wave 2 (Pillar 5A-5D) checks PASSED!\n");
+  return 0;
+}

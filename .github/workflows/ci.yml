@@ -98,6 +98,7 @@ jobs:
             -DVX_PTXAS_AUDIT=ON
 
       - name: Build Ampere sm_86 binaries & capture ptxas diagnostics
+        shell: bash
         run: |
           set -o pipefail
           cmake --build build-ampere -j 2>&1 | tee build-ampere/ptxas_build.log

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 #include "multi/exec_topology.h"
 
@@ -36,6 +37,26 @@ struct CollectivePlan {
   int cta_cap = 0;                  // maximum CTAs for collective kernel (<=8 on PCIe P2P, SM-scaled on NVLink)
   int peer_count = 0;               // active peer count = max(0, world - 1)
 };
+
+// Shared row capacity for g_q8s_ss4 / g_q8s_ss4_ffn workspace arrays (src/arch/ampere/hc_tc_ampere.cuh).
+// Every fused SS4 AllReduce dispatch MUST check R <= kSs4MaxRows and fall back to regular AllReduce above it.
+inline constexpr int kSs4MaxRows = 16;
+
+inline bool ss4_rows_in_bounds(int R, int cap) noexcept {
+  return R >= 1 && R <= kSs4MaxRows && R <= cap;
+}
+
+// Parse VX_TP_LL16 env value: opt-in default is 0 (false) when unset or empty,
+// matching src/core/env_registry.h and docs/CLI_AND_ENV.md.
+inline bool parse_tp_ll16_env(const char* v) noexcept {
+  return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0) : false;
+}
+
+// Parse VX_TP_LL16_F16 env value: default is 1 (true) when unset or empty
+// (only active when LL16 is enabled and mode is Default/Lossless non-verify).
+inline bool parse_tp_ll16_f16_env(const char* v) noexcept {
+  return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0) : true;
+}
 
 // Decide whether bit-symmetric LL16-F16/BF16 (f32(f16_sat(local)) + sum(f32(f16(peer)))) is permitted.
 // Enabled in Default and Lossless presets when VX_TP_LL16_F16 != 0; strictly disabled (exact FP32)

@@ -1011,21 +1011,28 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_ampere_wy_prep_ch64_kernel(
   }
   __syncthreads();
 
+  float x_lg = 0.f;
+  float lgc_val = 0.f;
   if (w < 2) {
     const int t_idx = w * 32 + lane;
     const float sum_lo = sm.lg[31];
-    const float lgc = sum_lo + sm.lg[63];
-    const float x = (w == 0) ? sm.lg[t_idx] : (sum_lo + sm.lg[t_idx]);
-    const float gm = __expf(x);
-    const float dc = __expf(lgc - x);
-    sm.lg[t_idx] = x;
+    lgc_val = sum_lo + sm.lg[63];
+    x_lg = (w == 0) ? sm.lg[t_idx] : (sum_lo + sm.lg[t_idx]);
+  }
+  __syncthreads();  // Snapshot sm.lg[] across warps 0 & 1 before overwriting sm.lg[32..63].
+
+  if (w < 2) {
+    const int t_idx = w * 32 + lane;
+    const float gm = __expf(x_lg);
+    const float dc = __expf(lgc_val - x_lg);
+    sm.lg[t_idx] = x_lg;
     sm.gam[t_idx] = gm;
     sm.dcv[t_idx] = dc;
     sm.bg[t_idx] = sm.bet[t_idx] * gm;
     float* sc_out = buf.scal + (static_cast<int64_t>(head) * buf.total_slots + slot) * 132;
     sc_out[t_idx] = gm;
     sc_out[64 + t_idx] = dc;
-    if (t_idx == 0) sc_out[128] = __expf(lgc);
+    if (t_idx == 0) sc_out[128] = __expf(lgc_val);
   }
   __syncthreads();
 

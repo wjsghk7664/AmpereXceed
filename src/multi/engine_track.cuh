@@ -4853,11 +4853,13 @@ inline multi::ExecTopologyDesc effective_stage_topo(const Engine::Impl& e, const
   return t;
 }
 
+inline bool tp_ll16_env_on() {
+  static const bool on = multi::parse_tp_ll16_env(std::getenv("VX_TP_LL16"));
+  return on;
+}
+
 inline bool tp_ll16_f16_on() {
-  static const bool on = [] {
-    const char* v = std::getenv("VX_TP_LL16_F16");
-    return (!v || !*v) ? true : (std::atoi(v) != 0);
-  }();
+  static const bool on = multi::parse_tp_ll16_f16_env(std::getenv("VX_TP_LL16_F16"));
   return on;
 }
 
@@ -4882,11 +4884,7 @@ inline bool tp_ll16_nvlink_mesh_ready(const Stage* s) {
 }
 
 inline bool tp_ll16_enabled(const Stage* s, int R) {
-  static const int env = [] {
-    const char* v = std::getenv("VX_TP_LL16");
-    return (!v || !*v) ? 1 : (std::atoi(v) != 0 ? 1 : 0);
-  }();
-  if (env == 0 || !tp_ll8_enabled(s, R)) return false;
+  if (!tp_ll16_env_on() || !tp_ll8_enabled(s, R)) return false;
   if (s->h_tpep.host != 0u || tp_ll8_hcnorm_on()) return false;
   // Verified all-pairs direct NVLink + native atomic P2P is strictly required (never enable 16B single-flag over PCIe P2P).
   if (!s->nvlink_clique) return false;
@@ -4900,15 +4898,11 @@ inline bool tp_ll16_enabled(const Stage* s, int R) {
 
 inline multi::CollectivePlan plan_stage_collective(const Engine::Impl& e, const Stage* s, int R, bool is_moe) {
   const multi::ExecTopologyDesc topo = effective_stage_topo(e, s);
-  const bool ll16_env_ok = [] {
-    const char* v = std::getenv("VX_TP_LL16");
-    return (!v || !*v) ? true : (std::atoi(v) != 0);
-  }();
   return multi::plan_tpep_collective(
       topo, R, e.D.H, e.D.HC, is_moe, e.D.n_used,
       e.cfg.sel.mode == Mode::Default, e.cfg.sel.lossless_preset,
       e.cfg.sel.require_batch_invariance, e.cfg.sel.verify,
-      ll16_env_ok, tp_ll16_f16_on(), /*env_3peer_on=*/false, /*env_rsag_on=*/false,
+      tp_ll16_env_on(), tp_ll16_f16_on(), /*env_3peer_on=*/false, /*env_rsag_on=*/false,
       /*env_direct_push_on=*/true, /*env_w2_accum_on=*/true);
 }
 
@@ -5177,7 +5171,7 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/false);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= s->ll8_rows_cap && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && multi::ss4_rows_in_bounds(R, s->ll8_rows_cap) && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const int w = s->h_tpep.world;
       const int c_blks = e.D.H / 256;
@@ -5215,7 +5209,7 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
       return (v && *v) ? std::atoi(v) : 1;
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && multi::ss4_rows_in_bounds(R, s->rows_cap)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const int c_blks = e.D.H / 256;
       if ((s->h_tpep.host & 4u) != 0u && R >= pcie_msm_min_r) {
@@ -5262,7 +5256,7 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/true);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= s->ll8_rows_cap && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && multi::ss4_rows_in_bounds(R, s->ll8_rows_cap) && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const int w = s->h_tpep.world;
       const int c_blks = e.D.H / 256;
@@ -5300,7 +5294,7 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
       return (v && *v) ? std::atoi(v) : 1;
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && multi::ss4_rows_in_bounds(R, s->rows_cap)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const unsigned bpr = static_cast<unsigned>(((e.D.H >> 2) + 63) / 64);
       if ((s->h_tpep.host & 4u) != 0u && sh_sharded != 0 && R >= pcie_msm_min_r) {

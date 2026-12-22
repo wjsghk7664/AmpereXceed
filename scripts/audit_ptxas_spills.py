@@ -98,6 +98,12 @@ class KernelRecord:
     spill_loads: int = 0
     smem: int = 0
     barriers: int = 0
+    has_regs_metric: bool = False
+    has_spill_metric: bool = False
+
+    @property
+    def is_measured(self) -> bool:
+        return self.has_regs_metric or self.has_spill_metric
 
     @property
     def total_spill_bytes(self) -> int:
@@ -143,6 +149,7 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
 
         m = RE_SPILL_LINE.search(line)
         if m and cur_props_target is not None:
+            cur_props_target.has_spill_metric = True
             cur_props_target.stack_frame = max(cur_props_target.stack_frame, int(m.group(1)))
             cur_props_target.spill_stores = max(cur_props_target.spill_stores, int(m.group(2)))
             cur_props_target.spill_loads = max(cur_props_target.spill_loads, int(m.group(3)))
@@ -150,6 +157,7 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
 
         m = RE_USED_REGS.search(line)
         if m and cur_entry is not None:
+            cur_entry.has_regs_metric = True
             cur_entry.regs = max(cur_entry.regs, int(m.group(1)))
             tail = m.group(2)
             ml = RE_LMEM.search(tail)
@@ -179,6 +187,8 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
             prev.spill_loads = max(prev.spill_loads, rec.spill_loads)
             prev.smem = max(prev.smem, rec.smem)
             prev.barriers = max(prev.barriers, rec.barriers)
+            prev.has_regs_metric = prev.has_regs_metric or rec.has_regs_metric
+            prev.has_spill_metric = prev.has_spill_metric or rec.has_spill_metric
 
     return list(merged.values())
 
@@ -326,13 +336,15 @@ def format_summary(
     top_n: int = 20,
 ) -> str:
     entries = [r for r in records if r.is_entry]
+    unmeasured = [r for r in entries if not r.is_measured]
     spillers = [r for r in records if r.total_spill_bytes > 0]
     over_reg = [r for r in records if r.regs > defaults.max_regs]
 
+    unmeas_suffix = f" unmeasured_entries={len(unmeasured)}" if unmeasured else ""
     lines = [
         f"ptxas audit summary: total_symbols={len(records)} entry_kernels={len(entries)} "
         f"spilling={len(spillers)} regs>{defaults.max_regs}={len(over_reg)} "
-        f"allowlist_entries={len(allowlist)}"
+        f"allowlist_entries={len(allowlist)}{unmeas_suffix}"
     ]
 
     if spillers:
@@ -418,9 +430,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(format_summary(records, defaults, payload["allowlist"], top_n=args.top))
         return 0
 
-    if args.require_kernels and not any(r.is_entry for r in records):
-        print("ERROR: ptxas audit parsed 0 entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v?)", file=sys.stderr)
-        return 2
+    if args.require_kernels:
+        measured_entries = [r for r in records if r.is_entry and r.is_measured]
+        if not measured_entries:
+            print(
+                "ERROR: ptxas audit parsed 0 measured entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v or truncated log?)",
+                file=sys.stderr,
+            )
+            return 2
+        unmeasured_entries = [r for r in records if r.is_entry and not r.is_measured]
+        if unmeasured_entries:
+            print(
+                f"ERROR: ptxas audit found {len(unmeasured_entries)} unmeasured entry kernel(s) missing register/spill lines:",
+                file=sys.stderr,
+            )
+            for rec in sorted(unmeasured_entries, key=lambda r: (r.arch, normalize_mangled(r.mangled)))[:20]:
+                print(f"  [UNMEASURED] {rec.arch} {rec.demangled or rec.mangled}", file=sys.stderr)
+            return 2
 
     allowlist = load_allowlist(args.allowlist)
     violations: List[Tuple[KernelRecord, List[str], bool]] = []

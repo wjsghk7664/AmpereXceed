@@ -4484,19 +4484,6 @@ __device__ __forceinline__ float m5_ld_f32_vol(const float* p) {
   asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ void m5_st_u4_vol(uint4* p, uint4 v) {
-  asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
-               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-               : "memory");
-}
-__device__ __forceinline__ uint4 m5_ld_u4_vol(const uint4* p) {
-  uint4 v;
-  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p)
-               : "memory");
-  return v;
-}
 __device__ __forceinline__ uint32_t m5_f32x2_to_bf16x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -4520,7 +4507,7 @@ __device__ __forceinline__ void m5_st_u32_rel_sys(uint32_t* p, uint32_t v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #else
-  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
 }
 __device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
@@ -4528,9 +4515,25 @@ __device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
 #else
-  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(p) : "memory");
 #endif
   return v;
+}
+// Release/acquire LL16 packet helpers (PTX ISA memory consistency):
+// Store payload words (.x/.y/.z) first, then publish sequence tag (.w) via st.release.sys;
+// receivers poll .w via ld.acquire.sys before reading payload words with cache-bypass cv loads.
+__device__ __forceinline__ void m5_st_ll16_pkt(uint4* p, uint4 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(u), "r"(v.x), "r"(v.y) : "memory");
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  m5_st_u32_rel_sys(u + 3, v.w);
+}
+__device__ __forceinline__ uint3 m5_ld_ll16_payload(const uint4* p) {
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
+  uint3 out;
+  asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(out.x), "=r"(out.y) : "l"(u) : "memory");
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(out.z) : "l"(u + 2) : "memory");
+  return out;
 }
 __device__ __forceinline__ uint4 m5_ld_u4_cv(const uint4* p) {
   uint4 v;
@@ -4936,22 +4939,23 @@ __global__ void __launch_bounds__(256) m5_ll8_ar_generic_kernel(
 // Disjoint ring partition inside d_ll8_ring:
 //   - LL8-F16 / FP32 use lower half [0 .. ll8_stride/2) uint2s
 //   - LL16-BF16 uses upper half [ll8_stride/2 .. ll8_stride) uint2s (256B-aligned uint4s, 0% seq collision!)
-__device__ __forceinline__ uint4 m5_ll16_spin_wait(const uint4* mp, uint32_t seq, unsigned long long& t_end) {
+__device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint32_t seq, unsigned long long& t_end, bool& timed_out) {
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
-  uint4 rv;
+  const uint32_t* u = reinterpret_cast<const uint32_t*>(mp);
   uint32_t spins = 0u;
-  while ((rv = m5_ld_u4_vol(mp)).w != seq) {
+  while (m5_ld_u32_acq_sys(u + 3) != seq) {
     if ((++spins & 16383u) == 0u) {
       if (!t_end) t_end = m5_gtime() + kTimeoutNs;
       else if (m5_gtime() > t_end) {
+        timed_out = true;
 #if defined(__CUDA_ARCH__)
         asm("trap;");
 #endif
-        return rv;
+        return make_uint3(0u, 0u, 0u);
       }
     }
   }
-  return rv;
+  return m5_ld_ll16_payload(mp);
 }
 
 __device__ __forceinline__ void m5_rowbar_wait(const uint32_t* p_seq, uint32_t seq, unsigned long long& t_end) {
@@ -4973,13 +4977,14 @@ __device__ __forceinline__ void m5_rowbar_wait(const uint32_t* p_seq, uint32_t s
 // Symmetric BF16 Push-All + Poll-All + Fixed-Rank-Order Reduce over `elems_cta` (exact multiple of 192) into SMEM `s_out`.
 // `WORLD == 2` / `WORLD == 4` use register-direct cyclic pushes; `WORLD == 0` handles any world in [2..8].
 template <int WORLD, bool USE_LL16>
-__device__ __forceinline__ void m5_bf16_ar_slice_smem(
+__device__ __forceinline__ bool m5_bf16_ar_slice_smem(
     Ll8Peers8 peers, int rank, int world,
     uint32_t seq, int slot, size_t ll8_stride,
     const float* __restrict__ src_slice, size_t pkt_base_elems, int elems_cta,
     float* __restrict__ s_out, unsigned long long& t_end) {
   const int tid = static_cast<int>(threadIdx.x);
   const int eff_w = (WORLD > 0) ? WORLD : world;
+  bool timed_out = false;
 
   if constexpr (USE_LL16) {
     const size_t stride_u4 = ll8_stride >> 1;
@@ -4989,7 +4994,7 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
     const size_t pkt0 = pkt_base_elems / 6ULL;
     const int n_pkts = elems_cta / 6;
 
-    // Phase 1A: Push-All (16B uint4 = 6xBF16 + seq = 2.67 B/elem, native Ampere cvt.rn.bf16x2.f32)
+    // Phase 1A: Push-All (16B uint4 = 6xBF16 + seq = 2.67 B/elem, payload-before-release-seq ordered)
     for (int p = tid; p < n_pkts; p += 128) {
       const int loc = p * 6;
       const float v0 = __ldg(src_slice + loc + 0);
@@ -5014,32 +5019,32 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
       const size_t off = wr_rank_u4 + pkt0 + static_cast<size_t>(p);
       if constexpr (WORLD == 2) {
         uint4* dst_p = reinterpret_cast<uint4*>((rank == 0) ? peers.ptr[1] : peers.ptr[0]);
-        m5_st_u4_vol(dst_p + off, pkt);
+        m5_st_ll16_pkt(dst_p + off, pkt);
       } else if constexpr (WORLD == 4) {
         uint4* p0 = reinterpret_cast<uint4*>(peers.ptr[0]);
         uint4* p1 = reinterpret_cast<uint4*>(peers.ptr[1]);
         uint4* p2 = reinterpret_cast<uint4*>(peers.ptr[2]);
         uint4* p3 = reinterpret_cast<uint4*>(peers.ptr[3]);
         if (rank == 0) {
-          m5_st_u4_vol(p1 + off, pkt); m5_st_u4_vol(p2 + off, pkt); m5_st_u4_vol(p3 + off, pkt);
+          m5_st_ll16_pkt(p1 + off, pkt); m5_st_ll16_pkt(p2 + off, pkt); m5_st_ll16_pkt(p3 + off, pkt);
         } else if (rank == 1) {
-          m5_st_u4_vol(p2 + off, pkt); m5_st_u4_vol(p3 + off, pkt); m5_st_u4_vol(p0 + off, pkt);
+          m5_st_ll16_pkt(p2 + off, pkt); m5_st_ll16_pkt(p3 + off, pkt); m5_st_ll16_pkt(p0 + off, pkt);
         } else if (rank == 2) {
-          m5_st_u4_vol(p3 + off, pkt); m5_st_u4_vol(p0 + off, pkt); m5_st_u4_vol(p1 + off, pkt);
+          m5_st_ll16_pkt(p3 + off, pkt); m5_st_ll16_pkt(p0 + off, pkt); m5_st_ll16_pkt(p1 + off, pkt);
         } else {
-          m5_st_u4_vol(p0 + off, pkt); m5_st_u4_vol(p1 + off, pkt); m5_st_u4_vol(p2 + off, pkt);
+          m5_st_ll16_pkt(p0 + off, pkt); m5_st_ll16_pkt(p1 + off, pkt); m5_st_ll16_pkt(p2 + off, pkt);
         }
       } else {
         for (int step = 1; step < eff_w; ++step) {
           int pr = rank + step;
           if (pr >= eff_w) pr -= eff_w;
           uint4* dst_p = reinterpret_cast<uint4*>(m5_sel8_u2(peers, pr));
-          m5_st_u4_vol(dst_p + off, pkt);
+          m5_st_ll16_pkt(dst_p + off, pkt);
         }
       }
     }
 
-    // Phase 1B: Poll-All + Fixed-Rank-Order Reduce (bit-exact identical across all ranks!)
+    // Phase 1B: Poll-All (acquire-seq before payload load) + Fixed-Rank-Order Reduce (bit-exact across all ranks!)
     const uint4* my_slot_u4 = reinterpret_cast<const uint4*>(m5_sel8_u2(peers, rank)) + slot_base_u4 + half_u4;
     for (int p = tid; p < n_pkts; p += 128) {
       const int loc = p * 6;
@@ -5053,8 +5058,9 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
           if (pr == rank) {
             a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3; a4 += sf4; a5 += sf5;
           } else {
-            const uint4 rv = m5_ll16_spin_wait(
-                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end);
+            const uint3 rv = m5_ll16_spin_wait(
+                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end, timed_out);
+            if (timed_out) break;
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             const float2 f23 = m5_bf16x2_to_f32x2(rv.y);
             const float2 f45 = m5_bf16x2_to_f32x2(rv.z);
@@ -5066,8 +5072,9 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
           if (pr == rank) {
             a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3; a4 += sf4; a5 += sf5;
           } else {
-            const uint4 rv = m5_ll16_spin_wait(
-                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end);
+            const uint3 rv = m5_ll16_spin_wait(
+                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end, timed_out);
+            if (timed_out) break;
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             const float2 f23 = m5_bf16x2_to_f32x2(rv.y);
             const float2 f45 = m5_bf16x2_to_f32x2(rv.z);
@@ -5075,6 +5082,7 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
           }
         }
       }
+      if (timed_out) return false;
       s_out[loc + 0] = a0; s_out[loc + 1] = a1;
       s_out[loc + 2] = a2; s_out[loc + 3] = a3;
       s_out[loc + 4] = a4; s_out[loc + 5] = a5;
@@ -5117,7 +5125,6 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
     }
 
     const uint2* my_slot_u2 = m5_sel8_u2(peers, rank) + slot_base_u2;
-    bool timed_out = false;
     for (int p = tid; p < n_pkts; p += 128) {
       const float2 sf = s_out2[p];
       float a0 = 0.0f, a1 = 0.0f;
@@ -5130,6 +5137,12 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
             const uint2 rv = m5_ll8_spin_wait(
                 my_slot_u2 + static_cast<size_t>(pr) * ll8_stride + pkt0 + static_cast<size_t>(p),
                 seq, false, t_end, timed_out);
+            if (timed_out) {
+#if defined(__CUDA_ARCH__)
+              asm("trap;");
+#endif
+              break;
+            }
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             a0 += f01.x; a1 += f01.y;
           }
@@ -5142,14 +5155,22 @@ __device__ __forceinline__ void m5_bf16_ar_slice_smem(
             const uint2 rv = m5_ll8_spin_wait(
                 my_slot_u2 + static_cast<size_t>(pr) * ll8_stride + pkt0 + static_cast<size_t>(p),
                 seq, false, t_end, timed_out);
+            if (timed_out) {
+#if defined(__CUDA_ARCH__)
+              asm("trap;");
+#endif
+              break;
+            }
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             a0 += f01.x; a1 += f01.y;
           }
         }
       }
+      if (timed_out) return false;
       s_out2[p] = make_float2(a0, a1);
     }
   }
+  return true;
 }
 
 // Deterministic self-resetting multi-CTA RowBar reduction for 1 or 2 norms (blockDim == 128 = 4 warps).
@@ -5242,9 +5263,9 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_wide_res_rmsnorm_kernel(
 
   // Step 1: Symmetric BF16 AllReduce into s_va[0..elems_cta).
   const size_t elem_off = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(col0);
-  m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
+  const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
       peers, rank, world, seq, slot, ll8_stride, src_buf + elem_off, elem_off, elems_cta, s_va, t_end);
-  __syncthreads();
+  if (__syncthreads_or(!ar_ok)) return;
 
   // Step 2: Coalesced float4 WideResWrite + [Dual]Read + partial sum-of-squares.
   const int e4 = elems_cta >> 2;
@@ -5326,9 +5347,9 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
 
   if (bx == 0) {
     const size_t z_off = static_cast<size_t>(r) * static_cast<size_t>(D_lat);
-    m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
+    const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
         peers, rank, world, seq, slot, ll8_stride, ar_buf + z_off, z_off, D_lat, s_buf, t_end);
-    __syncthreads();
+    if (__syncthreads_or(!ar_ok)) return;
 
     const int e4 = D_lat >> 2;
     const float4* sz4 = reinterpret_cast<const float4*>(s_buf);
@@ -5359,9 +5380,9 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     const int col0 = u_cta * elems_cta;
     const size_t u_off = static_cast<size_t>(R) * static_cast<size_t>(D_lat) +
                          static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(col0);
-    m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
+    const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
         peers, rank, world, seq, slot, ll8_stride, ar_buf + u_off, u_off, elems_cta, s_buf, t_end);
-    __syncthreads();
+    if (__syncthreads_or(!ar_ok)) return;
     const int e4 = elems_cta >> 2;
     const float4* sb4 = reinterpret_cast<const float4*>(s_buf);
     float4* dst4 = reinterpret_cast<float4*>(ar_buf + u_off);
@@ -5402,9 +5423,9 @@ __global__ void __launch_bounds__(128, 4) m5_ll16_bf16_ar_add2_rmsnorm_kernel(
   unsigned long long t_end = 0ULL;
 
   const size_t elem_off = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(col0);
-  m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
+  const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
       peers, rank, world, seq, slot, ll8_stride, ar_buf + elem_off, elem_off, elems_cta, s_res, t_end);
-  __syncthreads();
+  if (__syncthreads_or(!ar_ok)) return;
 
   const int e4 = elems_cta >> 2;
   const float4* mx4 = reinterpret_cast<const float4*>(mtp_x + elem_off);

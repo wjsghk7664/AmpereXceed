@@ -79,6 +79,18 @@ ptxas info    : Function properties for _ZN2vx8mistral547_GLOBAL__N__deadbeef_14
 ptxas info    : Used 140 registers, 16384 bytes smem, 384 bytes cmem[0]
 """
 
+SYNTHETIC_UNMEASURED_STUB_LOG = """
+ptxas info    : Compiling entry function '_ZN2vx4kern13unmeasured_fnEv' for 'sm_86'
+"""
+
+SYNTHETIC_MIXED_UNMEASURED_LOG = (
+    SYNTHETIC_CLEAN_LOG
+    + """
+ptxas info    : Compiling entry function '_ZN2vx4kern16truncated_kernelEv' for 'sm_86'
+ptxas info    : Function properties for _ZN2vx4kern16truncated_kernelEv
+"""
+)
+
 
 def run_audit(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -161,6 +173,17 @@ def main() -> int:
         assert expected_key in anon_data["allowlist"], f"expected normalized key {expected_key}, got {list(anon_data['allowlist'].keys())}"
         r9 = run_audit(script, str(anon_b), "--allowlist", str(anon_al), "--require-kernels")
         assert r9.returncode == 0, f"anon cross-path lookup failed: {r9.stderr}\n{r9.stdout}"
+
+        # 8. Unmeasured entry stubs (no Used N registers / stack frame line) must FAIL with exit 2 under --require-kernels.
+        unmeas_log = tmp / "unmeasured.log"
+        mixed_unmeas_log = tmp / "mixed_unmeasured.log"
+        unmeas_log.write_text(SYNTHETIC_UNMEASURED_STUB_LOG, encoding="utf-8")
+        mixed_unmeas_log.write_text(SYNTHETIC_MIXED_UNMEASURED_LOG, encoding="utf-8")
+        r10 = run_audit(script, str(unmeas_log), "--require-kernels")
+        assert r10.returncode == 2, f"expected rc=2 for unmeasured stub, got {r10.returncode}\n{r10.stdout}\n{r10.stderr}"
+        r11 = run_audit(script, str(mixed_unmeas_log), "--require-kernels")
+        assert r11.returncode == 2, f"expected rc=2 for mixed unmeasured entry, got {r11.returncode}\n{r11.stdout}\n{r11.stderr}"
+        assert "UNMEASURED" in r11.stderr and "truncated_kernel" in r11.stderr
 
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0

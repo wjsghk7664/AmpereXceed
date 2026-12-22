@@ -1629,7 +1629,62 @@ inline bool fitq_fused_gu_swiglu_env_on() {
   return on;
 }
 
-template <int FTYPE, bool SINGLE_TOK = true, int GRP_NC_MAX = 4>
+// Zero-stack variant of quant_act128_in_reg for small-M fused GU+SwiGLU+quant kernels:
+// uses register-immediate sign128 words to avoid a 16B local stack array in ptxas.
+__device__ __forceinline__ void quant_act128_in_reg_zero_stack(
+    float v0, float v1, float v2, float v3, int lane, FitqAct128* dst) {
+  const int wi = lane >> 3;
+  const uint32_t sw = (wi == 0) ? 0xD4B26E19u : (wi == 1) ? 0x71E8A34Du : (wi == 2) ? 0x2B95C6E4u : 0x8F4359B2u;
+  const uint32_t sm = (sw >> ((lane & 7) * 4)) & 0xFu;
+  if (sm & 1u) v0 = -v0;
+  if (sm & 2u) v1 = -v1;
+  if (sm & 4u) v2 = -v2;
+  if (sm & 8u) v3 = -v3;
+
+  const float a0 = v0 + v1, a1 = v0 - v1;
+  const float a2 = v2 + v3, a3 = v2 - v3;
+  v0 = a0 + a2;
+  v1 = a1 + a3;
+  v2 = a0 - a2;
+  v3 = a1 - a3;
+
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+    const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+    const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+    const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, mask);
+    const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, mask);
+    v0 = hi ? (p0 - v0) : (v0 + p0);
+    v1 = hi ? (p1 - v1) : (v1 + p1);
+    v2 = hi ? (p2 - v2) : (v2 + p2);
+    v3 = hi ? (p3 - v3) : (v3 + p3);
+  }
+  v0 *= quant::fitq::kInvSqrt128;
+  v1 *= quant::fitq::kInvSqrt128;
+  v2 *= quant::fitq::kInvSqrt128;
+  v3 *= quant::fitq::kInvSqrt128;
+
+  float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+  const float scale = (mx > 0.0f && isfinite(mx)) ? (mx * (1.0f / 127.0f)) : 0.0f;
+  const float inv_s = (mx > 0.0f && isfinite(mx)) ? (127.0f / mx) : 0.0f;
+  const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_s)));
+  const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_s)));
+  const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_s)));
+  const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
+  dst->qs[lane] = pack_s8x4(q0, q1, q2, q3);
+  int32_t lsum = q0 + q1 + q2 + q3;
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
+  if (lane == 0) {
+    dst->scale = scale;
+    dst->sum_a = static_cast<float>(lsum);
+  }
+}
+
+template <int FTYPE, bool SINGLE_TOK = true, int GRP_NC_MAX = 4, int ROWS_PER_W = 4>
 __global__ void __launch_bounds__(128, SINGLE_TOK ? 6 : 4)
 fitq_hc3_gu_swiglu_quant_ampere_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ grp_start,
@@ -1638,10 +1693,13 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
     int n_ff, int n_embd, float* __restrict__ hbuf_entries,
     FitqAct128* __restrict__ hq_out, int slot) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(ROWS_PER_W == 1 || ROWS_PER_W == 2 || ROWS_PER_W == 4, "ROWS_PER_W must be 1, 2, or 4");
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kSmW = (((8 * BB + 32) >> 4) << 2);
-  constexpr int kRowsPerW = 4;
+  constexpr int kRowsPerW = ROWS_PER_W;
+  constexpr int kRowsPerCta = 4 * kRowsPerW;
+  constexpr int kCtasPer128 = 128 / kRowsPerCta;
 
   __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
   __shared__ int s_last;
@@ -1656,14 +1714,14 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int j_base = static_cast<int>(blockIdx.x) * 16 + warp * kRowsPerW;
+  const int j_base = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kRowsPerW;
   if (j_base >= n_ff) return;
 
   const int bi = lane >> 3;
   const int sub = lane & 7;
   const int nb = n_embd >> 7;
   const int nb_ff = n_ff >> 7;
-  const int b128 = static_cast<int>(blockIdx.x) >> 3;
+  const int b128 = static_cast<int>(blockIdx.x) / kCtasPer128;
   const int nchunks = (nb + 7) >> 3;
   const int total_steps = kRowsPerW * nchunks;
   const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
@@ -1899,7 +1957,7 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
       __syncthreads();
       if (tid == 0) {
         const int key = ec * nb_ff + b128;
-        s_last = (atomicAdd(&g_fitq_gu_cnt[slot][key], 1u) == 7u) ? 1 : 0;
+        s_last = (atomicAdd(&g_fitq_gu_cnt[slot][key], 1u) == static_cast<unsigned>(kCtasPer128 - 1)) ? 1 : 0;
       }
       __syncthreads();
       if (s_last) {
@@ -1908,7 +1966,7 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
           const int e_cur = ec + warp;
           const float* hr = hbuf_entries + static_cast<int64_t>(e_cur) * n_ff + b128 * 128;
           const float4 hv = __ldcg(reinterpret_cast<const float4*>(hr + lane * 4));
-          quant_act128_in_reg(hv.x, hv.y, hv.z, hv.w, lane, hq_out + static_cast<int64_t>(e_cur) * nb_ff + b128);
+          quant_act128_in_reg_zero_stack(hv.x, hv.y, hv.z, hv.w, lane, hq_out + static_cast<int64_t>(e_cur) * nb_ff + b128);
         }
       }
       if (ec + nc < e1) __syncthreads();
@@ -1936,15 +1994,38 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
   if (hq_scratch && max_entries > 0 && max_entries <= kFitqGuMaxEntries &&
       fitq_down_v2_enabled() && want_fused_quant && (n_ff % 128) == 0 && n_ff <= 640) {
     const int slot = fitq_gu_slot(s);
-    const dim3 g(static_cast<unsigned>(n_ff / 16), static_cast<unsigned>(max_groups));
+    // Scale CTA parallelism via Skinny MoE policy sp.gu_sk (1 -> 16 rows/CTA, 2 -> 8 rows/CTA, 4 -> 4 rows/CTA)
+    // to keep 68/80/108/128+ SMs saturated on small-M and 2x/3x/4x EP with bit-exact FP32 dot-product order.
+    const int rows_per_w = (sp.gu_sk >= 4) ? 1 : ((sp.gu_sk >= 2) ? 2 : 4);
+    const dim3 g(static_cast<unsigned>(n_ff / (4 * rows_per_w)), static_cast<unsigned>(max_groups));
     if (rows <= 1) {
-      fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, true><<<g, 128, 0, s>>>(
-          grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
-          hbuf_entries, hq_scratch, slot);
+      if (rows_per_w == 1) {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, true, 4, 1><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      } else if (rows_per_w == 2) {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, true, 4, 2><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      } else {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, true, 4, 4><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      }
     } else {
-      fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, false><<<g, 128, 0, s>>>(
-          grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
-          hbuf_entries, hq_scratch, slot);
+      if (rows_per_w == 1) {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, false, 4, 1><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      } else if (rows_per_w == 2) {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, false, 4, 2><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      } else {
+        fitq_hc3_gu_swiglu_quant_ampere_kernel<FTYPE, false, 4, 4><<<g, 128, 0, s>>>(
+            grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd,
+            hbuf_entries, hq_scratch, slot);
+      }
     }
     return true;
   }
@@ -1998,7 +2079,7 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
     const auto sp = vx::kern::hc3::plan_skinny_moe_fitq(
         sms > 0 ? sms : 80, rows, std::max(1, max_entries > 0 ? max_entries : max_groups), n_embd, n_ff, ep_world,
         true, true, true, false, true);
-    const int gy_dn_cap = (sms > 48) ? std::max(128, sp.dn_gy) : 64;
+    const int gy_dn_cap = (rows <= 16) ? sp.dn_gy : ((sms > 48) ? 128 : 64);
     const int gy_dn = std::max(1, std::min(max_groups, gy_dn_cap));
     const bool do_direct = (direct_ybuf != nullptr && ent_tok != nullptr && direct_wts != nullptr);
     if (do_direct) {

@@ -1506,6 +1506,7 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
   __shared__ float sm_l[S_MAX][QG];
   __shared__ int64_t sm_koff[S_MAX][MT];
   __shared__ uint8_t sm_kpg[S_MAX][MT];
+  __shared__ uint8_t sm_kvalid[S_MAX][MT];
   __shared__ int sm_n[S_MAX];
   __shared__ int sm_same;
   __shared__ int sm_is_last;
@@ -1588,20 +1589,16 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
         uint8_t pg = 0;
         sm_koff[rr][u] = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc, has_ram);
         sm_kpg[rr][u] = pg;
+        sm_kvalid[rr][u] = 1u;
       } else {
-        sm_koff[rr][u] = -1;
+        sm_koff[rr][u] = 0;
         sm_kpg[rr][u] = 255;
+        sm_kvalid[rr][u] = 0u;
       }
     }
+    __syncthreads();
     if (tid == 0) {
-      int same = 1;
-      for (int rr = 1; rr < nr; ++rr) {
-        for (int u = 0; u < mt; ++u) {
-          if (sm_koff[rr][u] != sm_koff[0][u] || sm_kpg[rr][u] != sm_kpg[0][u]) { same = 0; break; }
-        }
-        if (!same) break;
-      }
-      sm_same = same;
+      sm_same = kern::dense::splitk_tile_kv_shared<S_MAX, MT>(nr, mt, sm_koff, sm_kvalid, sm_kpg);
     }
     __syncthreads();
 
@@ -1611,7 +1608,7 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
     for (int pass = 0; pass < n_passes; ++pass) {
       const int kv_rr = shared_kv ? 0 : pass;
       for (int u = 0; u < mt; ++u) {
-        sm_kv[u][tid] = (sm_koff[kv_rr][u] >= 0) ? load_k_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
+        sm_kv[u][tid] = (sm_kvalid[kv_rr][u] != 0u) ? load_k_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
       }
       __syncthreads();
 
@@ -1626,7 +1623,7 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
 #pragma unroll
         for (int u = 0; u < MT; ++u) {
           float acc = 0.f;
-          if (active && u < mt && sm_koff[rg][u] >= 0) {
+          if (active && u < mt && sm_kvalid[rg][u] != 0u) {
 #pragma unroll
             for (int k = 0; k < D_PER_TH; ++k) acc = fmaf(qv[k], sm_kv[u][lt + k * dim_stride], acc);
           }
@@ -1638,13 +1635,13 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
           float tot = 0.f;
 #pragma unroll
           for (int wi = 0; wi < NW_PER_RG; ++wi) tot += sm_dot[rg][lt][wi];
-          sm_sc[rg][h][lt] = (lt < mt && sm_koff[rg][lt] >= 0) ? (tot * scale) : -INFINITY;
+          sm_sc[rg][h][lt] = (lt < mt && sm_kvalid[rg][lt] != 0u) ? (tot * scale) : -INFINITY;
         }
         __syncthreads();
       }
 
       for (int u = 0; u < mt; ++u) {
-        sm_kv[u][tid] = (sm_koff[kv_rr][u] >= 0) ? load_v_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
+        sm_kv[u][tid] = (sm_kvalid[kv_rr][u] != 0u) ? load_v_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
       }
       __syncthreads();
 
@@ -1663,7 +1660,7 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
             for (int k = 0; k < D_PER_TH; ++k) o_acc[h][k] *= alpha;
 #pragma unroll
             for (int u = 0; u < MT; ++u) {
-              if (u < mt && sm_koff[rg][u] >= 0) {
+              if (u < mt && sm_kvalid[rg][u] != 0u) {
                 const float w_u = expf(sm_sc[rg][h][u] - m_new);
                 l_tile += w_u;
 #pragma unroll

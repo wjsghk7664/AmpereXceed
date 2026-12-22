@@ -1106,18 +1106,10 @@ struct Gemma4Engine::Impl {
         }
         size_t free_kv_b = 0, total_kv_dev_b = 0;
         G4_CK(cudaMemGetInfo(&free_kv_b, &total_kv_dev_b));
-        const KvRamPolicy eff_kvr =
-            (cfg.kv_ram_policy != KvRamPolicy::Auto) ? cfg.kv_ram_policy
-                                                     : (cfg.kv_ram ? KvRamPolicy::ForceOn : KvRamPolicy::Auto);
-        const char* env_kvr = std::getenv("VX_KV_RAM");
-        const bool kv_ram_allowed =
-            (eff_kvr != KvRamPolicy::ForceOff) &&
-            !(eff_kvr == KvRamPolicy::Auto && env_kvr && *env_kvr && std::string_view(env_kvr) == "0");
-        const bool kv_ram_force_env =
-            (eff_kvr == KvRamPolicy::Auto && env_kvr &&
-             (std::string_view(env_kvr) == "force" || std::string_view(env_kvr) == "2"));
+        const KvRamPolicy eff_kvr = resolve_effective_kv_ram_policy(cfg.kv_ram_policy, cfg.kv_ram);
+        const bool kv_ram_allowed = (eff_kvr != KvRamPolicy::ForceOff);
         const size_t kv_margin_b = static_cast<size_t>(std::max(0.0, cfg.vram_margin_gb) * 1e9) + (512ull << 20);
-        const bool force_all_ram = (eff_kvr == KvRamPolicy::ForceOn) || kv_ram_force_env;
+        const bool force_all_ram = (eff_kvr == KvRamPolicy::ForceOn);
         // Auto-rescue: if putting all KV in VRAM would leave less than (margin + 512 MiB) for activations/LRU,
         // spill Global long-context layers (and SWA layers if still needed) into mapped pinned Host RAM.
         size_t vram_kv_budget = (free_kv_b > kv_margin_b) ? (free_kv_b - kv_margin_b) : 0u;
@@ -4078,23 +4070,23 @@ int run_synthetic_kcheck(int dev) {
     // 10) [Codex R1 #5, #6, #7] Intact large vision span (> prefill_chunk), oversized span rejection,
     //     multi-chunk DFlash ingest (> 64 tokens), and repeated multi-warp k_g4_router_topk parity!
     {
-      // 10a) Vision span larger than prefill_chunk stays intact in 1 chunk and matches 1-shot prefill exactly!
+      // 10a) Vision span larger than BOTH prefill_chunk (16) AND kMaxVerifyChain (32) stays intact in 1 chunk!
       Gemma4Config cv;
       cv.devices = {dev};
       cv.max_requests = 2;
       cv.max_context = 128;
       cv.max_rows = 16;
-      cv.prefill_chunk = 16;       // smaller than the 24-token image span
-      cv.vision_max_tokens = 32;   // sizes max_batch >= 32 and SWA ring headroom >= sw + 32 + 16
+      cv.prefill_chunk = 16;       // smaller than the 48-token image span
+      cv.vision_max_tokens = 64;   // sizes max_batch >= 64 (> kMaxVerifyChain=32) and SWA ring headroom >= sw + 64 + 16
       cv.kv_mode = KvMode::F32;
       cv.exact_mode = true;
       Gemma4Engine eng_vis(mf, mb, cv);
 
-      std::vector<int32_t> vprompt(36);
-      for (int i = 0; i < 36; ++i) vprompt[static_cast<size_t>(i)] = (i * 7 + 3) % V;
+      std::vector<int32_t> vprompt(60);
+      for (int i = 0; i < 60; ++i) vprompt[static_cast<size_t>(i)] = (i * 7 + 3) % V;
       vision::VisionSpan vsp;
       vsp.token_offset = 6;
-      vsp.n_tokens = 24;  // > prefill_chunk (16) and <= vision_max_tokens (32)
+      vsp.n_tokens = 48;  // > prefill_chunk (16) AND > kMaxVerifyChain (32), <= vision_max_tokens (64)
       vsp.embeds = std::make_shared<std::vector<float>>(rand_vec(static_cast<size_t>(vsp.n_tokens) * H, 0.15f));
       std::vector<vision::VisionSpan> vspans = {vsp};
 
@@ -4107,12 +4099,12 @@ int run_synthetic_kcheck(int dev) {
       eng_vis.close_slot(sa);
       eng_vis.close_slot(sb);
 
-      // Oversized vision span (> max_batch=32) must fail with RequestError BEFORE mutating slot position!
+      // Oversized vision span (> max_batch=64) must fail with RequestError BEFORE mutating slot position!
       const int sc = eng_vis.open_slot();
-      std::vector<int32_t> big_prompt(44, 5);
+      std::vector<int32_t> big_prompt(80, 5);
       vision::VisionSpan big_sp;
       big_sp.token_offset = 2;
-      big_sp.n_tokens = 40;
+      big_sp.n_tokens = 72;
       big_sp.embeds = std::make_shared<std::vector<float>>(rand_vec(static_cast<size_t>(big_sp.n_tokens) * H, 0.1f));
       std::vector<vision::VisionSpan> big_spans = {big_sp};
       bool rejected_big = false;

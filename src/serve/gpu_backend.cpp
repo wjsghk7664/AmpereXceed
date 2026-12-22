@@ -2332,10 +2332,7 @@ class GpuBackend final : public Backend {
     {
       std::lock_guard lk(lora_state_mu_);
       lora_snapshot_ = se_->lora_adapters();
-      last_good_lora_snapshot_ = lora_snapshot_;
     }
-    last_good_lora_specs_ = cfg_.lora_specs;
-    last_good_opts_ = opts_;
     // Full-content model shard hash is computed lazily in prefix_compat_hash() so runs without L3 disk cache pay 0 ms.
     model_pfx_hash_ = 0;
   }
@@ -3326,37 +3323,21 @@ class GpuBackend final : public Backend {
     if (se_) return true;
     const auto t0 = std::chrono::steady_clock::now();
     spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
-    const bool lora_mutated_while_sleeping = (cfg_.lora_specs != last_good_lora_specs_);
-    std::unique_ptr<spec::SpecEngine> next_se;
-    try {
-      next_se = spec::internal::make_pipeline_spec(*mf_, *mb_, cfg_, scfg_, opts_);
+    auto next_se = spec::internal::make_pipeline_spec(*mf_, *mb_, cfg_, scfg_, opts_);
+    {
+      std::vector<lora::AdapterInfo> saved_lora;
       {
-        std::vector<lora::AdapterInfo> saved_lora;
-        {
-          std::lock_guard lk(lora_state_mu_);
-          saved_lora = lora_snapshot_;
-        }
-        for (size_t i = 0; i < saved_lora.size(); ++i) {
-          if (!next_se->set_lora_scale(std::to_string(i), saved_lora[i].scale)) {
-            fail("serve: failed to restore LoRA adapter '{}' scale ({:.6g}) on wake",
-                 saved_lora[i].name, saved_lora[i].scale);
-          }
-        }
         std::lock_guard lk(lora_state_mu_);
-        lora_snapshot_ = next_se->lora_adapters();
-        last_good_lora_snapshot_ = lora_snapshot_;
+        saved_lora = lora_snapshot_;
       }
-      last_good_lora_specs_ = cfg_.lora_specs;
-      last_good_opts_ = opts_;
-    } catch (...) {
-      if (lora_mutated_while_sleeping) {
-        // Roll back any unverified sleeping LoRA mutation so subsequent wake() calls stay healthy.
-        cfg_.lora_specs = last_good_lora_specs_;
-        opts_ = last_good_opts_;
-        std::lock_guard lk(lora_state_mu_);
-        lora_snapshot_ = last_good_lora_snapshot_;
+      for (size_t i = 0; i < saved_lora.size(); ++i) {
+        if (!next_se->set_lora_scale(std::to_string(i), saved_lora[i].scale)) {
+          fail("serve: failed to restore LoRA adapter '{}' scale ({:.6g}) on wake",
+               saved_lora[i].name, saved_lora[i].scale);
+        }
       }
-      throw;
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_se->lora_adapters();
     }
     bool next_lent = false;
     next_se->set_device_sampler(scfg_.device_sampler);
@@ -3593,11 +3574,10 @@ class GpuBackend final : public Backend {
       std::lock_guard lk(lora_state_mu_);
       lora_snapshot_ = next_snap;
     }
-    if (was_sleeping) return true;
-
     try {
-      sleep();
+      if (!was_sleeping) sleep();
       wake();
+      if (was_sleeping) sleep();  // Verify real GPU engine load before committing, then return to sleep cleanly.
       return true;
     } catch (const std::exception& e) {
       err = e.what();
@@ -3606,6 +3586,15 @@ class GpuBackend final : public Backend {
       {
         std::lock_guard lk(lora_state_mu_);
         lora_snapshot_ = old_snap;
+      }
+      if (was_sleeping) {
+        if (se_) {
+          try {
+            sleep();
+          } catch (...) {
+          }
+        }
+        return false;
       }
       try {
         wake();
@@ -3659,11 +3648,10 @@ class GpuBackend final : public Backend {
       std::lock_guard lk(lora_state_mu_);
       lora_snapshot_ = next_snap;
     }
-    if (was_sleeping) return true;
-
     try {
-      sleep();
+      if (!was_sleeping) sleep();
       wake();
+      if (was_sleeping) sleep();  // Verify real GPU engine unload before committing, then return to sleep cleanly.
       return true;
     } catch (const std::exception& e) {
       err = e.what();
@@ -3672,6 +3660,15 @@ class GpuBackend final : public Backend {
       {
         std::lock_guard lk(lora_state_mu_);
         lora_snapshot_ = old_snap;
+      }
+      if (was_sleeping) {
+        if (se_) {
+          try {
+            sleep();
+          } catch (...) {
+          }
+        }
+        return false;
       }
       try {
         wake();
@@ -3904,9 +3901,6 @@ class GpuBackend final : public Backend {
   mutable std::mutex stat_mu_;
   mutable std::mutex lora_state_mu_;
   std::vector<lora::AdapterInfo> lora_snapshot_;
-  std::vector<lora::AdapterInfo> last_good_lora_snapshot_;
-  std::vector<std::string> last_good_lora_specs_;
-  Opt last_good_opts_;
   std::atomic<int> max_lanes_{1};
   std::atomic<bool> sleeping_{false};
   BackendInfo info_;

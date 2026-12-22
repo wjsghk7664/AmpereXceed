@@ -2545,22 +2545,14 @@ struct Engine::Impl {
     int64_t total_pages = full_static;
     int64_t ram_pages = 0;
     bool upfront_single = false;
-    const KvRamPolicy kv_ram_pol = [&]() -> KvRamPolicy {
-      if (cfg.kv_ram_policy != KvRamPolicy::Auto) return cfg.kv_ram_policy;
-      const char* e = std::getenv("VX_KV_RAM");
-      if (!e || !*e) return KvRamPolicy::Auto;
-      const std::string_view sv(e);
-      if (sv == "0" || sv == "false" || sv == "off" || sv == "no") return KvRamPolicy::ForceOff;
-      if (sv == "2" || sv == "force") return KvRamPolicy::ForceOn;
-      return KvRamPolicy::Auto;
-    }();
+    const KvRamPolicy kv_ram_pol = resolve_effective_kv_ram_policy(cfg.kv_ram_policy);
     const bool kv_ram_env_on = (kv_ram_pol != KvRamPolicy::ForceOff);
     const bool kv_ram_force_on = (kv_ram_pol == KvRamPolicy::ForceOn);
     int64_t env_ram_pages = 0;
     if (kv_ram_env_on) {
       if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) env_ram_pages = std::max<int64_t>(0, std::atoll(erp));
     }
-    bool auto_capped_single_vram = false;
+    int64_t vram_cap_required_total = 0;
     if (paged_on) {
       int env_pool_pages = cfg.kv_pool_pages;
       if (env_pool_pages <= 0) {
@@ -2585,12 +2577,13 @@ struct Engine::Impl {
         // from expert residency (e.g., --ctx 32K..128K on 8-12GB GPUs), keeping >= 64 hot/sink pages (~4% VRAM)
         // in VRAM and spilling overflow pages losslessly to pinned mapped KvTier::Ram. Never touches full-VRAM cards!
         if (kv_ram_force_on && env_ram_pages == 0 && kv_only_page_bytes > 0 && D.max_pages > 8) {
-          // Explicit --kv-ram: keep a small hot VRAM ring and place overflow pages in zero-copy pinned KvTier::Ram.
+          // Explicit --kv-ram: keep a small hot VRAM ring and place overflow pages in zero-copy pinned KvTier::Ram
+          // while preserving the full D.max_pages total capacity.
           const int64_t vram_cap_p = std::clamp<int64_t>(D.max_pages / 4, 4, std::min<int64_t>(64, D.max_pages - 1));
           usable_pages = vram_cap_p;
           total_pages = usable_pages + 1;
           upfront_single = false;
-          auto_capped_single_vram = true;
+          vram_cap_required_total = D.max_pages;
         } else if (kv_ram_env_on && env_ram_pages == 0 && cfg.card.vram > 0 && kv_only_page_bytes > 0 && D.max_pages > 64) {
           const uint64_t model_tot_b = mb.bytes.dense + mb.bytes.routed_expert;
           const uint64_t full_kv_b = static_cast<uint64_t>(D.max_pages) * kv_only_page_bytes;
@@ -2601,7 +2594,7 @@ struct Engine::Impl {
             usable_pages = std::clamp<int64_t>(vram_cap_p, 64, D.max_pages - 1);
             total_pages = usable_pages + 1;
             upfront_single = false;
-            auto_capped_single_vram = true;
+            vram_cap_required_total = D.max_pages;
           }
         }
       } else {
@@ -2612,7 +2605,9 @@ struct Engine::Impl {
               std::max<int64_t>(D.max_pages + static_cast<int64_t>(R - 1) * 128, static_cast<int64_t>(R) * 256));
         }
         if (kv_ram_force_on && env_ram_pages == 0 && kv_only_page_bytes > 0 && D.max_pages > 8) {
-          target = std::clamp<int64_t>(static_cast<int64_t>(R) * 4, R, std::max<int64_t>(R, D.max_pages - 1));
+          // Preserve pre-shrink multi-request total target so --kv-ram never reduces batch KV capacity.
+          vram_cap_required_total = target;
+          target = std::clamp<int64_t>(static_cast<int64_t>(R) * 4, R, std::max<int64_t>(R, target - 1));
         } else if (cfg.card.vram > 0 && cfg.card.vram <= (18ULL << 30) && R >= 4 && page_bytes > 0 &&
             static_cast<double>(target) * static_cast<double>(page_bytes) > 2.0e9) {
           const int64_t cap_p = static_cast<int64_t>((0.22 * static_cast<double>(cfg.card.vram)) / static_cast<double>(page_bytes));
@@ -2634,6 +2629,8 @@ struct Engine::Impl {
             total_pages = usable_pages + 1;
             upfront_single = false;
           }
+        } else if (vram_cap_required_total > usable_pages) {
+          want_ram = vram_cap_required_total - usable_pages;
         } else if (auto_ram_allowed && usable_pages < D.max_pages) {
           const int64_t target_tot =
               (R == 1) ? D.max_pages
@@ -2726,9 +2723,10 @@ struct Engine::Impl {
                      static_cast<long long>(ram_pages));
       }
     }
-    if (auto_capped_single_vram) {
-      const AutoRamKvRebalance reb = rebalance_auto_ram_kv(
-          D.max_pages, usable_pages, total_pages, upfront_single, auto_capped_single_vram, P.n_ram_pages);
+    if (vram_cap_required_total > 0) {
+      const AutoRamKvRebalance reb = rebalance_ram_kv_pool(
+          vram_cap_required_total, usable_pages, total_pages, upfront_single,
+          true, R == 1, P.n_ram_pages);
       usable_pages = reb.usable_pages;
       total_pages = reb.total_pages;
       upfront_single = reb.upfront_single;

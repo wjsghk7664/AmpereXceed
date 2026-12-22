@@ -99,7 +99,9 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead", "kv-ram"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
+
+const std::set<std::string> kMainTriAuto01Flags = {"kv-ram"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -130,7 +132,21 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
         eq_val = key.substr(eq + 1);
         key = key.substr(0, eq);
       }
-      if (kMainBooleanOr01Flags.count(key)) {
+      if (kMainTriAuto01Flags.count(key)) {
+        if (eq_val.has_value()) {
+          if (auto nt = vx::cli::norm_tri_auto01(*eq_val)) a.opt[key] = *nt;
+          else fail("--{}: invalid value '{}' (expected auto|1|0|true|false|on|off)", key, *eq_val);
+        } else if (k + 1 < argc) {
+          if (auto nt = vx::cli::norm_tri_auto01(argv[k + 1])) {
+            a.opt[key] = *nt;
+            ++k;
+          } else {
+            a.opt[key] = "1";
+          }
+        } else {
+          a.opt[key] = "1";
+        }
+      } else if (kMainBooleanOr01Flags.count(key)) {
         auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
           std::string lv(sv);
           for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));

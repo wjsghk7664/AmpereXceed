@@ -218,8 +218,11 @@ class Scheduler {
   };
   std::vector<Scheduler*> collect_replicas();
   LoraScaleStatus quiesce_replicas_locked(const std::vector<Scheduler*>& reps);
-  LoraScaleStatus publish_primary_lora_locked(const std::vector<Scheduler*>& reps);
-  bool rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target, bool defer_publish);
+  LoraScaleStatus publish_replicas_lora_locked(const std::vector<Scheduler*>& reps);
+  bool rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target, bool publish_on_success);
+  bool rollback_replicas_lora_list(const std::vector<Scheduler*>& reps,
+                                   const std::vector<std::vector<LoraAdapterState>>& prev_all,
+                                   size_t count, const char* fault_reason);
   void latch_fault(const std::string& msg);
   bool has_active_requests() const;
   bool any_replica_faulted() const;
@@ -286,14 +289,16 @@ class Scheduler {
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
   std::unordered_set<uint64_t> pending_cancel_ids_;
-  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState, LoadAdapter, UnloadAdapter };
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState, InspectState, LoadAdapter, UnloadAdapter };
   struct LoraScaleReq {
     LoraOp op = LoraOp::ApplyBatch;
     std::vector<std::pair<int, float>> resolved_updates;
+    std::vector<LoraAdapterState> inspected_adapters;
     std::string path_or_key;
     float scale = 1.0f;
     std::string err;
     bool defer_publish = false;
+    bool mutated = false;
     bool done = false;
     LoraScaleStatus status = LoraScaleStatus::NotFound;
   };

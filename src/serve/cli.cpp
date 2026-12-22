@@ -181,7 +181,9 @@ const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
-    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead", "kv-ram"};
+    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
+
+const std::set<std::string> kTriAuto01Flags = {"kv-ram"};
 
 const std::set<std::string> kValueOpts = {
     "model", "mmproj", "image", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context", "rows", "engine-rows",
@@ -229,6 +231,20 @@ Args parse(int argc, char** argv, int from) {
           if (lv == "1" || lv == "true" || lv == "on") a.opt[key] = "1";
           else if (lv == "0" || lv == "false" || lv == "off") a.opt.erase(key);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
+        }
+      } else if (kTriAuto01Flags.count(key)) {
+        if (eq_val.has_value()) {
+          if (auto nt = vx::cli::norm_tri_auto01(*eq_val)) a.opt[key] = *nt;
+          else fail("--{}: invalid value '{}' (expected auto|1|0|true|false|on|off)", key, *eq_val);
+        } else if (k + 1 < argc) {
+          if (auto nt = vx::cli::norm_tri_auto01(argv[k + 1])) {
+            a.opt[key] = *nt;
+            ++k;
+          } else {
+            a.opt[key] = "1";
+          }
+        } else {
+          a.opt[key] = "1";
         }
       } else if (kBooleanOr01Flags.count(key)) {
         auto set_bool01 = [&](const std::string& v) {
@@ -4050,6 +4066,10 @@ int cmd_export_tokenizer(const Args& a) {
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
+std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from) {
+  return parse(argc, argv, from).opt;
+}
+
 void usage() {
   std::printf(
       CX_BRAND_NAME " serving\n"

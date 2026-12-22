@@ -105,28 +105,17 @@ inline bool parse_cli_draft_allowed(bool no_drafter_flag, std::optional<std::str
 
 // Canonical tri-state --kv-ram / VX_KV_RAM resolver shared across Qwen, Mistral 5, and Gemma 4.
 // Explicit CLI flag always takes precedence over VX_KV_RAM (e.g. --kv-ram=0 overrides VX_KV_RAM=1,
-// and --kv-ram / --kv-ram=1 overrides VX_KV_RAM=0).
+// --kv-ram=auto overrides VX_KV_RAM=0/1, and --kv-ram / --kv-ram=1 overrides VX_KV_RAM=0).
 inline KvRamPolicy resolve_cli_kv_ram(const std::map<std::string, std::string>& opt) {
-  auto parse_tri = [](std::string_view raw, const char* src) -> KvRamPolicy {
-    size_t b = 0, e = raw.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-    std::string lo(raw.substr(b, e - b));
-    for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (lo.empty() || lo == "auto") return KvRamPolicy::Auto;
-    if (lo == "1" || lo == "true" || lo == "on" || lo == "yes" || lo == "force" || lo == "2") {
-      return KvRamPolicy::ForceOn;
-    }
-    if (lo == "0" || lo == "false" || lo == "off" || lo == "no") {
-      return KvRamPolicy::ForceOff;
-    }
+  auto parse_strict = [](std::string_view raw, const char* src) -> KvRamPolicy {
+    if (const auto parsed = try_parse_kv_ram_policy(raw)) return *parsed;
     fail("{}: expected auto, 0/off/false, or 1/on/true (got '{}')", src, std::string(raw));
   };
   if (auto it = opt.find("kv-ram"); it != opt.end()) {
-    return parse_tri(it->second, "--kv-ram");
+    return parse_strict(it->second, "--kv-ram");
   }
   if (const auto env_v = platform::env_utf8("VX_KV_RAM"); env_v && !env_v->empty()) {
-    return parse_tri(*env_v, "VX_KV_RAM");
+    return parse_strict(*env_v, "VX_KV_RAM");
   }
   return KvRamPolicy::Auto;
 }

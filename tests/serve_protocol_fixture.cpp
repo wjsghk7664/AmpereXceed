@@ -6309,6 +6309,24 @@ void test_v080_codex_r1_regressions() {
     check(fst == vx::serve::LoraScaleStatus::Faulted && !sched.backend_faulted() &&
               sched.backend_fault_message().find("rollback failed") != std::string::npos,
           "R1-2c: failed rollback latches fault on diverged replica 0 while healthy replica 1 stays alive");
+    // [Codex R2 P1-3] Verify public LoRA state & API /v1/lora NEVER expose uncommitted state [ad_a] after failed rollback!
+    {
+      const std::string lj = sched.lora_json();
+      const auto lads = sched.lora_adapters_state();
+      check(lads.size() == 2 && lads[0].name == "ad_a" && lads[1].name == "ad_b" &&
+                lj.find("\"ad_a\"") != std::string::npos && lj.find("\"ad_b\"") != std::string::npos,
+            "R1-2c: sched.lora_json() and lora_adapters_state() preserve committed [ad_a, ad_b] after failed rollback");
+      vx::serve::VocabData vd_l = make_test_vocab("");
+      vx::serve::Tokenizer tok_l(vd_l);
+      vx::serve::ApiConfig ac_l;
+      ac_l.model_id = "lora-rb-test";
+      vx::serve::Api api_l(sched, tok_l, nullptr, nullptr, ac_l);
+      const auto rep_lora = api_l.lora_list();
+      check(rep_lora.status == 200 &&
+                rep_lora.body.find("\"ad_a\"") != std::string::npos &&
+                rep_lora.body.find("\"ad_b\"") != std::string::npos,
+            "R1-2c: GET /v1/lora API still reports committed [ad_a, ad_b] from healthy replica 1");
+    }
     const uint64_t w0_before = be0->stats().windows;
     const uint64_t w1_before = be1->stats().windows;
     // Send 4 requests through scheduler -> ALL must route exclusively to healthy replica 1 (0 windows on faulted replica 0)!

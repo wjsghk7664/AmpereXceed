@@ -40,7 +40,7 @@ struct Mistral5Config {
   bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
   KvMode kv_mode = KvMode::F16;     // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32 (exact mode)
   bool kv_ram = false;              // place MQA/Indexer KV cache in zero-copy mapped pinned host RAM (--kv-ram / VX_KV_RAM)
-  KvRamPolicy kv_ram_policy = KvRamPolicy::Auto;  // tri-state --kv-ram / VX_KV_RAM policy (ForceOff overrides VX_KV_RAM=1)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram / VX_KV_RAM policy (ForceOff/Auto/ForceOn override VX_KV_RAM)
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly

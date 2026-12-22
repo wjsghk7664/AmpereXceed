@@ -861,6 +861,13 @@ void Scheduler::loop() {
         if (b_.sleeping()) {
           try {
             b_.wake();
+            if (!b_.sleeping()) {
+              const std::string refreshed_json = b_.lora_json();
+              auto refreshed_ads = b_.lora_adapters_state();
+              std::lock_guard slk(stat_mu_);
+              lora_json_ = refreshed_json;
+              lora_adapters_ = std::move(refreshed_ads);
+            }
           } catch (const std::exception& e) {
             latch_if_device_fault(e);
             fail_on_latched_fault();
@@ -1024,6 +1031,13 @@ void Scheduler::loop() {
       attempted_wake = true;
       try {
         b_.wake();
+        if (!b_.sleeping()) {
+          const std::string refreshed_json = b_.lora_json();
+          auto refreshed_ads = b_.lora_adapters_state();
+          std::lock_guard slk(stat_mu_);
+          lora_json_ = refreshed_json;
+          lora_adapters_ = std::move(refreshed_ads);
+        }
       } catch (const std::exception& e) {
         latch_if_device_fault(e);
         wake_err = e.what();
@@ -3661,13 +3675,35 @@ bool Scheduler::all_sleeping() const {
 }
 
 std::vector<LoraAdapterState> Scheduler::lora_adapters_state() const {
-  std::lock_guard lk(stat_mu_);
-  return lora_adapters_;
+  bool self_fault = false;
+  std::vector<LoraAdapterState> self_ads;
+  {
+    std::lock_guard lk(stat_mu_);
+    self_fault = backend_faulted_;
+    self_ads = lora_adapters_;
+  }
+  if (self_fault && !peer_replicas_.empty()) {
+    for (const auto& p : peer_replicas_) {
+      if (!p->backend_faulted()) return p->lora_adapters_state();
+    }
+  }
+  return self_ads;
 }
 
 std::string Scheduler::lora_json() const {
-  std::lock_guard lk(stat_mu_);
-  return lora_json_;
+  bool self_fault = false;
+  std::string self_json;
+  {
+    std::lock_guard lk(stat_mu_);
+    self_fault = backend_faulted_;
+    self_json = lora_json_;
+  }
+  if (self_fault && !peer_replicas_.empty()) {
+    for (const auto& p : peer_replicas_) {
+      if (!p->backend_faulted()) return p->lora_json();
+    }
+  }
+  return self_json;
 }
 
 bool Scheduler::has_active_requests() const {
@@ -3734,6 +3770,16 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
     }
     return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
   }
+  if (req.op == LoraOp::InspectState) {
+    // Read live backend adapter state WITHOUT mutating published lora_json_ / lora_adapters_.
+    try {
+      req.inspected_adapters = b_.lora_adapters_state();
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      return LoraScaleStatus::Faulted;
+    }
+    return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
+  }
   if (req.op == LoraOp::LoadAdapter || req.op == LoraOp::UnloadAdapter) {
     // Drop parked slots & cached prefixes BEFORE hot-reloading engine weights/LoRA adapters.
     while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
@@ -3756,10 +3802,11 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
       if (backend_faulted_) return LoraScaleStatus::Faulted;
       return (req.err == "not_found") ? LoraScaleStatus::NotFound : LoraScaleStatus::Invalid;
     }
+    req.mutated = true;
     try {
-      const std::string refreshed_json = b_.lora_json();
-      auto refreshed_ads = b_.lora_adapters_state();
       if (!req.defer_publish) {
+        const std::string refreshed_json = b_.lora_json();
+        auto refreshed_ads = b_.lora_adapters_state();
         std::lock_guard slk(stat_mu_);
         lora_json_ = refreshed_json;
         lora_adapters_ = std::move(refreshed_ads);
@@ -3960,30 +4007,36 @@ LoraScaleStatus Scheduler::quiesce_replicas_locked(const std::vector<Scheduler*>
   return LoraScaleStatus::Ok;
 }
 
-LoraScaleStatus Scheduler::publish_primary_lora_locked(const std::vector<Scheduler*>& reps) {
+LoraScaleStatus Scheduler::publish_replicas_lora_locked(const std::vector<Scheduler*>& reps) {
   if (reps.size() <= 1) return LoraScaleStatus::Ok;
-  auto preq = std::make_shared<LoraScaleReq>();
-  preq->op = LoraOp::PublishState;
-  return reps[0]->submit_lora_op_local(preq);
+  for (Scheduler* s : reps) {
+    auto preq = std::make_shared<LoraScaleReq>();
+    preq->op = LoraOp::PublishState;
+    const LoraScaleStatus st = s->submit_lora_op_local(preq);
+    if (st != LoraScaleStatus::Ok) return st;
+  }
+  return LoraScaleStatus::Ok;
 }
 
 bool Scheduler::rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target,
-                                           bool defer_publish) {
-  auto pub = std::make_shared<LoraScaleReq>();
-  pub->op = LoraOp::PublishState;
-  if (rep->submit_lora_op_local(pub) != LoraScaleStatus::Ok) return false;
-  const std::vector<LoraAdapterState> cur = rep->lora_adapters_state();
+                                           bool publish_on_success) {
+  // Inspect live backend state WITHOUT publishing uncommitted state to API callers.
+  auto insp = std::make_shared<LoraScaleReq>();
+  insp->op = LoraOp::InspectState;
+  if (rep->submit_lora_op_local(insp) != LoraScaleStatus::Ok) return false;
+  const std::vector<LoraAdapterState>& cur = insp->inspected_adapters;
   size_t prefix = 0;
   while (prefix < cur.size() && prefix < target.size() &&
          cur[prefix].name == target[prefix].name && cur[prefix].path == target[prefix].path) {
     ++prefix;
   }
-  // Unload mismatched suffix in reverse index order, then re-load original suffix in exact order & scales.
+  // Unload mismatched suffix in reverse index order, then re-load original suffix in exact order & scales,
+  // keeping public state deferred throughout rollback so a failed rollback never leaks uncommitted state.
   for (size_t u = cur.size(); u-- > prefix;) {
     auto ureq = std::make_shared<LoraScaleReq>();
     ureq->op = LoraOp::UnloadAdapter;
     ureq->path_or_key = std::to_string(u);
-    ureq->defer_publish = defer_publish;
+    ureq->defer_publish = true;
     if (rep->submit_lora_op_local(ureq) != LoraScaleStatus::Ok) return false;
   }
   for (size_t k = prefix; k < target.size(); ++k) {
@@ -3993,19 +4046,38 @@ bool Scheduler::rollback_replica_lora_list(Scheduler* rep, const std::vector<Lor
     lreq->op = LoraOp::LoadAdapter;
     lreq->path_or_key = key;
     lreq->scale = target[k].scale;
-    lreq->defer_publish = defer_publish;
+    lreq->defer_publish = true;
     if (rep->submit_lora_op_local(lreq) != LoraScaleStatus::Ok) return false;
   }
-  // Verify restored scales & names match `target` exactly.
-  auto pub2 = std::make_shared<LoraScaleReq>();
-  pub2->op = LoraOp::PublishState;
-  if (rep->submit_lora_op_local(pub2) != LoraScaleStatus::Ok) return false;
-  const std::vector<LoraAdapterState> after = rep->lora_adapters_state();
+  // Verify restored scales & names match `target` exactly BEFORE optionally publishing.
+  auto insp2 = std::make_shared<LoraScaleReq>();
+  insp2->op = LoraOp::InspectState;
+  if (rep->submit_lora_op_local(insp2) != LoraScaleStatus::Ok) return false;
+  const std::vector<LoraAdapterState>& after = insp2->inspected_adapters;
   if (after.size() != target.size()) return false;
   for (size_t i = 0; i < target.size(); ++i) {
     if (after[i].name != target[i].name || std::fabs(after[i].scale - target[i].scale) > 1e-5f) return false;
   }
+  if (publish_on_success) {
+    auto pub = std::make_shared<LoraScaleReq>();
+    pub->op = LoraOp::PublishState;
+    if (rep->submit_lora_op_local(pub) != LoraScaleStatus::Ok) return false;
+  }
   return true;
+}
+
+bool Scheduler::rollback_replicas_lora_list(const std::vector<Scheduler*>& reps,
+                                            const std::vector<std::vector<LoraAdapterState>>& prev_all,
+                                            size_t count, const char* fault_reason) {
+  bool all_ok = true;
+  const size_t n = std::min(count, std::min(reps.size(), prev_all.size()));
+  for (size_t j = 0; j < n; ++j) {
+    if (!rollback_replica_lora_list(reps[j], prev_all[j], /*publish_on_success=*/true)) {
+      reps[j]->latch_fault(fault_reason);
+      all_ok = false;
+    }
+  }
+  return all_ok;
 }
 
 LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
@@ -4087,7 +4159,7 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
       auto rreq = std::make_shared<LoraScaleReq>();
       rreq->op = LoraOp::ApplyBatch;
       rreq->resolved_updates = prev_all[j];
-      rreq->defer_publish = (multi_rep && j == 0);
+      rreq->defer_publish = false;
       const LoraScaleStatus rst = all_reps[j]->submit_lora_op_local(rreq);
       if (rst != LoraScaleStatus::Ok) {
         all_reps[j]->latch_fault("LoRA scale rollback failed across replicas");
@@ -4100,14 +4172,14 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
     auto areq = std::make_shared<LoraScaleReq>();
     areq->op = LoraOp::ApplyBatch;
     areq->resolved_updates = resolved;
-    areq->defer_publish = (multi_rep && i == 0);
+    areq->defer_publish = multi_rep;
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(areq);
     if (st != LoraScaleStatus::Ok) {
       const bool rb_ok = rollback_replicas(i);
       return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+  if (publish_replicas_lora_locked(all_reps) != LoraScaleStatus::Ok) {
     (void)rollback_replicas(all_reps.size());
     return LoraScaleStatus::Faulted;
   }
@@ -4134,31 +4206,24 @@ LoraScaleStatus Scheduler::load_lora_adapter(const std::string& path, float scal
   for (Scheduler* s : all_reps) prev_all.push_back(s->lora_adapters_state());
 
   const bool multi_rep = all_reps.size() > 1;
-  auto rollback_loads = [&](size_t count) -> bool {
-    bool all_ok = true;
-    for (size_t j = 0; j < count; ++j) {
-      if (!rollback_replica_lora_list(all_reps[j], prev_all[j], false)) {
-        all_reps[j]->latch_fault("LoRA hot-load rollback failed across replicas");
-        all_ok = false;
-      }
-    }
-    return all_ok;
-  };
   for (size_t i = 0; i < all_reps.size(); ++i) {
     auto lreq = std::make_shared<LoraScaleReq>();
     lreq->op = LoraOp::LoadAdapter;
     lreq->path_or_key = path;
     lreq->scale = scale;
-    lreq->defer_publish = (multi_rep && i == 0);
+    lreq->defer_publish = multi_rep;
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(lreq);
     if (st != LoraScaleStatus::Ok) {
       err = lreq->err;
-      const bool rb_ok = rollback_loads(i);
+      const size_t rb_count = lreq->mutated ? (i + 1) : i;
+      const bool rb_ok = rollback_replicas_lora_list(
+          all_reps, prev_all, rb_count, "LoRA hot-load rollback failed across replicas");
       return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
-    (void)rollback_loads(all_reps.size());
+  if (publish_replicas_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+    (void)rollback_replicas_lora_list(
+        all_reps, prev_all, all_reps.size(), "LoRA hot-load publish rollback failed across replicas");
     return LoraScaleStatus::Faulted;
   }
   return LoraScaleStatus::Ok;
@@ -4208,31 +4273,24 @@ LoraScaleStatus Scheduler::unload_lora_adapter(const std::string& name_or_idx, s
   }
 
   const bool multi_rep = all_reps.size() > 1;
-  auto rollback_unloads = [&](size_t count) -> bool {
-    bool all_ok = true;
-    for (size_t j = 0; j < count; ++j) {
-      if (!rollback_replica_lora_list(all_reps[j], prev_all[j], false)) {
-        all_reps[j]->latch_fault("LoRA hot-unload rollback failed across replicas");
-        all_ok = false;
-      }
-    }
-    return all_ok;
-  };
   const std::string canonical_idx = std::to_string(target_idx);
   for (size_t i = 0; i < all_reps.size(); ++i) {
     auto ureq = std::make_shared<LoraScaleReq>();
     ureq->op = LoraOp::UnloadAdapter;
     ureq->path_or_key = canonical_idx;
-    ureq->defer_publish = (multi_rep && i == 0);
+    ureq->defer_publish = multi_rep;
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(ureq);
     if (st != LoraScaleStatus::Ok) {
       err = ureq->err;
-      const bool rb_ok = rollback_unloads(i);
+      const size_t rb_count = ureq->mutated ? (i + 1) : i;
+      const bool rb_ok = rollback_replicas_lora_list(
+          all_reps, prev_all, rb_count, "LoRA hot-unload rollback failed across replicas");
       return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
     }
   }
-  if (publish_primary_lora_locked(all_reps) != LoraScaleStatus::Ok) {
-    (void)rollback_unloads(all_reps.size());
+  if (publish_replicas_lora_locked(all_reps) != LoraScaleStatus::Ok) {
+    (void)rollback_replicas_lora_list(
+        all_reps, prev_all, all_reps.size(), "LoRA hot-unload publish rollback failed across replicas");
     return LoraScaleStatus::Faulted;
   }
   return LoraScaleStatus::Ok;

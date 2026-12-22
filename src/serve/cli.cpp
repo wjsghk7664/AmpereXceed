@@ -1722,18 +1722,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   // or `200 {"status":"ok","loaded":false}` immediately in Router Mode (`--models-dir` without initial model)!
   std::unique_ptr<ServeRuntime> rt;
   Args cur_args = a_serve;
-  std::atomic<bool> init_loading{has_initial_model};
   std::string init_load_error;
+  std::string initial_pending_id;
   ApiConfig serve_ac;
 
   HttpServer http(nullptr, hc);
   if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
   if (has_initial_model) {
-    const std::string pending_id = a_serve.has("model-id")
-                                       ? a_serve.get("model-id")
-                                       : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
-                                                               : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
-    http.set_loading_state(true, pending_id);
+    initial_pending_id = a_serve.has("model-id")
+                             ? a_serve.get("model-id")
+                             : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
+                                                     : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
+    http.set_loading_state(true, initial_pending_id);
   }
 
   // Live Model Hot-Swap & Router Mode Load (`POST /v1/models/swap` & `POST /v1/models/load`).
@@ -1743,9 +1743,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       return HttpReply{status, "application/json",
                        json{{"error", {{"message", msg}, {"type", type}}}}.dump(-1, ' ', false, json::error_handler_t::replace)};
     };
-    if (init_loading.load(std::memory_order_acquire)) {
-      return swap_err(503, "initial model load is still in progress", "server_error");
-    }
     json j;
     try {
       check_json_nesting_depth(body);
@@ -2021,10 +2018,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   });
 
   if (allow_swap) http.set_unload_handler([&](std::function<void(Api*)> publish) -> HttpReply {
-    if (init_loading.load(std::memory_order_acquire)) {
-      return HttpReply{503, "application/json",
-                       R"({"error":{"message":"initial model load is still in progress","type":"server_error"}})"};
-    }
     publish(nullptr);
     if (rt) {
       if (rt->sched) rt->sched->stop();
@@ -2058,83 +2051,89 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::thread loader_thread;
   if (has_initial_model) {
     loader_thread = std::thread([&]() {
-      try {
-        auto init_rt = std::make_unique<ServeRuntime>();
-        load_model(a_serve, init_rt->m, want_gpu);
-        if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
-          plan::validate_mistral5_cli_opts(a_serve.opt, sel);
-        } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
-          plan::validate_gemma4_cli_opts(a_serve.opt, sel);
-        }
-        if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
-          const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a_serve, nullptr);
-          const plan::Result pres = plan::compute(pin);
-          if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a_serve.get("allow-hdd", "0") == "0") {
-            fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
-                 "move the model to an SSD or pass --allow-hdd to force",
-                 active_pr->model_storage.device, static_cast<double>(pres.expert_ssd) / 1e9, static_cast<double>(pres.ple_ssd) / 1e9);
-          } else if (pres.expert_ssd == 0 && pres.ple_ssd == 0) {
-            std::fprintf(stderr, "warning: model is on HDD (%s); initial load will be slow, but all offloaded weights fit in RAM\n",
-                         active_pr->model_storage.device.c_str());
-          }
-        }
-        rt = build_runtime(
-            a_serve, std::move(init_rt), /*model_loaded=*/true,
-            [&](ServeRuntime& cur_rt, const std::string& notes) {
-              auto& backend = cur_rt.backends[0];
-              NoticeInput ni;
-              ni.probe = active_pr ? &*active_pr : nullptr;
-              ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a_serve, &backend->info());
-              ni.backend = &backend->info();
-              ni.backend_notes = notes;
-              ni.mtp_found = backend->info().drafter;
-              ni.mtp_path = a_serve.get("drafter", backend->info().drafter_path);
-              ni.mode = backend->info().mode;
-              if (cur_rt.m.mb) {
-                const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a_serve, ni.mode);
-                const plan::StateBytes sb = notice_state_bytes(
-                    *cur_rt.m.mb, km, ni.plan_in.ctx, backend->info().drafter, ni.plan_in.tp_ep, ni.plan_in.cards.size());
-                uint64_t vram = 0;
-                for (const auto& c : ni.plan_in.cards) vram += c.vram;
-                const uint64_t eff_dense = ni.plan_in.dense;
-                if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);
+      const bool ok = http.load_initial_api(
+          initial_pending_id,
+          [&]() -> Api* {
+            auto init_rt = std::make_unique<ServeRuntime>();
+            load_model(a_serve, init_rt->m, want_gpu);
+            if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
+              plan::validate_mistral5_cli_opts(a_serve.opt, sel);
+            } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
+              plan::validate_gemma4_cli_opts(a_serve.opt, sel);
+            }
+            if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
+              const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a_serve, nullptr);
+              const plan::Result pres = plan::compute(pin);
+              if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a_serve.get("allow-hdd", "0") == "0") {
+                fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
+                     "move the model to an SSD or pass --allow-hdd to force",
+                     active_pr->model_storage.device, static_cast<double>(pres.expert_ssd) / 1e9, static_cast<double>(pres.ple_ssd) / 1e9);
+              } else if (pres.expert_ssd == 0 && pres.ple_ssd == 0) {
+                std::fprintf(stderr, "warning: model is on HDD (%s); initial load will be slow, but all offloaded weights fit in RAM\n",
+                             active_pr->model_storage.device.c_str());
               }
-              const Notice n = startup_notice(ni);
-              std::printf("%s", n.text.c_str());
-              if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
-              if (n.refuse && want_gpu && !a_serve.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
-            },
-            &serve_ac);
-        http.publish_api(rt->api.get());
-        init_loading.store(false, std::memory_order_release);
-        if (hc.verbose) {
-          std::printf("[verbose] http: threads=%d (+2 reserved), read=%ds, header=%dms, write=%ds, keep-alive=%ds (max=%d), max-body=%dMiB, remote-images=%s (private=%s)\n",
-                      hc.threads, hc.read_timeout_s, hc.header_read_timeout_ms, hc.write_timeout_s,
-                      hc.keep_alive_timeout_s, hc.keep_alive_max_count, hc.payload_max_mib,
-                      serve_ac.remote_images.enabled ? "on" : "off",
-                      serve_ac.remote_images.allow_private ? "on" : "off");
+            }
+            rt = build_runtime(
+                a_serve, std::move(init_rt), /*model_loaded=*/true,
+                [&](ServeRuntime& cur_rt, const std::string& notes) {
+                  auto& backend = cur_rt.backends[0];
+                  NoticeInput ni;
+                  ni.probe = active_pr ? &*active_pr : nullptr;
+                  ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a_serve, &backend->info());
+                  ni.backend = &backend->info();
+                  ni.backend_notes = notes;
+                  ni.mtp_found = backend->info().drafter;
+                  ni.mtp_path = a_serve.get("drafter", backend->info().drafter_path);
+                  ni.mode = backend->info().mode;
+                  if (cur_rt.m.mb) {
+                    const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a_serve, ni.mode);
+                    const plan::StateBytes sb = notice_state_bytes(
+                        *cur_rt.m.mb, km, ni.plan_in.ctx, backend->info().drafter, ni.plan_in.tp_ep, ni.plan_in.cards.size());
+                    uint64_t vram = 0;
+                    for (const auto& c : ni.plan_in.cards) vram += c.vram;
+                    const uint64_t eff_dense = ni.plan_in.dense;
+                    if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);
+                  }
+                  const Notice n = startup_notice(ni);
+                  std::printf("%s", n.text.c_str());
+                  if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
+                  if (n.refuse && want_gpu && !a_serve.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
+                },
+                &serve_ac);
+            if (hc.verbose) {
+              std::printf("[verbose] http: threads=%d (+2 reserved), read=%ds, header=%dms, write=%ds, keep-alive=%ds (max=%d), max-body=%dMiB, remote-images=%s (private=%s)\n",
+                          hc.threads, hc.read_timeout_s, hc.header_read_timeout_ms, hc.write_timeout_s,
+                          hc.keep_alive_timeout_s, hc.keep_alive_max_count, hc.payload_max_mib,
+                          serve_ac.remote_images.enabled ? "on" : "off",
+                          serve_ac.remote_images.allow_private ? "on" : "off");
+            }
+            if (want_gpu && !rt->backends[0]->info().drafter && !a_serve.has("no-drafter") &&
+                a_serve.get("reproducible", "0") == "0" && a_serve.get("mode", "default") != "reproducible") {
+              std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
+            }
+            {
+              const char* env_lg = std::getenv("VX_LANG_GUARD");
+              const bool lg_off = !a_serve.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
+              const bool unshaped_full_vocab =
+                  serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
+              if (want_gpu && (lg_off || unshaped_full_vocab)) {
+                std::printf(
+                    "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
+                    "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
+              }
+            }
+            std::fflush(stdout);
+            return rt->api.get();
+          },
+          init_load_error);
+      if (!ok) {
+        if (http_catalog.empty()) {
+          g_stop.store(true, std::memory_order_release);
+        } else {
+          std::fprintf(stderr, "router: initial load of '%s' failed: %s (server stays ready for other catalog models)\n",
+                       initial_pending_id.c_str(), init_load_error.c_str());
+          init_load_error.clear();
         }
-        if (want_gpu && !rt->backends[0]->info().drafter && !a_serve.has("no-drafter") &&
-            a_serve.get("reproducible", "0") == "0" && a_serve.get("mode", "default") != "reproducible") {
-          std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
-        }
-        {
-          const char* env_lg = std::getenv("VX_LANG_GUARD");
-          const bool lg_off = !a_serve.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
-          const bool unshaped_full_vocab =
-              serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
-          if (want_gpu && (lg_off || unshaped_full_vocab)) {
-            std::printf(
-                "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
-                "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
-          }
-        }
-        std::fflush(stdout);
-      } catch (const std::exception& e) {
-        init_load_error = e.what();
-        http.set_loading_state(false, "");
-        init_loading.store(false, std::memory_order_release);
-        g_stop.store(true, std::memory_order_release);
       }
     });
   }

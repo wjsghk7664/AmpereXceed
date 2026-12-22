@@ -1321,7 +1321,7 @@ inline void run_add(CpuIsa isa, float* dst, const float* src, int n) {
   for (int i = 0; i < n; ++i) dst[i] += src[i];
 }
 
-constexpr int kRowLockStripes = 64;
+constexpr int kRowLockStripes = 512;
 struct PaddedSpinLock {
   std::atomic_flag flag = ATOMIC_FLAG_INIT;
   uint8_t pad_[63] = {};
@@ -1407,7 +1407,7 @@ int default_cpu_threads() {
                                     : std::max(1, static_cast<int>(std::thread::hardware_concurrency() / 2));
   }
   // Leave 1 physical core free for GPU driver/main submission loop on >= 6-core machines.
-  if (p_cores >= 6) return std::min(p_cores - 1, 32);
+  if (p_cores >= 6) return std::min(p_cores - 1, 64);
   return std::max(1, p_cores);
 }
 
@@ -1812,7 +1812,7 @@ struct Fitq1CpuPool::Impl {
       }
     }
     use_sharded = can_shard;
-    use_local_z = (!job.cell_out) && (use_sharded || (job.R <= 64));
+    use_local_z = (!job.cell_out) && (use_sharded || (job.R <= 128 && static_cast<size_t>(job.R) * static_cast<size_t>(job.D_lat) <= 524288u));
 
     if (use_sharded) {
       up_tasks.clear();
@@ -1826,28 +1826,36 @@ struct Fitq1CpuPool::Impl {
         for (int c = c_beg; c < c_end && c < job.n_cells; ++c) sh_cell_exp[static_cast<size_t>(c)] = e;
         const HostExpertDesc& ex = job.experts[e];
         // Up shards only need alignment to up_rot_out (128) since dn_rot_in (1024) runs per-cell in Phase 2a!
+        // Partition whole `up_align` blocks evenly across shards so prime-multiple pruned `exp_ff`
+        // (e.g. 3712=29*128, 5248=41*128, 6784=53*128) still scales across workers instead of collapsing to 1!
         const int up_align = std::max(16, static_cast<int>(ex.up_rot_out));
-        int n_us = 1;
         if (job.exp_ff % up_align == 0) {
-          const int max_us = job.exp_ff / up_align;
-          n_us = std::min({max_us, 8, std::max(2, want_s)});
-          while (n_us > 1 && (job.exp_ff % (n_us * up_align)) != 0) --n_us;
-        }
-        const int up_step = job.exp_ff / n_us;
-        for (int s = 0; s < n_us; ++s) {
-          up_tasks.push_back({e, s * up_step, up_step});
+          const int total_ub = job.exp_ff / up_align;
+          const int n_us = std::min({total_ub, 8, std::max(2, want_s)});
+          int cur_row = 0;
+          for (int s = 0; s < n_us; ++s) {
+            const int blks = total_ub / n_us + (s < (total_ub % n_us) ? 1 : 0);
+            const int rows = blks * up_align;
+            up_tasks.push_back({e, cur_row, rows});
+            cur_row += rows;
+          }
+        } else {
+          up_tasks.push_back({e, 0, job.exp_ff});
         }
 
         const int dn_align = std::max(16, static_cast<int>(ex.dn_rot_out));
-        int n_ds = 1;
         if (job.D_lat % dn_align == 0) {
-          const int max_ds = job.D_lat / dn_align;
-          n_ds = std::min({max_ds, 6, want_s});
-          while (n_ds > 1 && (job.D_lat % (n_ds * dn_align)) != 0) --n_ds;
-        }
-        const int dn_step = job.D_lat / n_ds;
-        for (int s = 0; s < n_ds; ++s) {
-          dn_tasks.push_back({e, s * dn_step, dn_step});
+          const int total_db = job.D_lat / dn_align;
+          const int n_ds = std::min({total_db, 8, std::max(2, want_s)});
+          int cur_row = 0;
+          for (int s = 0; s < n_ds; ++s) {
+            const int blks = total_db / n_ds + (s < (total_db % n_ds) ? 1 : 0);
+            const int rows = blks * dn_align;
+            dn_tasks.push_back({e, cur_row, rows});
+            cur_row += rows;
+          }
+        } else {
+          dn_tasks.push_back({e, 0, job.D_lat});
         }
       }
 

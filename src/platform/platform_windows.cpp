@@ -154,6 +154,7 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
     keep_ranges_.emplace_back(b, e);
   }
 }
+void MappedFile::advise_random() const {}
 
 ProcessMemory process_memory() {
   ProcessMemory m;

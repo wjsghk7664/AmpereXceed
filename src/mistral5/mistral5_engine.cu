@@ -560,7 +560,7 @@ struct MoeLayerWeights {
   }
   const uint8_t* host_up(int le) const {
     if (!h_up_slab) return nullptr;
-    if (lru_enabled) {
+    if (!h_off_up.empty()) {
       const size_t off = h_off_up[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_up_slab + off) : nullptr;
     }
@@ -570,7 +570,7 @@ struct MoeLayerWeights {
   }
   const uint8_t* host_down(int le) const {
     if (!h_down_slab) return nullptr;
-    if (lru_enabled) {
+    if (!h_off_dn.empty()) {
       const size_t off = h_off_dn[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_down_slab + off) : nullptr;
     }
@@ -1770,13 +1770,24 @@ struct Mistral5Engine::Impl {
       }
     }
 
+    bool any_mmap_offload = false;
     for (int r = 0; r < W; ++r) {
       uint64_t rank_exp = 0, rank_res = 0;
-      bool rank_off = false;
-      load_rank_experts(ranks[static_cast<size_t>(r)], planned_super, rank_exp, rank_res, rank_off);
+      bool rank_off = false, rank_mmap = false;
+      load_rank_experts(ranks[static_cast<size_t>(r)], planned_super, rank_exp, rank_res, rank_off, rank_mmap);
       total_exp_bytes_all += rank_exp;
       total_res_bytes_all += rank_res;
       if (rank_off || rank_res < rank_exp) any_offload = true;
+      if (rank_mmap) any_mmap_offload = true;
+    }
+    // Evict duplicate OS page-cache pages after pinned host slabs are populated (prevents 192-256 GB host RAM
+    // double-residency OOM on 422B FITQ models!) and switch mmap offload from sequential readahead to random!
+    if (mf->is_fitq() && mf->fitq()) {
+      const auto& ff = *mf->fitq();
+      ff.mapped_file().drop_cache(!any_mmap_offload);
+      if (any_mmap_offload) {
+        ff.mapped_file().advise_random();
+      }
     }
 
     all_resident = !any_offload;
@@ -3585,8 +3596,10 @@ struct Mistral5Engine::Impl {
       }
       VX_CK_ALLOC(cudaHostAlloc(&Rk.h_ar_buf, ar_elems * sizeof(float), cudaHostAllocPortable));
     }
-    const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
+    if (!mf->is_fitq() || mtp_mf) {
+      const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
+    }
 
     // MoE grouped FITQ-128 / FITQ 1.0 / standard GGUF scratch (lean cell_tmp lets FITQ 1.0 use 4096-cell batches!).
     const int cap_limit = low_vram ? (mf->is_fitq() ? 4096 : 2560) : ((br > 1024 && W >= 4) ? 20480 : 10240);
@@ -3596,10 +3609,10 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_xq, static_cast<size_t>(br) * (D_lat >> 7) * sizeof(kern::FitqAct128)));
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_hq, static_cast<size_t>(Rk.max_cells_cap) * (max_exp_ff >> 7) * sizeof(kern::FitqAct128)));
     }
-    if (cfg.exact_mode || (mf->is_fitq() && D_lat > 4096)) {
+    if (cfg.exact_mode || (mf->is_fitq() && D_lat > 8192)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_rot_f32, static_cast<size_t>(br) * D_lat * sizeof(float)));
     }
-    if (cfg.exact_mode || (mf->is_fitq() && max_exp_ff > 4096)) {
+    if (cfg.exact_mode || (mf->is_fitq() && max_exp_ff > 8192)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_h_rot, static_cast<size_t>(Rk.max_cells_cap) * max_exp_ff * sizeof(float)));
     }
     if (mf->is_fitq()) {
@@ -3607,7 +3620,7 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_i8, static_cast<size_t>(br) * static_cast<size_t>(max_k_fitq1)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_scale, static_cast<size_t>(br) * sizeof(float)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_sum, static_cast<size_t>(br) * sizeof(int32_t)));
-      if (cfg.exact_mode || max_k_fitq1 > 4096) {
+      if (cfg.exact_mode || max_k_fitq1 > 8192) {
         VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_rot_f32,
                                static_cast<size_t>(br) * static_cast<size_t>(max_k_fitq1) * sizeof(float)));
       }
@@ -3803,9 +3816,15 @@ struct Mistral5Engine::Impl {
     uint64_t stream_row_b = 0, row_b = 0;
     compute_super_chunk_row_bytes(stream_row_b, row_b);
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
+    uint64_t auto_cap = std::min<uint64_t>((rem_budget * 17ULL) / 100ULL, 660ULL << 20);
+    if (env_super < 0 && total_need > rem_budget * 6ULL) {
+      // Ultra-low-residency offload (<16% VRAM, e.g. Flash-422B on 24 GB): cutting 16K prefill from 2-3 sweeps
+      // down to 1 sweep saves ~170 GB of PCIe weight re-streaming per sweep while costing <0.5% residency!
+      auto_cap = std::min<uint64_t>((rem_budget * 32ULL) / 100ULL, 1280ULL << 20);
+    }
     uint64_t avail_cap = (env_super > 0)
                              ? ((vram_free > margin_b + stage_b) ? (vram_free - margin_b - stage_b) : 0ULL)
-                             : std::min<uint64_t>((rem_budget * 17ULL) / 100ULL, 660ULL << 20);
+                             : auto_cap;
     if (env_super < 0 && total_need > rem_budget) {
       const uint64_t offload_b = total_need - rem_budget;
       // On high-residency (>75% VRAM) setups (e.g. 2x3090 at 93-98% VRAM), keep super-chunk lean so
@@ -3822,7 +3841,8 @@ struct Mistral5Engine::Impl {
   }
 
   void load_rank_experts(RankCtx& Rk, int target_super_cap,
-                         uint64_t& out_total_bytes, uint64_t& out_res_bytes, bool& out_any_offload) {
+                         uint64_t& out_total_bytes, uint64_t& out_res_bytes,
+                         bool& out_any_offload, bool& out_use_mmap_offload) {
     VX_CK(cudaSetDevice(Rk.dev));
     struct MoeRef {
       const gguf::ModelFiles* src_mf;
@@ -3843,6 +3863,7 @@ struct Mistral5Engine::Impl {
     out_total_bytes = 0;
     out_res_bytes = 0;
     out_any_offload = false;
+    out_use_mmap_offload = false;
     if (refs.empty()) return;
 
     size_t max_up_b = 0, max_dn_b = 0;
@@ -3925,9 +3946,56 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    // Distribute VRAM expert budget: prioritize 100% VRAM residency for the single MTP layer first (when it fits
-    // within 75% of budget), then distribute remaining VRAM evenly across trunk MoE layers.
+    // Pre-load optional fitq_stats.json popularity counts BEFORE VRAM slot budgeting so pruned heterogeneous layers
+    // (e.g., Flash-422B exp_ff=1792..7168) and skewed layers allocate VRAM slots by popularity-per-byte!
     const int n_refs = static_cast<int>(refs.size());
+    std::vector<uint64_t> fitq1_pop;
+    bool any_fitq1_ref = false;
+    for (int i = 0; i < n_refs; ++i) {
+      if (refs[static_cast<size_t>(i)].m->is_fitq1) { any_fitq1_ref = true; break; }
+    }
+    if (need_offload && any_fitq1_ref && mf->is_fitq() && mf->fitq()) {
+      const auto& ff = *mf->fitq();
+      ff.verify_used_source_file("fitq_stats.json");
+      fitq1_pop = parse_fitq1_expert_popularity(
+          ff.folder() / "fitq_stats.json", ff.names().layers, ff.names().experts, hp.n_layer, E);
+    }
+
+    // Build per-layer hot-first expert ordering and normalized layer probability sums before VRAM & RAM budgeting.
+    std::vector<std::vector<int>> ref_order(static_cast<size_t>(n_refs));
+    std::vector<double> layer_pop_sum(static_cast<size_t>(n_refs), 0.0);
+    if (need_offload) {
+      for (int i = 0; i < n_refs; ++i) {
+        const auto& rf = refs[static_cast<size_t>(i)];
+        const MoeLayerWeights& m = *rf.m;
+        if (!m.is_fitq1) continue;
+        auto& ord = ref_order[static_cast<size_t>(i)];
+        ord.resize(static_cast<size_t>(m.E_l));
+        std::iota(ord.begin(), ord.end(), 0);
+        if (!fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
+          const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
+          double lsum = 0.0;
+          for (int le = 0; le < m.E_l; ++le) lsum += static_cast<double>(lpop[static_cast<size_t>(m.e0 + le)]);
+          layer_pop_sum[static_cast<size_t>(i)] = lsum;
+          std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+            return lpop[static_cast<size_t>(m.e0 + a)] > lpop[static_cast<size_t>(m.e0 + b)];
+          });
+        }
+      }
+    }
+    auto expert_norm_prob = [&](int ref_i, int le) -> double {
+      const auto& rf = refs[static_cast<size_t>(ref_i)];
+      const MoeLayerWeights& m = *rf.m;
+      const double lsum = layer_pop_sum[static_cast<size_t>(ref_i)];
+      if (lsum > 0.0 && !fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
+        const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
+        return static_cast<double>(lpop[static_cast<size_t>(m.e0 + le)]) / lsum;
+      }
+      return 1.0 / static_cast<double>(std::max(1, m.E_l));
+    };
+
+    // Distribute VRAM expert budget: prioritize 100% VRAM residency for the single MTP layer first (when it fits
+    // within 75% of budget), then greedily pack highest (normalized_popularity / slot_stride_bytes) slots across layers!
     std::vector<int> res_per_ref(static_cast<size_t>(n_refs), 0);
     if (!need_offload) {
       for (int i = 0; i < n_refs; ++i) res_per_ref[static_cast<size_t>(i)] = refs[static_cast<size_t>(i)].m->E_l;
@@ -3942,43 +4010,36 @@ struct Mistral5Engine::Impl {
           rem -= mtp_need;
         }
       }
-      bool added = true;
-      while (added) {
-        added = false;
+      while (true) {
+        int best_i = -1;
+        double best_score = -1.0;
+        int best_cur = std::numeric_limits<int>::max();
         for (int i = 0; i < n_refs; ++i) {
           const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
           const int cur = res_per_ref[static_cast<size_t>(i)];
           if (cur >= m.E_l) continue;
           // Use uniform slot stride (up_exp_bytes + down_exp_bytes) for dynamic LRU swap safety!
           const uint64_t need = m.up_exp_bytes + m.down_exp_bytes;
-          if (need <= rem) {
-            rem -= need;
-            res_per_ref[static_cast<size_t>(i)] = cur + 1;
-            added = true;
+          if (need == 0 || need > rem) continue;
+          const int le = (m.is_fitq1 && !ref_order[static_cast<size_t>(i)].empty())
+                             ? ref_order[static_cast<size_t>(i)][static_cast<size_t>(cur)]
+                             : cur;
+          const double score = expert_norm_prob(i, le) / static_cast<double>(need);
+          if (best_i < 0 || score > best_score * (1.0 + 1e-12) ||
+              (std::fabs(score - best_score) <= best_score * 1e-12 && cur < best_cur)) {
+            best_i = i;
+            best_score = score;
+            best_cur = cur;
           }
         }
+        if (best_i < 0) break;
+        const MoeLayerWeights& bm = *refs[static_cast<size_t>(best_i)].m;
+        rem -= (bm.up_exp_bytes + bm.down_exp_bytes);
+        res_per_ref[static_cast<size_t>(best_i)] += 1;
       }
     }
 
-    // Load optional fitq_stats.json popularity counts once when any FITQ 1.0 MoE layer is partially resident.
-    std::vector<uint64_t> fitq1_pop;
     bool has_partial_fitq1 = false;
-    for (int i = 0; i < n_refs; ++i) {
-      const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
-      if (m.is_fitq1 && res_per_ref[static_cast<size_t>(i)] < m.E_l) {
-        has_partial_fitq1 = true;
-        break;
-      }
-    }
-    if (has_partial_fitq1 && mf->is_fitq() && mf->fitq()) {
-      const auto& ff = *mf->fitq();
-      ff.verify_used_source_file("fitq_stats.json");
-      fitq1_pop = parse_fitq1_expert_popularity(
-          ff.folder() / "fitq_stats.json", ff.names().layers, ff.names().experts, hp.n_layer, E);
-    }
-
-    // Build per-layer hot-first expert ordering for partially resident FITQ 1.0 layers (hottest in VRAM slots 0..n_res-1!)
-    std::vector<std::vector<int>> ref_order(static_cast<size_t>(n_refs));
     uint64_t total_offload_bytes = 0;
     uint64_t total_lru_res_bytes = 0;
     for (int i = 0; i < n_refs; ++i) {
@@ -3986,16 +4047,9 @@ struct Mistral5Engine::Impl {
       const MoeLayerWeights& m = *rf.m;
       const int n_res_i = res_per_ref[static_cast<size_t>(i)];
       if (n_res_i < m.E_l) out_any_offload = true;
-      if (m.is_fitq1 && n_res_i > 0 && n_res_i < m.E_l) {
-        auto& ord = ref_order[static_cast<size_t>(i)];
-        ord.resize(static_cast<size_t>(m.E_l));
-        std::iota(ord.begin(), ord.end(), 0);
-        if (!fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
-          const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
-          std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
-            return lpop[static_cast<size_t>(m.e0 + a)] > lpop[static_cast<size_t>(m.e0 + b)];
-          });
-        }
+      if (m.is_fitq1 && n_res_i < m.E_l) {
+        has_partial_fitq1 = true;
+        const auto& ord = ref_order[static_cast<size_t>(i)];
         for (int k = 0; k < n_res_i; ++k) {
           const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
           total_lru_res_bytes += m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
@@ -4005,14 +4059,7 @@ struct Mistral5Engine::Impl {
           total_offload_bytes += m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
         }
       } else if (n_res_i < m.E_l) {
-        if (m.is_fitq1) {
-          for (int le = n_res_i; le < m.E_l; ++le) {
-            total_offload_bytes += m.fitq1_up_meta[static_cast<size_t>(le)].blob_bytes +
-                                   m.fitq1_dn_meta[static_cast<size_t>(le)].blob_bytes;
-          }
-        } else {
-          total_offload_bytes += static_cast<uint64_t>(m.E_l - n_res_i) * (m.up_exp_bytes + m.down_exp_bytes);
-        }
+        total_offload_bytes += static_cast<uint64_t>(m.E_l - n_res_i) * (m.up_exp_bytes + m.down_exp_bytes);
       }
     }
 
@@ -4173,11 +4220,12 @@ struct Mistral5Engine::Impl {
         use_mmap_offload = true;
       }
     }
+    out_use_mmap_offload = use_mmap_offload;
     const bool pin_all_fitq1_lru =
         !use_mmap_offload && has_partial_fitq1 && total_lru_res_bytes > 0 &&
         ((total_offload_bytes + total_lru_res_bytes) * static_cast<uint64_t>(W) <= pinned_budget);
 
-    // Partial Pinned Host RAM Tier for large FITQ 1.0 models (e.g., 4.0bpw 50GB on 64GB RAM):
+    // Partial Pinned Host RAM Tier for large FITQ 1.0 models (includes BOTH n_res > 0 AND n_res == 0 layers!):
     // Measured AFTER VRAM allocation so WDDM backing is already accounted for; leaves >= 12 GiB free RAM
     // for OS + unpinned mmap page cache to prevent SSD page-fault thrashing.
     std::vector<int> fitq1_pin_end(static_cast<size_t>(n_refs), 0);
@@ -4185,7 +4233,7 @@ struct Mistral5Engine::Impl {
     for (int i = 0; i < n_refs; ++i) {
       const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
       const int n_res_i = res_per_ref[static_cast<size_t>(i)];
-      if (m.is_fitq1 && n_res_i > 0 && n_res_i < m.E_l) {
+      if (m.is_fitq1 && n_res_i < m.E_l) {
         fitq1_pin_end[static_cast<size_t>(i)] = use_mmap_offload ? n_res_i : m.E_l;
       }
     }
@@ -4202,23 +4250,34 @@ struct Mistral5Engine::Impl {
         partial_pin_from_zero = true;
         pin_rem -= total_lru_res_bytes;
       }
-      bool added_pin = (pin_rem > 0);
-      while (added_pin) {
-        added_pin = false;
+      // Greedily pin highest (normalized_popularity / blob_bytes) offloaded experts across ALL layers (incl. n_res==0!).
+      while (pin_rem > 0) {
+        int best_i = -1;
+        double best_score = -1.0;
+        int best_k = std::numeric_limits<int>::max();
+        uint64_t best_need = 0;
         for (int i = 0; i < n_refs; ++i) {
           const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
           const int n_res_i = res_per_ref[static_cast<size_t>(i)];
-          if (!m.is_fitq1 || n_res_i <= 0 || n_res_i >= m.E_l) continue;
+          if (!m.is_fitq1 || n_res_i >= m.E_l) continue;
           const int k = fitq1_pin_end[static_cast<size_t>(i)];
           if (k >= m.E_l) continue;
-          const size_t ule = static_cast<size_t>(ref_order[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+          const int le = ref_order[static_cast<size_t>(i)][static_cast<size_t>(k)];
+          const size_t ule = static_cast<size_t>(le);
           const uint64_t need = m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
-          if (need <= pin_rem) {
-            pin_rem -= need;
-            fitq1_pin_end[static_cast<size_t>(i)] = k + 1;
-            added_pin = true;
+          if (need == 0 || need > pin_rem) continue;
+          const double score = expert_norm_prob(i, le) / static_cast<double>(need);
+          if (best_i < 0 || score > best_score * (1.0 + 1e-12) ||
+              (std::fabs(score - best_score) <= best_score * 1e-12 && k < best_k)) {
+            best_i = i;
+            best_score = score;
+            best_k = k;
+            best_need = need;
           }
         }
+        if (best_i < 0) break;
+        pin_rem -= best_need;
+        fitq1_pin_end[static_cast<size_t>(best_i)] += 1;
       }
     }
 
@@ -4231,74 +4290,42 @@ struct Mistral5Engine::Impl {
 
       if (m.is_fitq1) {
         const auto& ff = *rf.src_mf->fitq();
-        if (m.n_res > 0) {
-          const auto& ord = ref_order[static_cast<size_t>(i)];
-          bool pinned_ok = false;
-          const int pin_end = fitq1_pin_end[static_cast<size_t>(i)];
-          if (pin_end > m.n_res) {
-            auto try_pin_range = [&](int k0, int k1) -> bool {
-              m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-              m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-              size_t h_ub = 0, h_db = 0;
-              for (int k = k0; k < k1; ++k) {
-                const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
-                m.h_off_up[ule] = h_ub;
-                m.h_off_dn[ule] = h_db;
-                h_ub += m.fitq1_up_meta[ule].blob_bytes;
-                h_db += m.fitq1_dn_meta[ule].blob_bytes;
-              }
-              const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, h_ub, cudaHostAllocPortable);
-              const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, h_db, cudaHostAllocPortable) : e1;
-              if (e1 == cudaSuccess && e2 == cudaSuccess) {
-                pack_fitq1_indexed(ff, m, ord, k0, k1, false, m.h_up_slab, m.h_down_slab);
-                m.h_pinned = true;
-                m.h_owned = true;
-                return true;
-              }
-              (void)cudaGetLastError();
-              if (m.h_up_slab) { cudaFreeHost(m.h_up_slab); m.h_up_slab = nullptr; }
-              if (m.h_down_slab) { cudaFreeHost(m.h_down_slab); m.h_down_slab = nullptr; }
-              return false;
-            };
-            const bool want_pin_zero =
-                (pin_all_fitq1_lru && pin_end == m.E_l) || (use_mmap_offload && partial_pin_from_zero);
-            if (want_pin_zero) pinned_ok = try_pin_range(0, pin_end);
-            if (!pinned_ok) pinned_ok = try_pin_range(m.n_res, pin_end);
-          }
-          if (!pinned_ok) {
+        const auto& ord = ref_order[static_cast<size_t>(i)];
+        bool pinned_ok = false;
+        const int pin_end = fitq1_pin_end[static_cast<size_t>(i)];
+        if (pin_end > m.n_res) {
+          auto try_pin_range = [&](int k0, int k1) -> bool {
             m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
             m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-            m.h_up_slab = nullptr;
-            m.h_down_slab = nullptr;
-            m.h_pinned = false;
-            m.h_owned = false;
-          }
-          continue;
-        }
-
-        size_t ub = 0, db = 0;
-        for (int le = m.n_res; le < m.E_l; ++le) {
-          m.fitq1_up_meta[static_cast<size_t>(le)].slab_off = ub;
-          m.fitq1_dn_meta[static_cast<size_t>(le)].slab_off = db;
-          ub += m.fitq1_up_meta[static_cast<size_t>(le)].blob_bytes;
-          db += m.fitq1_dn_meta[static_cast<size_t>(le)].blob_bytes;
-        }
-        bool pinned_ok = false;
-        if (!use_mmap_offload) {
-          const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, ub, cudaHostAllocPortable);
-          const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, db, cudaHostAllocPortable) : e1;
-          if (e1 == cudaSuccess && e2 == cudaSuccess) {
-            pack_fitq1_range(ff, m, m.n_res, m.E_l, m.h_up_slab, m.h_down_slab);
-            m.h_pinned = true;
-            m.h_owned = true;
-            pinned_ok = true;
-          } else {
+            size_t h_ub = 0, h_db = 0;
+            for (int k = k0; k < k1; ++k) {
+              const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
+              m.h_off_up[ule] = h_ub;
+              m.h_off_dn[ule] = h_db;
+              h_ub += m.fitq1_up_meta[ule].blob_bytes;
+              h_db += m.fitq1_dn_meta[ule].blob_bytes;
+            }
+            const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, h_ub, cudaHostAllocPortable);
+            const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, h_db, cudaHostAllocPortable) : e1;
+            if (e1 == cudaSuccess && e2 == cudaSuccess) {
+              pack_fitq1_indexed(ff, m, ord, k0, k1, false, m.h_up_slab, m.h_down_slab);
+              m.h_pinned = true;
+              m.h_owned = true;
+              return true;
+            }
             (void)cudaGetLastError();
             if (m.h_up_slab) { cudaFreeHost(m.h_up_slab); m.h_up_slab = nullptr; }
             if (m.h_down_slab) { cudaFreeHost(m.h_down_slab); m.h_down_slab = nullptr; }
-          }
+            return false;
+          };
+          const bool want_pin_zero =
+              (m.n_res == 0) || (pin_all_fitq1_lru && pin_end == m.E_l) || (use_mmap_offload && partial_pin_from_zero);
+          if (want_pin_zero) pinned_ok = try_pin_range(0, pin_end);
+          if (!pinned_ok && m.n_res > 0) pinned_ok = try_pin_range(m.n_res, pin_end);
         }
         if (!pinned_ok) {
+          m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
+          m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
           m.h_up_slab = nullptr;
           m.h_down_slab = nullptr;
           m.h_pinned = false;

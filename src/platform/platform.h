@@ -53,6 +53,7 @@ class MappedFile {
   // Windows: no-op.
   void drop_cache(bool whole_file) const;
   void advise_willneed(uint64_t offset, uint64_t length) const;
+  void advise_random() const;
 
  private:
   void close();

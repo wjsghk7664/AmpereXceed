@@ -214,6 +214,10 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
     ::madvise(const_cast<uint8_t*>(data_ + b), e - b, MADV_WILLNEED);
   }
 }
+void MappedFile::advise_random() const {
+  if (!data_ || size_ == 0) return;
+  ::madvise(const_cast<uint8_t*>(data_), size_, MADV_RANDOM);
+}
 MappedFile::MappedFile(MappedFile&& o) noexcept { *this = std::move(o); }
 MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
   if (this != &o) {

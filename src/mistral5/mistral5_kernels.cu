@@ -1513,6 +1513,73 @@ __global__ void __launch_bounds__(256) m5_wide_res_read_rmsnorm_kernel(
     }
     return;
   }
+  if (D == 5632) {
+    // Single-pass 128-bit float4 vectorized read for Flash-422B (5632 / 4 = 1408 = 5*256 + 128 -> ZERO 2nd pass!)
+    const float4* s04 = reinterpret_cast<const float4*>(s0);
+    const float4* s14 = reinterpret_cast<const float4*>(s1);
+    const float4* s24 = reinterpret_cast<const float4*>(s2);
+    const float4* nw4 = reinterpret_cast<const float4*>(nw);
+    float4* y4 = reinterpret_cast<float4*>(y);
+    float4 vc[6];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 a = __ldg(s04 + idx), b = __ldg(s14 + idx), c = __ldg(s24 + idx);
+        vc[k].x = r0 * a.x + r1 * b.x + r2 * c.x;
+        vc[k].y = r0 * a.y + r1 * b.y + r2 * c.y;
+        vc[k].z = r0 * a.z + r1 * b.z + r2 * c.z;
+        vc[k].w = r0 * a.w + r1 * b.w + r2 * c.w;
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
+    }
+    ss = m5_block_sum(ss, sm);
+    const float inv = rsqrtf(ss * (1.0f / 5632.0f) + eps);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 w = __ldg(nw4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
+    }
+    return;
+  }
+  if ((D & 3) == 0 && D <= 8192 &&
+      ((reinterpret_cast<uintptr_t>(s0) | reinterpret_cast<uintptr_t>(nw) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0u) {
+    const int D4 = D >> 2;
+    const float4* s04 = reinterpret_cast<const float4*>(s0);
+    const float4* s14 = reinterpret_cast<const float4*>(s1);
+    const float4* s24 = reinterpret_cast<const float4*>(s2);
+    const float4* nw4 = reinterpret_cast<const float4*>(nw);
+    float4* y4 = reinterpret_cast<float4*>(y);
+    float4 vc[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 a = __ldg(s04 + idx), b = __ldg(s14 + idx), c = __ldg(s24 + idx);
+        vc[k].x = r0 * a.x + r1 * b.x + r2 * c.x;
+        vc[k].y = r0 * a.y + r1 * b.y + r2 * c.y;
+        vc[k].z = r0 * a.z + r1 * b.z + r2 * c.z;
+        vc[k].w = r0 * a.w + r1 * b.w + r2 * c.w;
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
+    }
+    ss = m5_block_sum(ss, sm);
+    const float inv = rsqrtf(ss / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 w = __ldg(nw4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
+    }
+    return;
+  }
 
   float ss = 0.0f;
   for (int i = tid; i < D; i += 256) {
@@ -1577,6 +1644,93 @@ __global__ void __launch_bounds__(256) m5_wide_res_dual_read_rmsnorm_kernel(
       const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
       ya4[idx] = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
       yb4[idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+    }
+    return;
+  }
+  if (D == 5632) {
+    const float4* s04 = reinterpret_cast<const float4*>(s0);
+    const float4* s14 = reinterpret_cast<const float4*>(s1);
+    const float4* s24 = reinterpret_cast<const float4*>(s2);
+    const float4* wa4 = reinterpret_cast<const float4*>(nwa);
+    const float4* wb4 = reinterpret_cast<const float4*>(nwb);
+    float4* ya4 = reinterpret_cast<float4*>(ya);
+    float4* yb4 = reinterpret_cast<float4*>(yb);
+    float4 va[6], vb[6];
+    float ssa = 0.0f, ssb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 a = __ldg(s04 + idx), b = __ldg(s14 + idx), c = __ldg(s24 + idx);
+        va[k].x = r0a * a.x + r1a * b.x + r2a * c.x;
+        va[k].y = r0a * a.y + r1a * b.y + r2a * c.y;
+        va[k].z = r0a * a.z + r1a * b.z + r2a * c.z;
+        va[k].w = r0a * a.w + r1a * b.w + r2a * c.w;
+        vb[k].x = r0b * a.x + r1b * b.x + r2b * c.x;
+        vb[k].y = r0b * a.y + r1b * b.y + r2b * c.y;
+        vb[k].z = r0b * a.z + r1b * b.z + r2b * c.z;
+        vb[k].w = r0b * a.w + r1b * b.w + r2b * c.w;
+        ssa = fmaf(va[k].x, va[k].x, fmaf(va[k].y, va[k].y, fmaf(va[k].z, va[k].z, fmaf(va[k].w, va[k].w, ssa))));
+        ssb = fmaf(vb[k].x, vb[k].x, fmaf(vb[k].y, vb[k].y, fmaf(vb[k].z, vb[k].z, fmaf(vb[k].w, vb[k].w, ssb))));
+      }
+    }
+    ssa = m5_block_sum(ssa, sma);
+    ssb = m5_block_sum(ssb, smb);
+    const float inva = rsqrtf(ssa * (1.0f / 5632.0f) + eps);
+    const float invb = rsqrtf(ssb * (1.0f / 5632.0f) + eps);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
+        ya4[idx] = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
+        yb4[idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+      }
+    }
+    return;
+  }
+  if ((D & 3) == 0 && D <= 8192 &&
+      ((reinterpret_cast<uintptr_t>(s0) | reinterpret_cast<uintptr_t>(nwa) | reinterpret_cast<uintptr_t>(nwb) |
+        reinterpret_cast<uintptr_t>(ya) | reinterpret_cast<uintptr_t>(yb)) & 15u) == 0u) {
+    const int D4 = D >> 2;
+    const float4* s04 = reinterpret_cast<const float4*>(s0);
+    const float4* s14 = reinterpret_cast<const float4*>(s1);
+    const float4* s24 = reinterpret_cast<const float4*>(s2);
+    const float4* wa4 = reinterpret_cast<const float4*>(nwa);
+    const float4* wb4 = reinterpret_cast<const float4*>(nwb);
+    float4* ya4 = reinterpret_cast<float4*>(ya);
+    float4* yb4 = reinterpret_cast<float4*>(yb);
+    float4 va[8], vb[8];
+    float ssa = 0.0f, ssb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 a = __ldg(s04 + idx), b = __ldg(s14 + idx), c = __ldg(s24 + idx);
+        va[k].x = r0a * a.x + r1a * b.x + r2a * c.x;
+        va[k].y = r0a * a.y + r1a * b.y + r2a * c.y;
+        va[k].z = r0a * a.z + r1a * b.z + r2a * c.z;
+        va[k].w = r0a * a.w + r1a * b.w + r2a * c.w;
+        vb[k].x = r0b * a.x + r1b * b.x + r2b * c.x;
+        vb[k].y = r0b * a.y + r1b * b.y + r2b * c.y;
+        vb[k].z = r0b * a.z + r1b * b.z + r2b * c.z;
+        vb[k].w = r0b * a.w + r1b * b.w + r2b * c.w;
+        ssa = fmaf(va[k].x, va[k].x, fmaf(va[k].y, va[k].y, fmaf(va[k].z, va[k].z, fmaf(va[k].w, va[k].w, ssa))));
+        ssb = fmaf(vb[k].x, vb[k].x, fmaf(vb[k].y, vb[k].y, fmaf(vb[k].z, vb[k].z, fmaf(vb[k].w, vb[k].w, ssb))));
+      }
+    }
+    ssa = m5_block_sum(ssa, sma);
+    ssb = m5_block_sum(ssb, smb);
+    const float inva = rsqrtf(ssa / static_cast<float>(D) + eps);
+    const float invb = rsqrtf(ssb / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
+        ya4[idx] = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
+        yb4[idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+      }
     }
     return;
   }
@@ -1686,6 +1840,105 @@ __global__ void __launch_bounds__(256) m5_wide_res_write_read_rmsnorm_kernel(
     }
     return;
   }
+  if (D == 5632) {
+    float4* s04 = reinterpret_cast<float4*>(s0);
+    float4* s14 = reinterpret_cast<float4*>(s1);
+    float4* s24 = reinterpret_cast<float4*>(s2);
+    const float4* u14 = reinterpret_cast<const float4*>(u1r);
+    const float4* u24 = reinterpret_cast<const float4*>(u2r);
+    const float4* nw4 = reinterpret_cast<const float4*>(nw);
+    float4* y4 = reinterpret_cast<float4*>(y);
+    float4 vc[6];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        float4 u = __ldg(u14 + idx);
+        if (u24) {
+          const float4 v2 = __ldg(u24 + idx);
+          u.x += v2.x; u.y += v2.y; u.z += v2.z; u.w += v2.w;
+        }
+        const float4 oa = s04[idx], ob = s14[idx], oc = s24[idx];
+        const float4 a = make_float4(fmaf(ret0, oa.x, wr0 * u.x), fmaf(ret0, oa.y, wr0 * u.y),
+                                     fmaf(ret0, oa.z, wr0 * u.z), fmaf(ret0, oa.w, wr0 * u.w));
+        const float4 b = make_float4(fmaf(ret1, ob.x, wr1 * u.x), fmaf(ret1, ob.y, wr1 * u.y),
+                                     fmaf(ret1, ob.z, wr1 * u.z), fmaf(ret1, ob.w, wr1 * u.w));
+        const float4 c = make_float4(fmaf(ret2, oc.x, wr2 * u.x), fmaf(ret2, oc.y, wr2 * u.y),
+                                     fmaf(ret2, oc.z, wr2 * u.z), fmaf(ret2, oc.w, wr2 * u.w));
+        s04[idx] = a;
+        s14[idx] = b;
+        s24[idx] = c;
+        vc[k].x = r0 * a.x + r1 * b.x + r2 * c.x;
+        vc[k].y = r0 * a.y + r1 * b.y + r2 * c.y;
+        vc[k].z = r0 * a.z + r1 * b.z + r2 * c.z;
+        vc[k].w = r0 * a.w + r1 * b.w + r2 * c.w;
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
+    }
+    ss = m5_block_sum(ss, sm);
+    const float inv = rsqrtf(ss * (1.0f / 5632.0f) + eps);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 w = __ldg(nw4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
+    }
+    return;
+  }
+  if ((D & 3) == 0 && D <= 8192 &&
+      ((reinterpret_cast<uintptr_t>(s0) | reinterpret_cast<uintptr_t>(u1r) | reinterpret_cast<uintptr_t>(u2r) |
+        reinterpret_cast<uintptr_t>(nw) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0u) {
+    const int D4 = D >> 2;
+    float4* s04 = reinterpret_cast<float4*>(s0);
+    float4* s14 = reinterpret_cast<float4*>(s1);
+    float4* s24 = reinterpret_cast<float4*>(s2);
+    const float4* u14 = reinterpret_cast<const float4*>(u1r);
+    const float4* u24 = reinterpret_cast<const float4*>(u2r);
+    const float4* nw4 = reinterpret_cast<const float4*>(nw);
+    float4* y4 = reinterpret_cast<float4*>(y);
+    float4 vc[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        float4 u = __ldg(u14 + idx);
+        if (u24) {
+          const float4 v2 = __ldg(u24 + idx);
+          u.x += v2.x; u.y += v2.y; u.z += v2.z; u.w += v2.w;
+        }
+        const float4 oa = s04[idx], ob = s14[idx], oc = s24[idx];
+        const float4 a = make_float4(fmaf(ret0, oa.x, wr0 * u.x), fmaf(ret0, oa.y, wr0 * u.y),
+                                     fmaf(ret0, oa.z, wr0 * u.z), fmaf(ret0, oa.w, wr0 * u.w));
+        const float4 b = make_float4(fmaf(ret1, ob.x, wr1 * u.x), fmaf(ret1, ob.y, wr1 * u.y),
+                                     fmaf(ret1, ob.z, wr1 * u.z), fmaf(ret1, ob.w, wr1 * u.w));
+        const float4 c = make_float4(fmaf(ret2, oc.x, wr2 * u.x), fmaf(ret2, oc.y, wr2 * u.y),
+                                     fmaf(ret2, oc.z, wr2 * u.z), fmaf(ret2, oc.w, wr2 * u.w));
+        s04[idx] = a;
+        s14[idx] = b;
+        s24[idx] = c;
+        vc[k].x = r0 * a.x + r1 * b.x + r2 * c.x;
+        vc[k].y = r0 * a.y + r1 * b.y + r2 * c.y;
+        vc[k].z = r0 * a.z + r1 * b.z + r2 * c.z;
+        vc[k].w = r0 * a.w + r1 * b.w + r2 * c.w;
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
+    }
+    ss = m5_block_sum(ss, sm);
+    const float inv = rsqrtf(ss / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 w = __ldg(nw4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
+    }
+    return;
+  }
 
   float ss = 0.0f;
   for (int i = tid; i < D; i += 256) {
@@ -1779,6 +2032,126 @@ __global__ void __launch_bounds__(256) m5_wide_res_write_dual_read_rmsnorm_kerne
     }
     return;
   }
+  if (D == 5632) {
+    float4* s04 = reinterpret_cast<float4*>(s0);
+    float4* s14 = reinterpret_cast<float4*>(s1);
+    float4* s24 = reinterpret_cast<float4*>(s2);
+    const float4* u14 = reinterpret_cast<const float4*>(u1r);
+    const float4* u24 = reinterpret_cast<const float4*>(u2r);
+    const float4* wa4 = reinterpret_cast<const float4*>(nwa);
+    const float4* wb4 = reinterpret_cast<const float4*>(nwb);
+    float4* ya4 = reinterpret_cast<float4*>(ya);
+    float4* yb4 = reinterpret_cast<float4*>(yb);
+    float4 va[6], vb[6];
+    float ssa = 0.0f, ssb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        float4 u = __ldg(u14 + idx);
+        if (u24) {
+          const float4 v2 = __ldg(u24 + idx);
+          u.x += v2.x; u.y += v2.y; u.z += v2.z; u.w += v2.w;
+        }
+        const float4 oa = s04[idx], ob = s14[idx], oc = s24[idx];
+        const float4 a = make_float4(fmaf(ret0, oa.x, wr0 * u.x), fmaf(ret0, oa.y, wr0 * u.y),
+                                     fmaf(ret0, oa.z, wr0 * u.z), fmaf(ret0, oa.w, wr0 * u.w));
+        const float4 b = make_float4(fmaf(ret1, ob.x, wr1 * u.x), fmaf(ret1, ob.y, wr1 * u.y),
+                                     fmaf(ret1, ob.z, wr1 * u.z), fmaf(ret1, ob.w, wr1 * u.w));
+        const float4 c = make_float4(fmaf(ret2, oc.x, wr2 * u.x), fmaf(ret2, oc.y, wr2 * u.y),
+                                     fmaf(ret2, oc.z, wr2 * u.z), fmaf(ret2, oc.w, wr2 * u.w));
+        s04[idx] = a;
+        s14[idx] = b;
+        s24[idx] = c;
+        va[k].x = r0a * a.x + r1a * b.x + r2a * c.x;
+        va[k].y = r0a * a.y + r1a * b.y + r2a * c.y;
+        va[k].z = r0a * a.z + r1a * b.z + r2a * c.z;
+        va[k].w = r0a * a.w + r1a * b.w + r2a * c.w;
+        vb[k].x = r0b * a.x + r1b * b.x + r2b * c.x;
+        vb[k].y = r0b * a.y + r1b * b.y + r2b * c.y;
+        vb[k].z = r0b * a.z + r1b * b.z + r2b * c.z;
+        vb[k].w = r0b * a.w + r1b * b.w + r2b * c.w;
+        ssa = fmaf(va[k].x, va[k].x, fmaf(va[k].y, va[k].y, fmaf(va[k].z, va[k].z, fmaf(va[k].w, va[k].w, ssa))));
+        ssb = fmaf(vb[k].x, vb[k].x, fmaf(vb[k].y, vb[k].y, fmaf(vb[k].z, vb[k].z, fmaf(vb[k].w, vb[k].w, ssb))));
+      }
+    }
+    ssa = m5_block_sum(ssa, sma);
+    ssb = m5_block_sum(ssb, smb);
+    const float inva = rsqrtf(ssa * (1.0f / 5632.0f) + eps);
+    const float invb = rsqrtf(ssb * (1.0f / 5632.0f) + eps);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const int idx = tid + k * 256;
+      if (k < 5 || idx < 1408) {
+        const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
+        ya4[idx] = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
+        yb4[idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+      }
+    }
+    return;
+  }
+  if ((D & 3) == 0 && D <= 8192 &&
+      ((reinterpret_cast<uintptr_t>(s0) | reinterpret_cast<uintptr_t>(u1r) | reinterpret_cast<uintptr_t>(u2r) |
+        reinterpret_cast<uintptr_t>(nwa) | reinterpret_cast<uintptr_t>(nwb) |
+        reinterpret_cast<uintptr_t>(ya) | reinterpret_cast<uintptr_t>(yb)) & 15u) == 0u) {
+    const int D4 = D >> 2;
+    float4* s04 = reinterpret_cast<float4*>(s0);
+    float4* s14 = reinterpret_cast<float4*>(s1);
+    float4* s24 = reinterpret_cast<float4*>(s2);
+    const float4* u14 = reinterpret_cast<const float4*>(u1r);
+    const float4* u24 = reinterpret_cast<const float4*>(u2r);
+    const float4* wa4 = reinterpret_cast<const float4*>(nwa);
+    const float4* wb4 = reinterpret_cast<const float4*>(nwb);
+    float4* ya4 = reinterpret_cast<float4*>(ya);
+    float4* yb4 = reinterpret_cast<float4*>(yb);
+    float4 va[8], vb[8];
+    float ssa = 0.0f, ssb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        float4 u = __ldg(u14 + idx);
+        if (u24) {
+          const float4 v2 = __ldg(u24 + idx);
+          u.x += v2.x; u.y += v2.y; u.z += v2.z; u.w += v2.w;
+        }
+        const float4 oa = s04[idx], ob = s14[idx], oc = s24[idx];
+        const float4 a = make_float4(fmaf(ret0, oa.x, wr0 * u.x), fmaf(ret0, oa.y, wr0 * u.y),
+                                     fmaf(ret0, oa.z, wr0 * u.z), fmaf(ret0, oa.w, wr0 * u.w));
+        const float4 b = make_float4(fmaf(ret1, ob.x, wr1 * u.x), fmaf(ret1, ob.y, wr1 * u.y),
+                                     fmaf(ret1, ob.z, wr1 * u.z), fmaf(ret1, ob.w, wr1 * u.w));
+        const float4 c = make_float4(fmaf(ret2, oc.x, wr2 * u.x), fmaf(ret2, oc.y, wr2 * u.y),
+                                     fmaf(ret2, oc.z, wr2 * u.z), fmaf(ret2, oc.w, wr2 * u.w));
+        s04[idx] = a;
+        s14[idx] = b;
+        s24[idx] = c;
+        va[k].x = r0a * a.x + r1a * b.x + r2a * c.x;
+        va[k].y = r0a * a.y + r1a * b.y + r2a * c.y;
+        va[k].z = r0a * a.z + r1a * b.z + r2a * c.z;
+        va[k].w = r0a * a.w + r1a * b.w + r2a * c.w;
+        vb[k].x = r0b * a.x + r1b * b.x + r2b * c.x;
+        vb[k].y = r0b * a.y + r1b * b.y + r2b * c.y;
+        vb[k].z = r0b * a.z + r1b * b.z + r2b * c.z;
+        vb[k].w = r0b * a.w + r1b * b.w + r2b * c.w;
+        ssa = fmaf(va[k].x, va[k].x, fmaf(va[k].y, va[k].y, fmaf(va[k].z, va[k].z, fmaf(va[k].w, va[k].w, ssa))));
+        ssb = fmaf(vb[k].x, vb[k].x, fmaf(vb[k].y, vb[k].y, fmaf(vb[k].z, vb[k].z, fmaf(vb[k].w, vb[k].w, ssb))));
+      }
+    }
+    ssa = m5_block_sum(ssa, sma);
+    ssb = m5_block_sum(ssb, smb);
+    const float inva = rsqrtf(ssa / static_cast<float>(D) + eps);
+    const float invb = rsqrtf(ssb / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
+        ya4[idx] = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
+        yb4[idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+      }
+    }
+    return;
+  }
 
   float ssa = 0.0f, ssb = 0.0f;
   for (int i = tid; i < D; i += 256) {
@@ -1812,7 +2185,8 @@ __global__ void __launch_bounds__(256) m5_rmsnorm_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const float* xr = x + static_cast<int64_t>(r) * D;
   float* yr = out + static_cast<int64_t>(r) * D;
-  if (D == 768 || D == 3072) {
+  if ((D & 3) == 0 && D <= 8192 &&
+      ((reinterpret_cast<uintptr_t>(xr) | reinterpret_cast<uintptr_t>(nw) | reinterpret_cast<uintptr_t>(yr)) & 15u) == 0u) {
     const int D4 = D >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(xr);
     const float4* w4 = reinterpret_cast<const float4*>(nw);
@@ -1828,22 +2202,59 @@ __global__ void __launch_bounds__(256) m5_rmsnorm_kernel(
       }
       return;
     }
-    float4 vc[3];
+    if (D == 1536) {
+      float4 v0 = __ldg(x4 + tid);
+      float4 v1 = (tid < 128) ? __ldg(x4 + tid + 256) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
+      ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+      ss = m5_block_sum(ss, sm);
+      const float inv = rsqrtf(ss * (1.0f / 1536.0f) + eps);
+      const float4 w0 = __ldg(w4 + tid);
+      y4[tid] = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+      if (tid < 128) {
+        const float4 w1 = __ldg(w4 + tid + 256);
+        y4[tid + 256] = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+      }
+      return;
+    }
+    if (D == 3072) {
+      float4 vc[3];
+      float ss = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        vc[k] = __ldg(x4 + tid + k * 256);
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
+      ss = m5_block_sum(ss, sm);
+      const float inv = rsqrtf(ss * (1.0f / 3072.0f) + eps);
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const int idx = tid + k * 256;
+        const float4 w = __ldg(w4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
+      return;
+    }
+    float4 vc[8];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 3; ++k) {
-      vc[k] = __ldg(x4 + tid + k * 256);
-      ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+    for (int k = 0; k < 8; ++k) {
+      const int idx = tid + k * 256;
+      if (idx < D4) {
+        vc[k] = __ldg(x4 + idx);
+        ss = fmaf(vc[k].x, vc[k].x, fmaf(vc[k].y, vc[k].y, fmaf(vc[k].z, vc[k].z, fmaf(vc[k].w, vc[k].w, ss))));
+      }
     }
     ss = m5_block_sum(ss, sm);
-    const float inv = rsqrtf(ss * (1.0f / 3072.0f) + eps);
+    const float inv = rsqrtf(ss / static_cast<float>(D) + eps);
 #pragma unroll
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 8; ++k) {
       const int idx = tid + k * 256;
-      const float4 w = __ldg(w4 + idx);
-      y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      if (idx < D4) {
+        const float4 w = __ldg(w4 + idx);
+        y4[idx] = make_float4(vc[k].x * inv * w.x, vc[k].y * inv * w.y, vc[k].z * inv * w.z, vc[k].w * inv * w.w);
+      }
     }
-    (void)D4;
     return;
   }
   float ss = 0.0f;
@@ -3268,16 +3679,18 @@ __device__ __forceinline__ void m5_dsa_radix_select_body(
 }
 
 // Native Ampere sm_80+ mma.m16n8k16 16x64 Tiled DSA Indexer Prefill Scorer (16 queries x 64 keys share 16 KB K tile!).
-// All 8 warps compute independent 16x8 tiles across 4 heads with ZERO warp shuffles (32.3 KB SMEM -> 3-5 CTAs/SM!).
+// Supports IDX_H == 4 (Nano-95B, 32 KB dynamic SMEM) and IDX_H == 8 (Flash-422B, 48 KB dynamic SMEM -> 2 CTAs/SM on sm_86!).
+template <int IDX_H>
 __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     const __half* __restrict__ idx_k_pool,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
     int R, int max_ctx, int n_kv_layers, int kv_l, int topk, int k_splits,
     float* __restrict__ scores_scratch) {
-  __shared__ alignas(16) __half q_h[4 * 16][128];  // 16 KB: [ih * 16 + qt][128]
-  __shared__ alignas(16) __half k_h[64][128];      // 16 KB: [kt][128]
-  __shared__ float w_sm[16][4];
+  extern __shared__ __half sm_dsa_dyn[];
+  __half (*q_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn);                      // [IDX_H * 16][128]
+  __half (*k_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn + IDX_H * 16 * 128);   // [64][128]
+  __shared__ float w_sm[16][IDX_H];
   __shared__ int32_t pos_sm[16];
 
   const int r0 = static_cast<int>(blockIdx.x) * 16;
@@ -3307,22 +3720,22 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
   const int kt_end = (k_tiles_tot * (ks + 1)) / k_splits;
   if (kt_beg >= kt_end) return;
 
-  constexpr float kWScale = 0.04419417382415922f;  // 1 / sqrt(4 * 128)
-  if (tid < 64) {
-    const int qt = tid >> 2;
-    const int ih = tid & 3;
-    w_sm[qt][ih] = (qt < nr) ? (w_idx[static_cast<int64_t>(r0 + qt) * 4 + ih] * kWScale) : 0.0f;
+  const float kWScale = rsqrtf(static_cast<float>(IDX_H * 128));
+  if (tid < 16 * IDX_H) {
+    const int qt = tid / IDX_H;
+    const int ih = tid - qt * IDX_H;
+    w_sm[qt][ih] = (qt < nr) ? (w_idx[static_cast<int64_t>(r0 + qt) * IDX_H + ih] * kWScale) : 0.0f;
   }
 
-  for (int idx = tid; idx < 64 * 32; idx += 256) {
+  for (int idx = tid; idx < IDX_H * 16 * 32; idx += 256) {
     const int row = idx >> 5;
     const int c4 = idx & 31;
-    const int qt = row >> 2;
-    const int ih = row & 3;
+    const int qt = row / IDX_H;
+    const int ih = row - qt * IDX_H;
     uint2 pk = make_uint2(0u, 0u);
     if (qt < nr) {
       const float4 v = __ldg(reinterpret_cast<const float4*>(
-          q_idx + (static_cast<int64_t>(r0 + qt) * 4 + ih) * 128) + c4);
+          q_idx + (static_cast<int64_t>(r0 + qt) * IDX_H + ih) * 128) + c4);
       const __half2 h0 = __floats2half2_rn(v.x, v.y);
       const __half2 h1 = __floats2half2_rn(v.z, v.w);
       pk = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
@@ -3356,7 +3769,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
 
     float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
 #pragma unroll
-    for (int ih = 0; ih < 4; ++ih) {
+    for (int ih = 0; ih < IDX_H; ++ih) {
       float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
       m5_warp_mma_16x8_swz128(q_h[ih * 16], k_h[warp * 8], lane, d0, d1, d2, d3);
       const float w_lo = w_sm[r_lo][ih];
@@ -3476,6 +3889,34 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
                             fmaf(w2, fmaxf(0.0f, d2), w3 * fmaxf(0.0f, d3))));
         keys[s] = float_to_ordered_u32(total);
       }
+    }
+  } else if (idx_H == 8) {
+    float4 qr[8];
+    float wr[8];
+#pragma unroll
+    for (int ih = 0; ih < 8; ++ih) {
+      qr[ih] = *reinterpret_cast<const float4*>(q_sm[ih] + lane * 4);
+      wr[ih] = w_sm[ih];
+    }
+    for (int s = warp; s < kv_len; s += 8) {
+      float k0, k1, k2, k3;
+      const int64_t koff = pool_base + static_cast<int64_t>(s) * 128 + lane * 4;
+      if (kv_is_f32) {
+        const float4 kv = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(idx_k_pool) + koff));
+        k0 = kv.x; k1 = kv.y; k2 = kv.z; k3 = kv.w;
+      } else {
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const __half*>(idx_k_pool) + koff));
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+      }
+      float total = 0.0f;
+#pragma unroll
+      for (int ih = 0; ih < 8; ++ih) {
+        const float dot = m5_warp_sum(fmaf(qr[ih].x, k0, fmaf(qr[ih].y, k1, fmaf(qr[ih].z, k2, qr[ih].w * k3))));
+        total = fmaf(wr[ih], fmaxf(0.0f, dot), total);
+      }
+      if (lane == 0) keys[s] = float_to_ordered_u32(total);
     }
   } else {
     for (int s = warp; s < kv_len; s += 8) {
@@ -3676,10 +4117,12 @@ __device__ __forceinline__ void m5_tc_ldmatrix_x2_trans(uint32_t& r0, uint32_t& 
 #endif
 }
 
-__global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
-    const float* __restrict__ q_in, const __half* __restrict__ kv_k_slot, const __half* __restrict__ kv_v_slot,
+template <bool FastF16>
+__global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_kernel(
+    const float* __restrict__ q_in, const void* __restrict__ kv_k_slot, const void* __restrict__ kv_v_slot,
+    const void* __restrict__ kv_k_scale_slot, const void* __restrict__ kv_v_scale_slot,
     const int32_t* __restrict__ sparse_idx, int topk,
-    int T, int pos0, int Q_l, int q_tile, float* __restrict__ attn_out) {
+    int T, int pos0, int Q_l, int q_tile, int k_fmt, int v_fmt, float* __restrict__ attn_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int kTile = 64;
   __shared__ alignas(16) __half Q_sm[16][256];      //  8.0 KB (XOR-swizzled on 16B chunks: c16 ^ (r & 7))
@@ -3691,12 +4134,15 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
   __shared__ float m_sm[16], l_sm[16], alpha_sm[16];//  0.19 KB
 
   const int t_base = static_cast<int>(blockIdx.x) * q_tile;
+  const int qh_base = static_cast<int>(blockIdx.y) * 16;
+  const int qh_cnt = min(16, Q_l - qh_base);
+  if (qh_cnt <= 0) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int g = lane >> 2;
   const int t4 = lane & 3;
-  const int n_rows = min(16, q_tile * Q_l);
+  const int n_rows = min(16, q_tile * qh_cnt);
 
   const bool single_tok_sparse = (sparse_idx != nullptr) && (q_tile == 1) && (t_base < T) &&
                                  ((pos0 + t_base + 1) > topk);
@@ -3705,7 +4151,7 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
   if (tid < 16) {
     int el = 0;
     if (tid < n_rows) {
-      const int qt = tid / Q_l;
+      const int qt = tid / qh_cnt;
       const int t = t_base + qt;
       if (t < T) {
         el = single_tok_sparse ? topk : (pos0 + t + 1);
@@ -3723,26 +4169,49 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
   for (int r = 0; r < 16; ++r) cta_max_len = max(cta_max_len, row_len_sm[r]);
   if (cta_max_len <= 0) return;
 
-  // Stage Q[16][256] FP32 -> FP16 into XOR-swizzled Q_sm (512 16B-chunks -> 2 iters/thread!).
-  for (int idx = tid; idx < 16 * 32; idx += 256) {
-    const int r = idx >> 5;
-    const int c16 = idx & 31;
-    const int c16_swz = c16 ^ (r & 7);
-    uint4 pk = make_uint4(0u, 0u, 0u, 0u);
-    if (row_len_sm[r] > 0) {
-      const int qt = r / Q_l;
-      const int qh = r - qt * Q_l;
-      const float* qp = q_in + (static_cast<int64_t>(t_base + qt) * Q_l + qh) * 256 + c16 * 8;
-      const float4 v0 = __ldg(reinterpret_cast<const float4*>(qp));
-      const float4 v1 = __ldg(reinterpret_cast<const float4*>(qp + 4));
-      const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
-      const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
-      const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
-      const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
-      pk = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                      *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+  // Stage Q[16][256] FP32 -> FP16 into XOR-swizzled Q_sm (apply orthonormal H_256 when K is NVFP4 Q4!).
+  if (!FastF16 && k_fmt == 3) {
+    for (int r = warp; r < 16; r += 8) {
+      const int c16_swz = lane ^ (r & 7);
+      uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+      if (row_len_sm[r] > 0) {
+        const int qt = r / qh_cnt;
+        const int qh = qh_base + (r - qt * qh_cnt);
+        const float* qp = q_in + (static_cast<int64_t>(t_base + qt) * Q_l + qh) * 256 + lane * 8;
+        float q_reg[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q_reg[k] = __ldg(qp + k);
+        vx::kern::kvq4_hadamard256_warp8(q_reg, lane);
+        const __half2 h0 = __floats2half2_rn(q_reg[0], q_reg[1]);
+        const __half2 h1 = __floats2half2_rn(q_reg[2], q_reg[3]);
+        const __half2 h2 = __floats2half2_rn(q_reg[4], q_reg[5]);
+        const __half2 h3 = __floats2half2_rn(q_reg[6], q_reg[7]);
+        pk = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+      }
+      *reinterpret_cast<uint4*>(&Q_sm[r][c16_swz << 3]) = pk;
     }
-    *reinterpret_cast<uint4*>(&Q_sm[r][c16_swz << 3]) = pk;
+  } else {
+    for (int idx = tid; idx < 16 * 32; idx += 256) {
+      const int r = idx >> 5;
+      const int c16 = idx & 31;
+      const int c16_swz = c16 ^ (r & 7);
+      uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+      if (row_len_sm[r] > 0) {
+        const int qt = r / qh_cnt;
+        const int qh = qh_base + (r - qt * qh_cnt);
+        const float* qp = q_in + (static_cast<int64_t>(t_base + qt) * Q_l + qh) * 256 + c16 * 8;
+        const float4 v0 = __ldg(reinterpret_cast<const float4*>(qp));
+        const float4 v1 = __ldg(reinterpret_cast<const float4*>(qp + 4));
+        const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+        const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+        const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+        const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+        pk = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+      }
+      *reinterpret_cast<uint4*>(&Q_sm[r][c16_swz << 3]) = pk;
+    }
   }
 
   // Output accumulator registers: each warp owns 32 columns (4 x 16x8 tiles) of O[16][256] -> 16 regs/thread!
@@ -3767,18 +4236,40 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
     }
     __syncthreads();
 
-    // 1. Async 128-bit load K[64][256] -> XOR-swizzled KV_sm (2048 16B-chunks -> 8 cp.async/thread).
-    for (int idx = tid; idx < kTile * 32; idx += 256) {
-      const int j = idx >> 5;
-      const int c16 = idx & 31;
-      const int c16_swz = c16 ^ (j & 7);
-      const int32_t pj = pos_sm[j];
-      const bool pj_ok = (pj >= 0);
-      const __half* src = pj_ok ? (kv_k_slot + static_cast<int64_t>(pj) * 256 + (c16 << 3)) : kv_k_slot;
-      m5_tc_cp_async_cg_16(&KV_sm[j][c16_swz << 3], src, pj_ok ? 16 : 0);
+    // 1. Load K[64][256] -> XOR-swizzled KV_sm (cp.async 16B for F16, vectorized dequant -> FP16 for all other KV modes!).
+    if constexpr (FastF16) {
+      const __half* kf16 = static_cast<const __half*>(kv_k_slot);
+      for (int idx = tid; idx < kTile * 32; idx += 256) {
+        const int j = idx >> 5;
+        const int c16 = idx & 31;
+        const int c16_swz = c16 ^ (j & 7);
+        const int32_t pj = pos_sm[j];
+        const bool pj_ok = (pj >= 0);
+        const __half* src = pj_ok ? (kf16 + static_cast<int64_t>(pj) * 256 + (c16 << 3)) : kf16;
+        m5_tc_cp_async_cg_16(&KV_sm[j][c16_swz << 3], src, pj_ok ? 16 : 0);
+      }
+      asm volatile("cp.async.commit_group;\n");
+      asm volatile("cp.async.wait_group 0;\n");
+    } else {
+      for (int idx = tid; idx < kTile * 32; idx += 256) {
+        const int j = idx >> 5;
+        const int c16 = idx & 31;
+        const int c16_swz = c16 ^ (j & 7);
+        const int32_t pj = pos_sm[j];
+        uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+        if (pj >= 0) {
+          const float4 v0 = m5_kv_load_vec4(kv_k_slot, kv_k_scale_slot, pj, c16 << 1, k_fmt);
+          const float4 v1 = m5_kv_load_vec4(kv_k_slot, kv_k_scale_slot, pj, (c16 << 1) | 1, k_fmt);
+          const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+          const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+          const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+          const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+          pk = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                          *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+        }
+        *reinterpret_cast<uint4*>(&KV_sm[j][c16_swz << 3]) = pk;
+      }
     }
-    asm volatile("cp.async.commit_group;\n");
-    asm volatile("cp.async.wait_group 0;\n");
     __syncthreads();
 
     // 2. S[16][64] = Q[16][256] @ K[64][256]^T via 8 warps x 16 mma.m16n8k16 (0 warp shuffles!).
@@ -3805,17 +4296,39 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
     }
     __syncthreads();
 
-    // 3. Issue async V[64][256] -> KV_sm FIRST so V DMA overlaps 100% with online softmax!
-    for (int idx = tid; idx < kTile * 32; idx += 256) {
-      const int j = idx >> 5;
-      const int c16 = idx & 31;
-      const int c16_swz = c16 ^ (j & 7);
-      const int32_t pj = pos_sm[j];
-      const bool pj_ok = (pj >= 0);
-      const __half* src = pj_ok ? (kv_v_slot + static_cast<int64_t>(pj) * 256 + (c16 << 3)) : kv_v_slot;
-      m5_tc_cp_async_cg_16(&KV_sm[j][c16_swz << 3], src, pj_ok ? 16 : 0);
+    // 3. Load V[64][256] -> KV_sm FIRST (cp.async overlaps 100% with online softmax for FastF16!).
+    if constexpr (FastF16) {
+      const __half* vf16 = static_cast<const __half*>(kv_v_slot);
+      for (int idx = tid; idx < kTile * 32; idx += 256) {
+        const int j = idx >> 5;
+        const int c16 = idx & 31;
+        const int c16_swz = c16 ^ (j & 7);
+        const int32_t pj = pos_sm[j];
+        const bool pj_ok = (pj >= 0);
+        const __half* src = pj_ok ? (vf16 + static_cast<int64_t>(pj) * 256 + (c16 << 3)) : vf16;
+        m5_tc_cp_async_cg_16(&KV_sm[j][c16_swz << 3], src, pj_ok ? 16 : 0);
+      }
+      asm volatile("cp.async.commit_group;\n");
+    } else {
+      for (int idx = tid; idx < kTile * 32; idx += 256) {
+        const int j = idx >> 5;
+        const int c16 = idx & 31;
+        const int c16_swz = c16 ^ (j & 7);
+        const int32_t pj = pos_sm[j];
+        uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+        if (pj >= 0) {
+          const float4 v0 = m5_kv_load_vec4(kv_v_slot, kv_v_scale_slot, pj, c16 << 1, v_fmt);
+          const float4 v1 = m5_kv_load_vec4(kv_v_slot, kv_v_scale_slot, pj, (c16 << 1) | 1, v_fmt);
+          const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+          const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+          const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+          const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+          pk = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                          *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+        }
+        *reinterpret_cast<uint4*>(&KV_sm[j][c16_swz << 3]) = pk;
+      }
     }
-    asm volatile("cp.async.commit_group;\n");
 
     // 4. Parallel 16-row online softmax (16 threads/row, 4 keys/thread) -> XOR-swizzled P_sm[16][64] FP16!
     {
@@ -3853,7 +4366,9 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
           make_uint2(*reinterpret_cast<const uint32_t*>(&ph0), *reinterpret_cast<const uint32_t*>(&ph1));
     }
 
-    asm volatile("cp.async.wait_group 0;\n");
+    if constexpr (FastF16) {
+      asm volatile("cp.async.wait_group 0;\n");
+    }
     __syncthreads();
 
     // 5. Rescale O_acc + accumulate P[16][64] @ V[64][256] across 8 warps (32 V-cols/warp via ldmatrix.x2.trans!).
@@ -3890,8 +4405,8 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
   const bool valid_hi = (row_len_sm[g + 8] > 0);
   const float inv_lo = (valid_lo && l_sm[g] > 0.0f) ? (1.0f / l_sm[g]) : 0.0f;
   const float inv_hi = (valid_hi && l_sm[g + 8] > 0.0f) ? (1.0f / l_sm[g + 8]) : 0.0f;
-  const int qt_lo = g / Q_l, qh_lo = g - qt_lo * Q_l;
-  const int qt_hi = (g + 8) / Q_l, qh_hi = (g + 8) - qt_hi * Q_l;
+  const int qt_lo = g / qh_cnt, qh_lo = qh_base + (g - qt_lo * qh_cnt);
+  const int qt_hi = (g + 8) / qh_cnt, qh_hi = qh_base + ((g + 8) - qt_hi * qh_cnt);
   float* dst_lo = valid_lo ? (attn_out + (static_cast<int64_t>(t_base + qt_lo) * Q_l + qh_lo) * 256) : nullptr;
   float* dst_hi = valid_hi ? (attn_out + (static_cast<int64_t>(t_base + qt_hi) * Q_l + qh_hi) * 256) : nullptr;
 #pragma unroll
@@ -3907,8 +4422,8 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
     }
   }
 #else
-  (void)q_in; (void)kv_k_slot; (void)kv_v_slot; (void)sparse_idx; (void)topk;
-  (void)T; (void)pos0; (void)Q_l; (void)q_tile; (void)attn_out;
+  (void)q_in; (void)kv_k_slot; (void)kv_v_slot; (void)kv_k_scale_slot; (void)kv_v_scale_slot;
+  (void)sparse_idx; (void)topk; (void)T; (void)pos0; (void)Q_l; (void)q_tile; (void)k_fmt; (void)v_fmt; (void)attn_out;
 #endif
 }
 
@@ -6332,13 +6847,24 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
          idx_H, idx_D);
   }
   if (R <= 0) return;
-  if (!det_mode && single_slot_prefill && !idx_is_f32 && idx_H == 4 && idx_D == 128 && R >= 32) {
+  if (!det_mode && single_slot_prefill && !idx_is_f32 && (idx_H == 4 || idx_H == 8) && idx_D == 128 && R >= 32) {
     const int q_blks = (R + 15) >> 4;
     const int k_splits = (max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1);
     const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
-    m5_dsa_score_prefill_tc_kernel<<<sgrid, 256, 0, s>>>(
-        q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
-        R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+    if (idx_H == 4) {
+      constexpr size_t kSmem4 = (4 * 16 + 64) * 128 * sizeof(__half);  // 32 KB
+      m5_dsa_score_prefill_tc_kernel<4><<<sgrid, 256, kSmem4, s>>>(
+          q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
+          R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+    } else {
+      constexpr size_t kSmem8 = (8 * 16 + 64) * 128 * sizeof(__half);  // 48 KB -> 2 CTAs/SM on sm_86!
+      (void)cudaFuncSetAttribute(m5_dsa_score_prefill_tc_kernel<8>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(kSmem8));
+      m5_dsa_score_prefill_tc_kernel<8><<<sgrid, 256, kSmem8, s>>>(
+          q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
+          R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+    }
     m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
     return;
   }
@@ -6397,14 +6923,22 @@ void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void*
   if ((k_fmt >= 2 && kv_k_scale_slot == nullptr) || (v_fmt >= 2 && kv_v_scale_slot == nullptr)) {
     fail("mistral5: launch_m5_mqa_prefill missing scale slot for kv_mode={}", kv_mode_name(kv_mode));
   }
-  if (kv_mode == KvMode::F16 && Q_l <= 16 &&
-      ((reinterpret_cast<uintptr_t>(q_in) | reinterpret_cast<uintptr_t>(kv_k_slot) |
-        reinterpret_cast<uintptr_t>(kv_v_slot)) & 15u) == 0u) {
+  if (kv_mode != KvMode::F32 && (reinterpret_cast<uintptr_t>(q_in) & 15u) == 0u) {
     const int q_tile = (sparse_idx == nullptr && Q_l <= 8) ? (16 / Q_l) : 1;
     const int n_blk = (T + q_tile - 1) / q_tile;
-    m5_mqa_prefill_tc_f16_kernel<<<static_cast<unsigned>(n_blk), 256, 0, s>>>(
-        q_in, static_cast<const __half*>(kv_k_slot), static_cast<const __half*>(kv_v_slot),
-        sparse_idx, topk, T, pos0, Q_l, q_tile, attn_out);
+    const int gy = (Q_l + 15) >> 4;
+    const dim3 tc_grid(static_cast<unsigned>(n_blk), static_cast<unsigned>(gy));
+    const bool fast_f16 = (kv_mode == KvMode::F16) &&
+                          ((reinterpret_cast<uintptr_t>(kv_k_slot) | reinterpret_cast<uintptr_t>(kv_v_slot)) & 15u) == 0u;
+    if (fast_f16) {
+      m5_mqa_prefill_tc_kernel<true><<<tc_grid, 256, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot,
+          sparse_idx, topk, T, pos0, Q_l, q_tile, k_fmt, v_fmt, attn_out);
+    } else {
+      m5_mqa_prefill_tc_kernel<false><<<tc_grid, 256, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot,
+          sparse_idx, topk, T, pos0, Q_l, q_tile, k_fmt, v_fmt, attn_out);
+    }
     return;
   }
   if (sparse_idx == nullptr && Q_l <= 8) {
@@ -7613,10 +8147,10 @@ int run_synthetic_kcheck(int dev) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_y); cudaFree(d_ya); cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_q8x);
   }
 
-  // 6. Ampere 16x64 TC DSA Prefill Scorer + Radix Select (R=48, kv_len=2560 -> topk=2048) vs Exact Kernel
-  {
-    constexpr int R_d = 48, max_ctx = 2560, topk = 2048, idx_H = 4, idx_D = 128;
-    uint32_t rng = 0x778899AAu;
+  // 6. Ampere 16x64 TC DSA Prefill Scorer + Radix Select (idx_H=4 Nano & idx_H=8 Flash, R=48, kv_len=2560 -> topk=2048)
+  for (int idx_H : {4, 8}) {
+    constexpr int R_d = 48, max_ctx = 2560, topk = 2048, idx_D = 128;
+    uint32_t rng = 0x778899AAu ^ static_cast<uint32_t>(idx_H * 31);
     std::vector<float> h_q(R_d * idx_H * idx_D), h_w(R_d * idx_H);
     std::vector<__half> h_k(max_ctx * idx_D);
     // Use exact FP16-representable values for Q and K so TC MMA matches FP32 reference without FP16 rounding jitter!
@@ -7663,14 +8197,15 @@ int run_synthetic_kcheck(int dev) {
       for (int i = 0; i < topk; ++i) if (a[i] != b[i]) ++diff;
       if (diff > 2) ++mismatch_rows;  // allow tiny ULP boundary tie tolerance at 1e-6
     }
-    check_report("DSA 16x64 TC prefill vs exact", mismatch_rows == 0, static_cast<double>(mismatch_rows), 0.0);
+    check_report(idx_H == 8 ? "DSA 16x64 TC prefill (idx_H=8) vs exact" : "DSA 16x64 TC prefill (idx_H=4) vs exact",
+                 mismatch_rows == 0, static_cast<double>(mismatch_rows), 0.0);
 
     cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
     cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_out_tc); cudaFree(d_out_ref);
   }
 
-  // 7. Fused WideRes Write + [Dual]Read + RMSNorm (D=3072 fast path & D=1024 generic path)
-  for (int D_wr : {3072, 1024}) {
+  // 7. Fused WideRes Write + [Dual]Read + RMSNorm (D=3072 Nano, D=5632 Flash, D=1024 generic)
+  for (int D_wr : {3072, 5632, 1024}) {
     constexpr int R_wr = 5;
     uint32_t rng = 0x31415926u + static_cast<uint32_t>(D_wr);
     std::vector<float> h_st(R_wr * 3 * D_wr), h_u1(R_wr * D_wr), h_u2(R_wr * D_wr), h_nwa(D_wr), h_nwb(D_wr);
@@ -7714,7 +8249,10 @@ int run_synthetic_kcheck(int dev) {
     double ma = 0.0;
     for (size_t i = 0; i < a_ref.size(); ++i) ma = std::max(ma, std::fabs(static_cast<double>(a_f[i] - a_ref[i])));
     for (size_t i = 0; i < st_ref.size(); ++i) ma = std::max(ma, std::fabs(static_cast<double>(st_f[i] - st_ref[i])));
-    check_report(D_wr == 3072 ? "Fused WideRes Write+Read (D=3072)" : "Fused WideRes Write+Read (D=1024)", ma < 1e-5, ma, 0.0);
+    const char* wr_lbl1 = (D_wr == 3072) ? "Fused WideRes Write+Read (D=3072)"
+                        : (D_wr == 5632) ? "Fused WideRes Write+Read (D=5632)"
+                                         : "Fused WideRes Write+Read (D=1024)";
+    check_report(wr_lbl1, ma < 1e-5, ma, 0.0);
 
     // Dual read
     VX_CK(cudaMemcpyAsync(d_st_ref, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice, s));
@@ -7736,8 +8274,10 @@ int run_synthetic_kcheck(int dev) {
       mab = std::max(mab, std::fabs(static_cast<double>(a_f[i] - a_ref[i])));
       mab = std::max(mab, std::fabs(static_cast<double>(b_f[i] - b_ref[i])));
     }
-    check_report(D_wr == 3072 ? "Fused WideRes Write+DualRead (D=3072)" : "Fused WideRes Write+DualRead (D=1024)",
-                 mab < 1e-5, mab, 0.0);
+    const char* wr_lbl2 = (D_wr == 3072) ? "Fused WideRes Write+DualRead (D=3072)"
+                        : (D_wr == 5632) ? "Fused WideRes Write+DualRead (D=5632)"
+                                         : "Fused WideRes Write+DualRead (D=1024)";
+    check_report(wr_lbl2, mab < 1e-5, mab, 0.0);
 
     cudaFree(d_st_ref); cudaFree(d_st_f); cudaFree(d_u1); cudaFree(d_u2); cudaFree(d_nwa); cudaFree(d_nwb);
     cudaFree(d_oa_ref); cudaFree(d_ob_ref); cudaFree(d_oa_f); cudaFree(d_ob_f);
@@ -7939,9 +8479,9 @@ int run_synthetic_kcheck(int dev) {
     cudaFree(d_sids); cudaFree(d_pids); cudaFree(d_sidx);
   }
 
-  // 10. Native FP16 Tensor Core MQA Prefill (Q_l=16 and odd 3-GPU Q_l=5, T=135, topk=70 crossing kTile=64,
+  // 10. Native FP16 Tensor Core MQA Prefill (Flash Q_l=32, odd Q_l=24, Q_l=16, and 3-GPU Q_l=5, T=135, topk=70,
   //     dense & sparse vs F32)
-  for (int Q_tc : {16, 5}) {
+  for (int Q_tc : {32, 24, 16, 5}) {
     constexpr int T_tc = 135, D_kv = 256, topk_tc = 70;
     uint32_t rng = 0x51A7F00Du ^ static_cast<uint32_t>(Q_tc * 97);
     std::vector<float> h_k(T_tc * D_kv), h_v(T_tc * D_kv), h_q(T_tc * Q_tc * D_kv);

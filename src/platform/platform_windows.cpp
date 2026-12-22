@@ -97,6 +97,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     data_ = o.data_;
     size_ = o.size_;
     prefetch_claimed_ = o.prefetch_claimed_;
+    prefetch_cancel_ = std::move(o.prefetch_cancel_);
     handle_ = o.handle_;
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);

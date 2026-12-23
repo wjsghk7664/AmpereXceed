@@ -150,6 +150,8 @@ struct HttpServer::Impl {
   bool swapping = false;
   std::string pending_model;
   std::string last_known_model_id;
+  ModelMeta last_known_model_meta;
+  bool has_last_known_meta = false;
   std::vector<HttpModelEntry> catalog;
   HttpServer::SwapFn swap_fn;
   HttpServer::UnloadFn unload_fn;
@@ -161,7 +163,11 @@ struct HttpServer::Impl {
   std::ofstream log;
 
   Impl(Api* a, const HttpConfig& cfg) : active_api(a), cancel_api(a), c(cfg) {
-    if (a) last_known_model_id = a->model_id();
+    if (a) {
+      last_known_model_id = a->model_id();
+      last_known_model_meta = a->model_meta();
+      has_last_known_meta = true;
+    }
     svr.set_tcp_nodelay(true);
   }
 
@@ -711,6 +717,8 @@ struct HttpServer::Impl {
           active_api = next_api;
           cancel_api = next_api;
           last_known_model_id = next_api->model_id();
+          last_known_model_meta = next_api->model_meta();
+          has_last_known_meta = true;
           loading = false;
           pending_model.clear();
         }
@@ -1206,10 +1214,16 @@ struct HttpServer::Impl {
       }
       std::vector<HttpModelEntry> cat_copy;
       std::string known_id;
+      ModelMeta known_meta;
+      bool has_known_meta = false;
+      bool is_loading = false;
       {
         std::lock_guard lk(state_mu);
         cat_copy = catalog;
         known_id = last_known_model_id;
+        known_meta = last_known_model_meta;
+        has_known_meta = has_last_known_meta;
+        is_loading = loading;
       }
       if (!cat_copy.empty()) {
         for (const auto& entry : cat_copy) {
@@ -1223,10 +1237,24 @@ struct HttpServer::Impl {
           return;
         }
       } else if (has_explicit_req_m) {
-        if (lease || (!known_id.empty() && !matches_tag(known_id))) {
+        if (lease) {
           reply(res, model_not_found_reply(req_m));
           return;
         }
+        if (!known_id.empty()) {
+          if (matches_tag(known_id)) {
+            if (has_known_meta && !is_loading) {
+              reply(res, ollama_show(known_id, known_meta));
+              return;
+            }
+          } else {
+            reply(res, model_not_found_reply(req_m));
+            return;
+          }
+        }
+      } else if (!lease && !known_id.empty() && has_known_meta && !is_loading) {
+        reply(res, ollama_show(known_id, known_meta));
+        return;
       }
       reply(res, lease ? ollama_show(lease.api->model_id(), lease.api->model_meta()) : HttpReply{503, "application/json", "{}"});
     });
@@ -1402,6 +1430,8 @@ bool HttpServer::load_initial_api(std::string pending_model,
       impl_->active_api = api;
       impl_->cancel_api = api;
       impl_->last_known_model_id = api->model_id();
+      impl_->last_known_model_meta = api->model_meta();
+      impl_->has_last_known_meta = true;
     }
     return true;
   } catch (const std::exception& e) {
@@ -1421,6 +1451,8 @@ void HttpServer::publish_api(Api* api) {
       impl_->active_api = api;
       impl_->cancel_api = api;
       impl_->last_known_model_id = api->model_id();
+      impl_->last_known_model_meta = api->model_meta();
+      impl_->has_last_known_meta = true;
       impl_->loading = false;
       impl_->pending_model.clear();
     }

@@ -359,7 +359,7 @@ function commitTurnToLiveChat(turn, snapshotMsg){
   });
   if (turn.replaceMsgId){
     const idx = liveChat.messages.findIndex(m => m.id === turn.replaceMsgId);
-    if (idx < 0) return null;
+    if (idx < 0 || idx !== liveChat.messages.length - 1) return null;
     liveChat.messages[idx] = finalMsg;
   } else {
     liveChat.messages.push(finalMsg);
@@ -385,7 +385,7 @@ let chats = readStoredChats().filter(c => !deletedChats[c.id]);
 if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingState = null;  // { chatId, index }
+let editingState = null;  // { chatId, msgId, baseRev, displayIdx }
 let activeTurn = null;    // { chatId, msgId, parentUserMsgId, replaceMsgId, baseRev, draft, dropped, wrap, bodyEl, thinkDetails, thinkBody, thinkSum }
 let sendingTurn = false;
 let abortCtrl = null;
@@ -412,8 +412,8 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, idx){
-  editingState = { chatId, index: idx };
+function showEditMode(chatId, msgId, baseRev, idx){
+  editingState = { chatId, msgId, baseRev, displayIdx: idx };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -440,7 +440,7 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.index);
+  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx);
   renderChat();
 }
 
@@ -617,10 +617,11 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingTurn) return;
+      const ac = activeChat();
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      showEditMode(activeChat().id, idx);
+      showEditMode(ac.id, msg.id, ac.rev, idx);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -920,7 +921,7 @@ async function ensureModelLoaded(modelId, signal){
   let turnError = null;
   let aborted = false;
   let sawDone = false;
-  let sawFinishReason = false;
+  let finishReason = "";
 
   activeTurn = turn;
   const turnAbortCtrl = new AbortController();
@@ -992,7 +993,7 @@ async function ensureModelLoaded(modelId, signal){
           }
           if (ev.choices && ev.choices.length){
             if (typeof ev.choices[0].finish_reason === "string" && ev.choices[0].finish_reason.length > 0){
-              sawFinishReason = true;
+              finishReason = ev.choices[0].finish_reason;
             }
             const delta = ev.choices[0].delta || {};
             if (delta.reasoning_content){
@@ -1045,11 +1046,15 @@ async function ensureModelLoaded(modelId, signal){
     activeTurn = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
+    const hasFinalTextOrTool = Boolean((draftMsg.text && draftMsg.text.trim().length > 0) || draftMsg.tool_calls.length > 0);
+    const hasReasoning = Boolean(draftMsg.reasoning && draftMsg.reasoning.trim().length > 0);
     const hasPayload = Boolean(draftMsg.text || draftMsg.reasoning || draftMsg.tool_calls.length);
     if (turnError) showErrorBanner("Error: " + turnError);
-    // P1-7 + BX P0-5 + CX-R4 P0-1 + R2-P0-2: Never persist empty assistant messages; on Regenerate ONLY replace old
-    // answer when !turnError && !aborted && sawDone && sawFinishReason && hasPayload; serialize commit under Web Locks!
-    const regenComplete = !turnError && !aborted && sawDone && sawFinishReason && hasPayload;
+    // R3-P0-3 + CX-R4 P0-1 + BX P0-5 + P1-7: Never persist empty assistant messages; on Regenerate ONLY replace old
+    // answer when !turnError && !aborted && sawDone && validFinish && (hasFinalTextOrTool || (finishReason !== "length" && hasReasoning)).
+    const validFinish = Boolean(finishReason) && finishReason !== "cancelled" && finishReason !== "error";
+    const regenContentOk = hasFinalTextOrTool || (finishReason !== "length" && hasReasoning);
+    const regenComplete = !turnError && !aborted && sawDone && validFinish && regenContentOk;
     const shouldCommit = !turn.dropped && (turn.replaceMsgId ? regenComplete : hasPayload);
     await withChatStoreLock(() => {
       refreshChatsFromStorage();
@@ -1069,25 +1074,45 @@ async function ensureModelLoaded(modelId, signal){
 async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   if (sendingTurn) return;
-  const text = promptEl.value.trim();
+  const rawPrompt = promptEl.value;
+  const text = rawPrompt.trim();
   if (!text && !pendingImages.length) return;
   sendingTurn = true;
   clearErrorBanner();
-  const targetChatId = activeChatId;
-  const editSnap = editingState ? { chatId: editingState.chatId, index: editingState.index } : null;
+  // R3-P0-2: Capture strict targetChatId and { chatId, msgId, baseRev } BEFORE awaiting lock;
+  // NEVER fall back to `|| activeChat()` and preserve the user's draft if deleted/changed in another tab!
+  const targetChatId = editingState ? editingState.chatId : activeChatId;
+  const editSnap = editingState
+    ? { chatId: editingState.chatId, msgId: editingState.msgId, baseRev: editingState.baseRev }
+    : null;
   const imgs = pendingImages.slice();
-  clearEditMode(false);
-  promptEl.value = "";
-  promptEl.style.height = "auto";
-  pendingImages = [];
-  renderImageStrip();
   let turnInit = null;
+  let conflictMsg = null;
   try {
     await withChatStoreLock(() => {
       refreshChatsFromStorage();
-      const c = chats.find(x => x.id === targetChatId) || activeChat();
-      if (editSnap && editSnap.chatId === c.id && editSnap.index >= 0 && editSnap.index < c.messages.length){
-        c.messages = c.messages.slice(0, editSnap.index);
+      if (isChatDeleted(targetChatId)){
+        conflictMsg = lang === "ko"
+          ? "대상 대화가 다른 탭에서 삭제되어 전송을 중단했습니다 — 입력 초안을 유지했습니다."
+          : "Target chat was deleted in another tab — send aborted and draft preserved.";
+        return;
+      }
+      const c = chats.find(x => x.id === targetChatId);
+      if (!c){
+        conflictMsg = lang === "ko"
+          ? "대상 대화를 찾을 수 없어 전송을 중단했습니다 — 입력 초안을 유지했습니다."
+          : "Target chat is no longer available — send aborted and draft preserved.";
+        return;
+      }
+      if (editSnap){
+        const editIdx = c.messages.findIndex(m => m.id === editSnap.msgId && m.role === "user");
+        if (c.rev !== editSnap.baseRev || editIdx < 0){
+          conflictMsg = lang === "ko"
+            ? "이 대화가 다른 탭에서 변경되어 편집 적용을 중단했습니다 — 입력 초안을 유지했습니다."
+            : "Chat changed in another tab — edit aborted and draft preserved.";
+          return;
+        }
+        c.messages = c.messages.slice(0, editIdx);
       }
       if (!c.title) c.title = (text || "Image chat").slice(0, 34);
       const userMsg = { id: makeMsgId(), role: "user", text, images: imgs };
@@ -1100,6 +1125,14 @@ async function sendOrStop(){
   } finally {
     sendingTurn = false;
   }
+  if (conflictMsg){
+    clearEditMode(false);
+    promptEl.value = rawPrompt;
+    showErrorBanner(conflictMsg);
+    renderSidebar(); renderChat();
+    return;
+  }
+  clearEditMode(true);
   renderSidebar(); renderChat();
   if (turnInit) await runAssistantTurn(turnInit);
 }

@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
@@ -6722,7 +6723,8 @@ void test_v040_usability_suite() {
                 r_ui->body.find("isTurnStillValid") != std::string::npos &&
                 r_ui->body.find("commitTurnToLiveChat") != std::string::npos &&
                 r_ui->body.find("replaceMsgId") != std::string::npos &&
-                r_ui->body.find("sawDone && sawFinishReason") != std::string::npos &&
+                r_ui->body.find("validFinish && regenContentOk") != std::string::npos &&
+                r_ui->body.find("editSnap.baseRev") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
                 r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
                 r_ui->body.find("isChatDeleted") != std::string::npos &&
@@ -8173,6 +8175,20 @@ void test_v040_usability_suite() {
                 fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec),
             "R2-P0-1: rm cache/m resolves disambiguated final ID and removes ONLY cache/m.gguf");
 
+      // R3-P0-1: Reversed deletion order — AFTER deleting `cache/m` (so `org/m.gguf` display ID flips from `org/m` to `m`),
+      // a subsequent `rm org/m` MUST STILL refuse as a protected external `<root_label>/<intrinsic_id>` instead of falling
+      // through to the cache split alias `org/m`!
+      check(!vx::serve::remove_cached_serve_model("org/m", r2_rm_id, r2_rm_err, r2cache, {r2org}) &&
+                fs::exists(r2org / "m.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec),
+            "R3-P0-1: after deleting cache/m, rm org/m STILL refuses external root_label/id and preserves cache split shards");
+      check(vx::serve::remove_cached_serve_model("org/m-00001-of-00002", r2_rm_id, r2_rm_err, r2cache, {r2org}) &&
+                !fs::exists(r2cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                !fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec) &&
+                fs::exists(r2org / "m.gguf", r2_ec),
+            "R3-P0-1: exact listed cache ID org/m-00001-of-00002 still deletes split shards cleanly without touching external org/m.gguf");
+
       // 8b. R2-P1-1: ModelFiles::open() supports 4-6 digit case-insensitive split GGUF files
       auto write_mini_gguf_shard = [](const fs::path& p, const std::string& tname) {
         std::vector<uint8_t> buf;
@@ -8246,6 +8262,46 @@ void test_v040_usability_suite() {
       const auto g4_b_off = vx::serve::discover_serve_bundle(g4_dir / "gemma4-26b-a4b.gguf", /*no_drafter=*/true, /*no_vision=*/false);
       check(g4_b_off.dflash_dir.empty(),
             "R2-P1-4: discover_serve_bundle suppresses dflash_dir when no_drafter=true");
+
+      // R3-P1-5: Gemma 4 drafter precedence honors VX_DRAFTER=off BEFORE VX_G4_DFLASH/VX_DFLASH_MODEL/VX_DFLASH2_MODEL
+      // while still letting explicit CLI --drafter override env and auto-dflash-dir set drafter_is_auto=true.
+      {
+        auto make_env = [](std::map<std::string, std::string> m) {
+          return [m = std::move(m)](const char* k) -> std::optional<std::string> {
+            auto it = m.find(k);
+            if (it == m.end()) return std::nullopt;
+            return it->second;
+          };
+        };
+        std::string dr_path;
+        bool dr_auto = true;
+        std::map<std::string, std::string> opts_auto = {{"auto-dflash-dir", "/tmp/g4-dflash"}};
+        vx::gemma4::resolve_gemma4_drafter_opt(
+            opts_auto,
+            make_env({{"VX_DFLASH2_MODEL", "./models/qwen4-dflash2-b16"}, {"VX_DRAFTER", "off"}}),
+            dr_path, dr_auto);
+        check(dr_path == "none" && !dr_auto,
+              "R3-P1-5: VX_DRAFTER=off disables Gemma 4 drafter even when VX_DFLASH2_MODEL and auto-dflash-dir are set");
+
+        vx::gemma4::resolve_gemma4_drafter_opt(
+            opts_auto,
+            make_env({{"VX_G4_DFLASH", "./g4-df"}, {"VX_DRAFTER", "0"}}),
+            dr_path, dr_auto);
+        check(dr_path == "none" && !dr_auto,
+              "R3-P1-5: VX_DRAFTER=0 disables Gemma 4 drafter even when VX_G4_DFLASH is set");
+
+        vx::gemma4::resolve_gemma4_drafter_opt(opts_auto, make_env({}), dr_path, dr_auto);
+        check(dr_path == "/tmp/g4-dflash" && dr_auto,
+              "R3-P1-5: auto-dflash-dir sets drafter_path with drafter_is_auto=true when no explicit CLI/env set");
+
+        std::map<std::string, std::string> opts_cli = {{"drafter", "/explicit/g4.gguf"}, {"auto-dflash-dir", "/tmp/g4-dflash"}};
+        vx::gemma4::resolve_gemma4_drafter_opt(
+            opts_cli,
+            make_env({{"VX_DRAFTER", "off"}}),
+            dr_path, dr_auto);
+        check(dr_path == "/explicit/g4.gguf" && !dr_auto,
+              "R3-P1-5: explicit CLI --drafter overrides VX_DRAFTER=off with drafter_is_auto=false");
+      }
 
       // 8d. R2-P1-6: Multi-line TOML arrays with comments, trailing comma, and '#' inside quotes
       {
@@ -8346,9 +8402,20 @@ void test_v040_usability_suite() {
         check(r_oa_bad && r_oa_bad->status == 404 && json::parse(r_oa_bad->body)["error"]["code"] == "model_not_found",
               "R2-P1-3: loaded single-model /v1/chat/completions unknown secondary -> 404");
 
-        // Unloaded state: unknown `secondary` & OpenAI `primary:latest` return 404 WITHOUT calling swap; Ollama `primary:latest` reloads normalized `primary`!
+        // Unloaded state: /api/show returns 200 with cached ModelMeta for known single model (`primary` / `primary:latest`)
+        // while unknown `secondary` still returns 404 (Codex R3 P1-3).
         auto r_un = cli.Post("/v1/models/unload", "{}", "application/json");
         check(r_un && r_un->status == 200, "R2-P1-3: single-model unload -> 200");
+        auto r_un_sh_tag = cli.Post("/api/show", R"({"name":"primary:latest"})", "application/json");
+        check(r_un_sh_tag && r_un_sh_tag->status == 200,
+              "R3-P1-3: unloaded single-model /api/show primary:latest returns 200 with cached ModelMeta");
+        auto r_un_sh_exact = cli.Post("/api/show", R"({"name":"primary"})", "application/json");
+        check(r_un_sh_exact && r_un_sh_exact->status == 200,
+              "R3-P1-3: unloaded single-model /api/show primary returns 200 with cached ModelMeta");
+        auto r_un_sh_bad = cli.Post("/api/show", R"({"name":"secondary"})", "application/json");
+        check(r_un_sh_bad && r_un_sh_bad->status == 404 &&
+                  json::parse(r_un_sh_bad->body)["error"]["code"] == "model_not_found",
+              "R3-P1-3: unloaded single-model /api/show unknown secondary returns 404");
         const int calls_before = reload_calls.load();
         auto r_un_bad = cli.Post("/api/chat", R"({"model":"secondary","messages":[{"role":"user","content":"hi"}],"stream":false})", "application/json");
         check(r_un_bad && r_un_bad->status == 404 && reload_calls.load() == calls_before,
@@ -8363,7 +8430,8 @@ void test_v040_usability_suite() {
               "R2-P1-3: unloaded single-model /api/generate primary:latest reloads normalized 'primary' -> 200");
 
         // Unload again -> exact OpenAI `primary` reloads cleanly -> 200
-        check(cli.Post("/v1/models/unload", "{}", "application/json")->status == 200, "R2-P1-3: second unload -> 200");
+        auto r_un2 = cli.Post("/v1/models/unload", "{}", "application/json");
+        check(r_un2 && r_un2->status == 200, "R2-P1-3: second unload -> 200");
         set_ok();
         auto r_un_oa_ok = cli.Post("/v1/chat/completions", R"({"model":"primary","messages":[{"role":"user","content":"hi"}],"temperature":0})", "application/json");
         check(r_un_oa_ok && r_un_oa_ok->status == 200 && last_reload_req == "primary",

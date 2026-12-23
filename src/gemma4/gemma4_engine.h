@@ -4,11 +4,14 @@
 //
 // Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
 // can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
+#include <cctype>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/kv_mode.h"
@@ -154,6 +157,66 @@ class Gemma4Engine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Host-testable drafter precedence resolver for Gemma 4 (Codex R3 P1-5):
+// Explicit CLI (`drafter`/`dflash`) > env disable (`VX_DRAFTER=off|none|0|false|disabled`) >
+// env path (`VX_G4_DFLASH` > `VX_DFLASH_MODEL` > `VX_DFLASH2_MODEL` > `VX_DRAFTER`) >
+// bundle auto-discovery (`auto-dflash-dir` > `auto-drafter`, marked `drafter_is_auto = true`).
+inline bool is_gemma4_drafter_disable_token(std::string_view sv) {
+  std::string lo;
+  lo.reserve(sv.size());
+  for (unsigned char ch : sv) lo.push_back(static_cast<char>(std::tolower(ch)));
+  return lo == "0" || lo == "off" || lo == "none" || lo == "false" || lo == "disabled";
+}
+
+inline void resolve_gemma4_drafter_opt(
+    const std::map<std::string, std::string>& norm,
+    const std::function<std::optional<std::string>(const char*)>& env_lookup,
+    std::string& drafter_path_out,
+    bool& drafter_is_auto_out) {
+  auto has_k = [&](const char* k) { return norm.find(k) != norm.end(); };
+  auto get_k = [&](const char* k) -> std::string {
+    const auto it = norm.find(k);
+    return it == norm.end() ? std::string{} : it->second;
+  };
+  auto get_env = [&](const char* k) -> std::string {
+    if (!env_lookup) return {};
+    const auto v = env_lookup(k);
+    return (v && !v->empty()) ? *v : std::string{};
+  };
+
+  drafter_path_out.clear();
+  drafter_is_auto_out = false;
+
+  if (has_k("drafter")) {
+    drafter_path_out = get_k("drafter");
+  } else if (has_k("dflash")) {
+    drafter_path_out = get_k("dflash");
+  } else {
+    const std::string env_dr = get_env("VX_DRAFTER");
+    if (!env_dr.empty() && is_gemma4_drafter_disable_token(env_dr)) {
+      drafter_path_out = "none";
+    } else if (const std::string env_g4 = get_env("VX_G4_DFLASH"); !env_g4.empty()) {
+      drafter_path_out = env_g4;
+    } else if (const std::string env_d1 = get_env("VX_DFLASH_MODEL"); !env_d1.empty()) {
+      drafter_path_out = env_d1;
+    } else if (const std::string env_d2 = get_env("VX_DFLASH2_MODEL"); !env_d2.empty()) {
+      drafter_path_out = env_d2;
+    } else if (!env_dr.empty()) {
+      drafter_path_out = env_dr;
+    } else if (has_k("auto-dflash-dir")) {
+      drafter_path_out = get_k("auto-dflash-dir");
+      drafter_is_auto_out = true;
+    } else if (has_k("auto-drafter")) {
+      drafter_path_out = get_k("auto-drafter");
+      drafter_is_auto_out = true;
+    }
+  }
+  if (!drafter_path_out.empty() && is_gemma4_drafter_disable_token(drafter_path_out)) {
+    drafter_path_out = "none";
+    drafter_is_auto_out = false;
+  }
+}
 
 // Host-testable config parser (mirrors mistral5::parse_mistral5_config).
 Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,

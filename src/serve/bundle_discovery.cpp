@@ -697,6 +697,7 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
 
 struct ResolvedServeModelEntry {
   std::string final_id;
+  std::string root_label;
   bool is_cache = false;
   fs::path root_dir;
   DiscoveredServeBundle bundle;
@@ -743,6 +744,7 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
 
       ResolvedServeModelEntry entry;
       entry.final_id = b.model_id;
+      entry.root_label = root_label;
       entry.is_cache = is_cache;
       entry.root_dir = root;
       entry.bundle = b;
@@ -910,14 +912,34 @@ bool remove_cached_serve_model(std::string_view query,
       external_display_ids_ci.insert(to_lower_ascii(entry.final_id));
       external_display_ids_exact.insert(entry.bundle.model_id);
       external_display_ids_ci.insert(to_lower_ascii(entry.bundle.model_id));
+      // Codex R3 P0-1: Always protect `<root_label>/<intrinsic_id>` for EVERY external model
+      // regardless of whether a root-level collision currently exists, so deleting `cache/m` first
+      // NEVER causes a subsequent `vx rm org/m` to fall through to a cache split alias `org/m`!
+      if (!entry.root_label.empty() && !entry.bundle.model_id.empty()) {
+        const std::string ext_qualified = entry.root_label + "/" + entry.bundle.model_id;
+        external_display_ids_exact.insert(ext_qualified);
+        external_display_ids_ci.insert(to_lower_ascii(ext_qualified));
+        all_display_ids_exact.insert(ext_qualified);
+        all_display_ids_ci.insert(to_lower_ascii(ext_qualified));
+      }
       if (!entry.bundle.display_name.empty()) {
         external_alias_ids_exact.insert(entry.bundle.display_name);
         external_alias_ids_ci.insert(to_lower_ascii(entry.bundle.display_name));
+        if (!entry.root_label.empty()) {
+          const std::string ext_qdisp = entry.root_label + "/" + entry.bundle.display_name;
+          external_alias_ids_exact.insert(ext_qdisp);
+          external_alias_ids_ci.insert(to_lower_ascii(ext_qdisp));
+        }
       }
       const std::string estem = vx::platform::path_to_utf8(entry.bundle.model_path.stem());
       if (!estem.empty()) {
         external_alias_ids_exact.insert(estem);
         external_alias_ids_ci.insert(to_lower_ascii(estem));
+        if (!entry.root_label.empty()) {
+          const std::string ext_qstem = entry.root_label + "/" + estem;
+          external_alias_ids_exact.insert(ext_qstem);
+          external_alias_ids_ci.insert(to_lower_ascii(ext_qstem));
+        }
       }
     }
   }

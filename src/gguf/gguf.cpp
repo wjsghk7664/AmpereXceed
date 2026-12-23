@@ -387,13 +387,6 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     if (count <= 0 || idx_self < 1 || idx_self > count) {
       fail("invalid GGUF shard index {}/{} in {}", idx_self, count, name);
     }
-    auto to_lower_ascii = [](std::string_view sv) {
-      std::string out;
-      out.reserve(sv.size());
-      for (unsigned char ch : sv) out.push_back(static_cast<char>(std::tolower(ch)));
-      return out;
-    };
-    const std::string stem_low = to_lower_ascii(stem);
     const fs::path parent = path.parent_path();
     const fs::path scan_dir = parent.empty() ? fs::path(".") : parent;
     std::unordered_map<int, fs::path> on_disk;
@@ -404,7 +397,7 @@ ModelFiles ModelFiles::open(const fs::path& path) {
       const std::string ename(reinterpret_cast<const char*>(eu8.data()), eu8.size());
       std::smatch em;
       if (!std::regex_match(ename, em, split)) continue;
-      if (to_lower_ascii(em[1].str()) != stem_low) continue;
+      if (em[1].str() != stem) continue;
       const int eidx = std::stoi(em[2].str());
       const int ecnt = std::stoi(em[3].str());
       if (ecnt != count) continue;

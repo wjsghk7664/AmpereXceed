@@ -1824,8 +1824,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::unique_ptr<ServeRuntime> rt;
   Args cur_args = a_serve;
   std::string init_load_error;
+  std::atomic<bool> init_fatal_config_error{false};
   std::string initial_pending_id;
   std::string initial_reload_id;
+  std::string last_published_model_id;
+  Args last_published_args = a_serve;
   fs::path init_phys_path;
   ApiConfig serve_ac;
 
@@ -1845,6 +1848,24 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
 #endif
   };
 
+  // R3-P1-1: Shared catalog ID collision check enforced across startup pre-check, initial load, AND hot-swap!
+  auto check_model_id_catalog_collision = [&](const std::string& resolved_id,
+                                              const fs::path& phys_path,
+                                              std::string& collision_err_out) -> bool {
+    if (catalog_map.empty() || resolved_id.empty()) return false;
+    if (auto cit = catalog_map.find(resolved_id); cit != catalog_map.end()) {
+      if (!same_physical_model_path(phys_path, cit->second.model_path)) {
+        collision_err_out = std::format(
+            "model ID '{}' ({}) collides with --models-dir catalog entry ({}); pass a distinct --alias <id> or model_id",
+            resolved_id,
+            phys_path.empty() ? std::string("<mock>") : path_to_utf8(phys_path),
+            path_to_utf8(cit->second.model_path));
+        return true;
+      }
+    }
+    return false;
+  };
+
   if (has_initial_model) {
     if (a_serve.has("model")) init_phys_path = utf8_path(a_serve.get("model"));
     else if (!a_serve.pos.empty()) init_phys_path = utf8_path(a_serve.pos[0]);
@@ -1856,6 +1877,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         if (same_physical_model_path(init_phys_path, cb.model_path)) {
           a_serve.opt["model-id"] = cid;
           cur_args.opt["model-id"] = cid;
+          last_published_args.opt["model-id"] = cid;
           break;
         }
       }
@@ -1867,16 +1889,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                                                         : (explicit_mock ? std::string("mock") : std::string("model")));
     initial_reload_id = initial_pending_id;
 
-    // R2-P1-2: Fail loudly at startup if the initial model's effective ID collides with a DIFFERENT file in --models-dir!
-    if (!catalog_map.empty() && !initial_pending_id.empty()) {
-      if (auto cit = catalog_map.find(initial_pending_id); cit != catalog_map.end()) {
-        if (!same_physical_model_path(init_phys_path, cit->second.model_path)) {
-          fail("vx serve: initial model ID '{}' ({}) collides with --models-dir catalog entry ({}); "
-               "pass a distinct --alias <id>",
-               initial_pending_id,
-               init_phys_path.empty() ? std::string("<mock>") : path_to_utf8(init_phys_path),
-               path_to_utf8(cit->second.model_path));
-        }
+    // R2-P1-2 / R3-P1-1: Fail loudly at startup if the initial model's effective ID collides with a DIFFERENT file in --models-dir!
+    {
+      std::string col_err;
+      if (check_model_id_catalog_collision(initial_pending_id, init_phys_path, col_err)) {
+        fail("{}", col_err);
       }
     }
 
@@ -1947,7 +1964,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     };
     bool matched_initial_reload = false;
     bool need_fresh_discovery = false;
-    if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
+    if (!last_published_model_id.empty() && new_model == last_published_model_id) {
+      // R3-P1-2: Reload the last successfully published model (including after `--model-id secondary` swap + unload!)
+      next_a = last_published_args;
+      matched_initial_reload = true;
+    } else if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
       // Reload initial model (works for both single-model unload->load AND Router Mode A(--alias primary)->B->primary!)
       next_a = a_serve;
       matched_initial_reload = true;
@@ -2148,7 +2169,25 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
       }
-      (void)api_config(next_a, &next_rt->m, nullptr);
+      const ApiConfig cand_ac = api_config(next_a, &next_rt->m, nullptr);
+      {
+        fs::path cand_phys_path;
+        if (next_rt->m.mf) {
+          if (next_rt->m.mf->is_fitq() && next_rt->m.mf->fitq()) {
+            cand_phys_path = next_rt->m.mf->fitq()->path();
+          } else if (!next_rt->m.mf->shards().empty()) {
+            cand_phys_path = next_rt->m.mf->shards().front().path;
+          }
+        } else if (next_a.has("model")) {
+          cand_phys_path = utf8_path(next_a.get("model"));
+        } else if (!next_a.pos.empty()) {
+          cand_phys_path = utf8_path(next_a.pos[0]);
+        }
+        std::string col_err;
+        if (check_model_id_catalog_collision(cand_ac.model_id, cand_phys_path, col_err)) {
+          fail("{}", col_err);
+        }
+      }
       if (want_gpu && next_rt->m.mb) {
         const auto& hp = next_rt->m.mb->hp;
         const std::string explicit_mm = next_a.has("mmproj") ? next_a.get("mmproj") : std::string{};
@@ -2215,6 +2254,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     try {
       rt = build_runtime(next_a, std::move(next_rt), /*model_loaded=*/true);
       cur_args = std::move(next_a);
+      last_published_model_id = rt->api->model_id();
+      last_published_args = cur_args;
       publish(rt->api.get());
     } catch (const std::exception& swap_ex) {
       next_rt.reset();
@@ -2354,15 +2395,19 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               }
             }
             const std::string actual_id = rt->api->model_id();
-            if (!catalog_map.empty() && !actual_id.empty()) {
-              if (auto cit = catalog_map.find(actual_id);
-                  cit != catalog_map.end() && !same_physical_model_path(init_phys_path, cit->second.model_path)) {
-                fail("initial model resolved ID '{}' collides with --models-dir catalog entry '{}'; pass a distinct --alias <id>",
-                     actual_id, path_to_utf8(cit->second.model_path));
+            {
+              std::string col_err;
+              if (check_model_id_catalog_collision(actual_id, init_phys_path, col_err)) {
+                init_fatal_config_error.store(true, std::memory_order_release);
+                if (rt && rt->sched) rt->sched->stop();
+                rt.reset();
+                fail("{}", col_err);
               }
             }
             const std::string prev_pending = initial_reload_id;
             initial_reload_id = actual_id;
+            last_published_model_id = actual_id;
+            last_published_args = cur_args;
             if (!http_catalog.empty() && !initial_reload_id.empty()) {
               HttpModelEntry init_entry;
               init_entry.id = initial_reload_id;
@@ -2375,7 +2420,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           },
           init_load_error);
       if (!ok) {
-        if (http_catalog.empty()) {
+        if (http_catalog.empty() || init_fatal_config_error.load(std::memory_order_acquire)) {
           g_stop.store(true, std::memory_order_release);
         } else {
           std::fprintf(stderr, "router: initial load of '%s' failed: %s (server stays ready for other catalog models)\n",

@@ -727,19 +727,23 @@ struct Gemma4Engine::Impl {
 
     // Discover optional DFlash B=16 drafter before allocating expert VRAM so we budget its VRAM cleanly.
     std::string df_path = cfg.drafter_path;
-    auto is_off = [](std::string_view s) {
-      return s == "none" || s == "off" || s == "0" || s == "false";
-    };
+    auto is_off = [](std::string_view s) { return is_gemma4_drafter_disable_token(s); };
     if (df_path.empty() && cfg.draft_depth > 0) {
-      for (const char* env_k : {"VX_G4_DFLASH", "VX_DFLASH_MODEL", "VX_DFLASH2_MODEL"}) {
-        if (const auto ev = platform::env_utf8(env_k); ev && !ev->empty() && !is_off(*ev)) {
-          df_path = *ev;
-          break;
+      const auto env_dr = platform::env_utf8("VX_DRAFTER");
+      if (env_dr && !env_dr->empty() && is_off(*env_dr)) {
+        df_path = "none";
+      } else {
+        for (const char* env_k : {"VX_G4_DFLASH", "VX_DFLASH_MODEL", "VX_DFLASH2_MODEL"}) {
+          if (const auto ev = platform::env_utf8(env_k); ev && !ev->empty()) {
+            df_path = is_off(*ev) ? std::string("none") : *ev;
+            break;
+          }
         }
       }
     }
+    const bool strict_drafter = !cfg.drafter_path.empty() && !cfg.drafter_is_auto;
+    tap_layer_to_idx.assign(static_cast<size_t>(hp.n_layer), -1);
     if (!df_path.empty() && !is_off(df_path) && cfg.draft_depth > 0) {
-      const bool strict_drafter = !cfg.drafter_path.empty() && !cfg.drafter_is_auto;
       std::error_code ec;
       const auto p = platform::utf8_path(df_path);
       try {
@@ -747,6 +751,11 @@ struct Gemma4Engine::Impl {
           const DFlashSpec sp = parse_dflash_safetensors_spec(p);
           if (sp.n_embd == hp.n_embd) {
             dflash_sf_dir = p;
+            n_taps = static_cast<int>(sp.target_layer_ids.size());
+            for (int i = 0; i < n_taps; ++i) {
+              const int lid = sp.target_layer_ids[static_cast<size_t>(i)];
+              if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
+            }
           } else if (strict_drafter) {
             vx::fail("gemma4: DFlash SafeTensors drafter '{}' hidden_size {} != model n_embd {}",
                      df_path, sp.n_embd, hp.n_embd);
@@ -758,6 +767,13 @@ struct Gemma4Engine::Impl {
             const int df_emb = emb_kv ? static_cast<int>(emb_kv->as_int()) : 0;
             if (df_emb == hp.n_embd) {
               dflash_mf = std::move(cand);
+              if (const auto* tids = dflash_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+                n_taps = static_cast<int>(tids->ints.size());
+                for (int i = 0; i < n_taps; ++i) {
+                  const int lid = static_cast<int>(tids->ints[static_cast<size_t>(i)]);
+                  if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
+                }
+              }
             } else if (strict_drafter) {
               vx::fail("gemma4: DFlash drafter '{}' embedding_length {} != model n_embd {}",
                        df_path, df_emb, hp.n_embd);
@@ -772,24 +788,10 @@ struct Gemma4Engine::Impl {
         if (strict_drafter) throw;
         std::fprintf(stderr, "gemma4: skipping incompatible auto-discovered drafter '%s': %s\n",
                      df_path.c_str(), e.what());
-      }
-    }
-
-    tap_layer_to_idx.assign(static_cast<size_t>(hp.n_layer), -1);
-    if (dflash_mf) {
-      if (const auto* tids = dflash_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-        n_taps = static_cast<int>(tids->ints.size());
-        for (int i = 0; i < n_taps; ++i) {
-          const int lid = static_cast<int>(tids->ints[static_cast<size_t>(i)]);
-          if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
-        }
-      }
-    } else if (!dflash_sf_dir.empty()) {
-      const DFlashSpec sp = parse_dflash_safetensors_spec(dflash_sf_dir);
-      n_taps = static_cast<int>(sp.target_layer_ids.size());
-      for (int i = 0; i < n_taps; ++i) {
-        const int lid = sp.target_layer_ids[static_cast<size_t>(i)];
-        if (lid >= 0 && lid < hp.n_layer) tap_layer_to_idx[static_cast<size_t>(lid)] = i;
+        dflash_mf.reset();
+        dflash_sf_dir.clear();
+        n_taps = 0;
+        std::fill(tap_layer_to_idx.begin(), tap_layer_to_idx.end(), -1);
       }
     }
 
@@ -1269,10 +1271,29 @@ struct Gemma4Engine::Impl {
             G4_CK(cudaMemcpyAsync(d_logits_out, h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice, s));
           }
         };
-        if (dflash_mf) {
-          dflash = std::make_unique<Gemma4DFlash>(*dflash_mf, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
-        } else {
-          dflash = std::make_unique<Gemma4DFlash>(dflash_sf_dir, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+        // Codex R3 P1-4: Wrap full Gemma4DFlash construction (incl. open_safetensors() / weight validation)
+        // inside the same non-fatal `drafter_is_auto` guard so corrupt/partial auto-discovered drafters never block serving!
+        try {
+          if (dflash_mf) {
+            dflash = std::make_unique<Gemma4DFlash>(*dflash_mf, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+          } else {
+            dflash = std::make_unique<Gemma4DFlash>(dflash_sf_dir, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
+          }
+        } catch (const std::exception& e) {
+          if (strict_drafter) throw;
+          std::fprintf(stderr, "gemma4: skipping auto-discovered drafter '%s' after initialization failure: %s\n",
+                       df_path.c_str(), e.what());
+          dflash.reset();
+          dflash_mf.reset();
+          dflash_sf_dir.clear();
+          n_taps = 0;
+          std::fill(tap_layer_to_idx.begin(), tap_layer_to_idx.end(), -1);
+          if (rc.d_taps_bf16) {
+            (void)cudaSetDevice(rc.dev);
+            (void)cudaFree(rc.d_taps_bf16);
+            rc.d_taps_bf16 = nullptr;
+          }
+          (void)cudaGetLastError();
         }
       }
 

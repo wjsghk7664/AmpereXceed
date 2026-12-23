@@ -329,7 +329,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `1` / `128` | Async multi-wave H2D fill for lent S4 workspace (`0`=full sync; wave cap `[64, 4096]` MiB). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` / `1` | Parallel NUMA shard prefetching and weight upload (`0`=disable). |
 | **`VX_HDD_SEQ_LOAD`** | `1` | Layer-wise sequential `gate`/`up`/`down` copy under `--load-threads 1` HDD loads (`0`=off). |
-| **`VX_CPU_ISA`** | `auto` (`avx2`) | Host CPU expert ISA (`avx2`, `scalar`, or opt-in `avxvnni`, `avx512vnni`, `avx512`). |
+| **`VX_CPU_ISA`** | `auto` | Host CPU expert ISA (`avx2`, `scalar`, `avxvnni`, `avx512vnni`, `avx512`; `auto` selects `avx512vnni`/`avxvnni`/`avx2` on Mistral 5 FITQ 1.0 CPU hybrid, `avx2` on legacy S3). |
 | **`VX_FITQ_CPU_I8`** | `0` | Opt-in AVX2 INT8 CPU FITQ lane (`0`=exact FP32; off in strict modes or `cpu_act=f32`). |
 
 - **Dynamic Planner Opt-Out Scopes**:

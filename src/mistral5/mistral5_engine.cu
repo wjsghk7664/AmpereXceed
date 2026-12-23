@@ -1046,6 +1046,7 @@ struct RankCtx {
   bool can_map_host = false;
   bool mapped_handoff_ok = false;
   bool mapped_z_handoff_ok = false;
+  bool z_d2h_pending = false;
   int32_t* d_top_ids_mapped = nullptr;
   float* d_top_w_mapped = nullptr;
   uint32_t* h_router_flag = nullptr;
@@ -2446,6 +2447,7 @@ struct Mistral5Engine::Impl {
     Rk.can_map_host = false;
     Rk.mapped_handoff_ok = false;
     Rk.mapped_z_handoff_ok = false;
+    Rk.z_d2h_pending = false;
     for (int os = 0; os < RankCtx::kOrderedMetaSlots; ++os) {
       if (Rk.h_exp_all_cell_row[os]) { cudaFreeHost(Rk.h_exp_all_cell_row[os]); Rk.h_exp_all_cell_row[os] = nullptr; }
       if (Rk.h_exp_cell_order[os]) { cudaFreeHost(Rk.h_exp_cell_order[os]); Rk.h_exp_cell_order[os] = nullptr; }
@@ -5543,6 +5545,65 @@ struct Mistral5Engine::Impl {
     return false;
   }
 
+  // Shared router + z_a8 handoff helpers (single source of truth for prelaunch_shortcut_moe & run_latent_moe).
+  // Enforces strict cross-stream ordering whenever switching from copy_stream D2H -> stream mapped publish!
+  void publish_router_handoff(RankCtx& R0, int R, bool& out_mapped, uint32_t& out_seq) {
+    if (R <= kMaxVerifyChain && R0.mapped_handoff_ok) {
+      kern::launch_m5_publish_router_mapped(
+          R0.d_top_ids, R0.d_top_w, R0.d_top_ids_mapped, R0.d_top_w_mapped,
+          R0.d_router_seq, R0.d_router_flag, R * K_top, R0.stream);
+      out_mapped = true;
+      out_seq = ++R0.router_seq_expected;
+    } else {
+      VX_CK(cudaMemcpyAsync(R0.h_top_ids, R0.d_top_ids, static_cast<size_t>(R) * K_top * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, R0.stream));
+      VX_CK(cudaMemcpyAsync(R0.h_top_w, R0.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
+                            cudaMemcpyDeviceToHost, R0.stream));
+      VX_CK(cudaEventRecord(R0.router_done, R0.stream));
+      out_mapped = false;
+      out_seq = 0u;
+    }
+  }
+
+  void publish_z_a8_handoff(RankCtx& Rk, int r, int R, bool use_hyb, bool early_t0_ok, bool record_z_rot_if_not_mapped,
+                            uint8_t& out_mapped, uint32_t& out_seq, uint8_t& out_t0) {
+    const bool use_z_mapped = use_hyb && (R <= kMaxVerifyChain) && Rk.mapped_z_handoff_ok;
+    if (use_z_mapped) {
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
+      }
+      kern::launch_m5_publish_z_a8_mapped(
+          Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
+          Rk.d_cpu_z_i8_mapped, Rk.d_cpu_z_scale_mapped, Rk.d_cpu_z_sum_mapped,
+          Rk.d_z_seq, Rk.d_z_flag, R, D_lat, Rk.stream);
+      out_mapped = 1u;
+      out_seq = ++Rk.z_seq_expected;
+      if (record_z_rot_if_not_mapped && r > 0) VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
+      if (early_t0_ok && !Rk.moe_timing_pending) {
+        VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
+        out_t0 = 1u;
+      }
+    } else {
+      if (record_z_rot_if_not_mapped || use_hyb) VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
+      if (use_hyb) {
+        if (early_t0_ok && !Rk.moe_timing_pending) {
+          VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
+          out_t0 = 1u;
+        }
+        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_i8, Rk.d_fitq1_z_i8, static_cast<size_t>(R) * static_cast<size_t>(D_lat),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_scale, Rk.d_fitq1_z_scale, static_cast<size_t>(R) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum, Rk.d_fitq1_z_sum, static_cast<size_t>(R) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+        Rk.z_d2h_pending = true;
+      }
+    }
+  }
+
   void prelaunch_shortcut_moe(int R, int layer_idx, ScPrelaunchState& out) {
     out.active = true;
     out.router_mapped = false;
@@ -5561,19 +5622,7 @@ struct Mistral5Engine::Impl {
       kern::launch_m5_router_topk(R0.d_router_logits, m0.exp_bias, R, layer_E, K_top,
                                   bias_in_logits, weights_norm, routed_scale,
                                   R0.d_top_ids, R0.d_top_w, R0.stream);
-      if (R <= kMaxVerifyChain && R0.mapped_handoff_ok) {
-        kern::launch_m5_publish_router_mapped(
-            R0.d_top_ids, R0.d_top_w, R0.d_top_ids_mapped, R0.d_top_w_mapped,
-            R0.d_router_seq, R0.d_router_flag, R * K_top, R0.stream);
-        out.router_mapped = true;
-        out.router_seq = ++R0.router_seq_expected;
-      } else {
-        VX_CK(cudaMemcpyAsync(R0.h_top_ids, R0.d_top_ids, static_cast<size_t>(R) * K_top * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, R0.stream));
-        VX_CK(cudaMemcpyAsync(R0.h_top_w, R0.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
-                              cudaMemcpyDeviceToHost, R0.stream));
-        VX_CK(cudaEventRecord(R0.router_done, R0.stream));
-      }
+      publish_router_handoff(R0, R, out.router_mapped, out.router_seq);
     }
 
     const bool step_cpu_hybrid = cpu_hybrid_enabled && !cfg.exact_mode && !det_reduce;
@@ -5606,36 +5655,9 @@ struct Mistral5Engine::Impl {
         kern::launch_m5_moe_q8_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, false, 0.0f, Rk.stream);
       }
 
-      const bool use_z_mapped = use_hyb && (R <= kMaxVerifyChain) && Rk.mapped_z_handoff_ok;
-      if (use_z_mapped) {
-        kern::launch_m5_publish_z_a8_mapped(
-            Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
-            Rk.d_cpu_z_i8_mapped, Rk.d_cpu_z_scale_mapped, Rk.d_cpu_z_sum_mapped,
-            Rk.d_z_seq, Rk.d_z_flag, R, D_lat, Rk.stream);
-        out.z_mapped[static_cast<size_t>(r)] = 1u;
-        out.z_seq[static_cast<size_t>(r)] = ++Rk.z_seq_expected;
-        if (r > 0) VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
-        if (early_t0_ok && !Rk.moe_timing_pending) {
-          VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
-          out.t0[static_cast<size_t>(r)] = 1u;
-        }
-      } else {
-        VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
-        if (use_hyb) {
-          if (early_t0_ok && !Rk.moe_timing_pending) {
-            VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
-            out.t0[static_cast<size_t>(r)] = 1u;
-          }
-          VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_i8, Rk.d_fitq1_z_i8, static_cast<size_t>(R) * static_cast<size_t>(D_lat),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_scale, Rk.d_fitq1_z_scale, static_cast<size_t>(R) * sizeof(float),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum, Rk.d_fitq1_z_sum, static_cast<size_t>(R) * sizeof(int32_t),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
-        }
-      }
+      publish_z_a8_handoff(Rk, r, R, use_hyb, early_t0_ok, /*record_z_rot_if_not_mapped=*/true,
+                           out.z_mapped[static_cast<size_t>(r)], out.z_seq[static_cast<size_t>(r)],
+                           out.t0[static_cast<size_t>(r)]);
     }
     if (out.router_mapped) {
       for (int r = 0; r < W; ++r) {
@@ -5698,19 +5720,7 @@ struct Mistral5Engine::Impl {
       kern::launch_m5_router_topk(R0.d_router_logits, m0.exp_bias, R, layer_E, K_top,
                                   bias_in_logits, weights_norm, routed_scale,
                                   R0.d_top_ids, R0.d_top_w, R0.stream);
-      if (R <= kMaxVerifyChain && R0.mapped_handoff_ok) {
-        kern::launch_m5_publish_router_mapped(
-            R0.d_top_ids, R0.d_top_w, R0.d_top_ids_mapped, R0.d_top_w_mapped,
-            R0.d_router_seq, R0.d_router_flag, R * K_top, R0.stream);
-        router_mapped = true;
-        router_seq = ++R0.router_seq_expected;
-      } else {
-        VX_CK(cudaMemcpyAsync(R0.h_top_ids, R0.d_top_ids, static_cast<size_t>(R) * K_top * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, R0.stream));
-        VX_CK(cudaMemcpyAsync(R0.h_top_w, R0.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
-                              cudaMemcpyDeviceToHost, R0.stream));
-        VX_CK(cudaEventRecord(R0.router_done, R0.stream));
-      }
+      publish_router_handoff(R0, R, router_mapped, router_seq);
     }
 
     // Step 2: While router D2H completes on rank 0, enqueue shared expert (+ routed_down/z_in quant if not prelaunched)!
@@ -5756,32 +5766,9 @@ struct Mistral5Engine::Impl {
         fitq1::launch_m5_fitq1_rot_a8(Rk.d_z_in, m.fitq1_up_sign_in, R, D_lat, m.fitq1_up_rot_in,
                                       false, 0.0f, Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
                                       Rk.d_z_rot_f32, Rk.stream);
-        if (R <= kMaxVerifyChain && Rk.mapped_z_handoff_ok) {
-          kern::launch_m5_publish_z_a8_mapped(
-              Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
-              Rk.d_cpu_z_i8_mapped, Rk.d_cpu_z_scale_mapped, Rk.d_cpu_z_sum_mapped,
-              Rk.d_z_seq, Rk.d_z_flag, R, D_lat, Rk.stream);
-          rank_z_mapped[static_cast<size_t>(r)] = 1u;
-          rank_z_seq[static_cast<size_t>(r)] = ++Rk.z_seq_expected;
-          if (!Rk.moe_timing_pending) {
-            VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
-            rank_t0_rec[static_cast<size_t>(r)] = 1u;
-          }
-        } else {
-          VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
-          if (!Rk.moe_timing_pending) {
-            VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
-            rank_t0_rec[static_cast<size_t>(r)] = 1u;
-          }
-          VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_i8, Rk.d_fitq1_z_i8, static_cast<size_t>(R) * static_cast<size_t>(D_lat),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_scale, Rk.d_fitq1_z_scale, static_cast<size_t>(R) * sizeof(float),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum, Rk.d_fitq1_z_sum, static_cast<size_t>(R) * sizeof(int32_t),
-                                cudaMemcpyDeviceToHost, Rk.copy_stream));
-          VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
-        }
+        publish_z_a8_handoff(Rk, r, R, /*use_hyb=*/true, /*early_t0_ok=*/true, /*record_z_rot_if_not_mapped=*/false,
+                             rank_z_mapped[static_cast<size_t>(r)], rank_z_seq[static_cast<size_t>(r)],
+                             rank_t0_rec[static_cast<size_t>(r)]);
 
         // Shared expert overlaps 100% with z_i8 D2H + CPU worker execution!
         run_clamped_mlp(Rk, m.sh_up, m.sh_down, Rk.d_x_ffn, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
@@ -6349,6 +6336,7 @@ struct Mistral5Engine::Impl {
             wait_mapped_flag(Rk.h_z_flag, rank_z_seq[static_cast<size_t>(r)], Rk.stream);
           } else {
             VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+            Rk.z_d2h_pending = false;
           }
           fitq1_cpu::BatchJob cjob{};
           cjob.experts = dr.cpu_descs.data();
@@ -6624,6 +6612,7 @@ struct Mistral5Engine::Impl {
             wait_mapped_flag(Rk.h_z_flag, rank_z_seq[static_cast<size_t>(r)], Rk.stream);
           } else {
             VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+            Rk.z_d2h_pending = false;
           }
           fitq1_cpu::BatchJob cjob{};
           cjob.experts = cb.descs.data();
@@ -7434,6 +7423,17 @@ struct Mistral5Engine::Impl {
       }
     }
 
+    // Drain any unconsumed copy_stream z_a8 D2H onto Rk.stream (zero host sync) so a subsequent
+    // R <= kMaxVerifyChain mapped publish on Rk.stream can never race with an all-VRAM-hit prefill D2H.
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
+      }
+    }
+
     // Step 4: ONE combined AllReduce of [z_out_partial (R*768) | u_shared_partial (R*3072)]!
     allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D));
 
@@ -7805,6 +7805,7 @@ struct Mistral5Engine::Impl {
       st.expert_misses += static_cast<uint64_t>(srs.cpu_off_les.size());
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+      Rk.z_d2h_pending = false;
       fitq1_cpu::BatchJob cjob{};
       cjob.experts = srs.cpu_descs.data();
       cjob.n_experts = static_cast<int>(srs.cpu_descs.size());
@@ -7896,12 +7897,17 @@ struct Mistral5Engine::Impl {
       }
     }
     for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
       SuperRankState& srs = rs[static_cast<size_t>(r)];
       if (srs.rec_t0 && srs.cpu_off_les.empty() && srs.n_off > 0) {
-        RankCtx& Rk = ranks[static_cast<size_t>(r)];
         Rk.moe_timing_pending = true;
         Rk.moe_timing_bucket = t_bucket;
         Rk.moe_timing_cpu_ms = 0.0;
+      }
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
       }
     }
 
@@ -8758,7 +8764,8 @@ struct Mistral5Engine::Impl {
                                     cudaMemcpyDeviceToHost, Rk.copy_stream));
               VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum + m0, zsu_dst, static_cast<size_t>(mb) * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost, Rk.copy_stream));
-              if (is_last_mc) VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+              VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+              Rk.z_d2h_pending = true;
             }
             if (prof_on && r == 0) prof_end(prof.moe_exp);
           }

@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -10183,6 +10184,77 @@ int run_synthetic_kcheck(int dev) {
         }
       }
       check_report("Mapped pinned GPU->CPU router+z_a8 publish (R=1/4/12)", pub_ok, pub_ok ? 0.0 : 1.0, 0.0);
+
+      // Cross-stream transition regression test: copy_stream D2H -> cudaStreamWaitEvent -> compute stream mapped publish
+      // (verifies host spin-poll on h_zflg WITHOUT cudaStreamSynchronize never sees stale copy_stream overwrite!).
+      {
+        cudaStream_t copy_s = nullptr;
+        cudaEvent_t ev_d2h = nullptr;
+        VX_CK(cudaStreamCreateWithFlags(&copy_s, cudaStreamNonBlocking));
+        VX_CK(cudaEventCreateWithFlags(&ev_d2h, cudaEventDisableTiming));
+        int8_t* d_stale_i8 = nullptr;
+        float* d_stale_sc = nullptr;
+        int32_t* d_stale_su = nullptr;
+        VX_CK(cudaMalloc(&d_stale_i8, kMaxR * kMaxD * sizeof(int8_t)));
+        VX_CK(cudaMalloc(&d_stale_sc, kMaxR * sizeof(float)));
+        VX_CK(cudaMalloc(&d_stale_su, kMaxR * sizeof(int32_t)));
+        bool xstream_ok = true;
+        for (int iter = 0; iter < 8; ++iter) {
+          const int R_new = (iter & 1) ? 4 : 1;
+          const int D_cur = (iter & 2) ? 1536 : 768;
+          std::vector<int8_t> stale_i8(kMaxR * D_cur, static_cast<int8_t>(0x55 ^ iter));
+          std::vector<float> stale_sc(kMaxR, -99.0f - static_cast<float>(iter));
+          std::vector<int32_t> stale_su(kMaxR, -7777 - iter);
+          std::vector<int8_t> fresh_i8(R_new * D_cur);
+          std::vector<float> fresh_sc(R_new);
+          std::vector<int32_t> fresh_su(R_new);
+          for (int i = 0; i < R_new * D_cur; ++i) {
+            fresh_i8[i] = static_cast<int8_t>(static_cast<int32_t>((rng = rng * 1664525u + 1013904223u) & 255u) - 128);
+          }
+          for (int r = 0; r < R_new; ++r) {
+            fresh_sc[r] = 0.02f + 0.03f * static_cast<float>(r + iter);
+            fresh_su[r] = 1000 + iter * 31 + r;
+          }
+          VX_CK(cudaMemcpyAsync(d_stale_i8, stale_i8.data(), stale_i8.size(), cudaMemcpyHostToDevice, copy_s));
+          VX_CK(cudaMemcpyAsync(d_stale_sc, stale_sc.data(), stale_sc.size() * sizeof(float), cudaMemcpyHostToDevice, copy_s));
+          VX_CK(cudaMemcpyAsync(d_stale_su, stale_su.data(), stale_su.size() * sizeof(int32_t), cudaMemcpyHostToDevice, copy_s));
+          // Simulate unconsumed prefill D2H on copy_stream into the shared h_zi8/h_zsc/h_zsu buffers!
+          VX_CK(cudaMemcpyAsync(h_zi8, d_stale_i8, stale_i8.size(), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaMemcpyAsync(h_zsc, d_stale_sc, stale_sc.size() * sizeof(float), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaMemcpyAsync(h_zsu, d_stale_su, stale_su.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaEventRecord(ev_d2h, copy_s));
+
+          VX_CK(cudaMemcpyAsync(d_zi8, fresh_i8.data(), fresh_i8.size(), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsc, fresh_sc.data(), R_new * sizeof(float), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsu, fresh_su.data(), R_new * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+          // Ordered handoff: compute stream waits on ev_d2h before mapped publish overwrites h_zi8/h_zsc/h_zsu!
+          VX_CK(cudaStreamWaitEvent(s, ev_d2h, 0));
+          ++seq_exp;
+          launch_m5_publish_z_a8_mapped(d_zi8, d_zsc, d_zsu, d_zi8_m, d_zsc_m, d_zsu_m, d_zseq, d_zflg_m, R_new, D_cur, s);
+          (void)cudaStreamQuery(copy_s);
+          (void)cudaStreamQuery(s);
+          const volatile uint32_t* zflg_v = h_zflg;
+          uint32_t spins = 0;
+          while (static_cast<int32_t>(*zflg_v - seq_exp) < 0) {
+            if ((++spins & 4095u) == 0u) {
+              if (cudaStreamQuery(s) == cudaSuccess) break;
+            }
+          }
+          std::atomic_thread_fence(std::memory_order_acquire);
+          if (static_cast<int32_t>(*zflg_v - seq_exp) < 0 ||
+              std::memcmp(h_zi8, fresh_i8.data(), fresh_i8.size()) != 0 ||
+              std::memcmp(h_zsc, fresh_sc.data(), R_new * sizeof(float)) != 0 ||
+              std::memcmp(h_zsu, fresh_su.data(), R_new * sizeof(int32_t)) != 0) {
+            xstream_ok = false;
+          }
+          VX_CK(cudaStreamSynchronize(copy_s));
+          VX_CK(cudaStreamSynchronize(s));
+        }
+        check_report("Cross-stream copy_stream D2H -> mapped z_a8 publish (8-iter spin)", xstream_ok, xstream_ok ? 0.0 : 1.0, 0.0);
+        cudaFree(d_stale_i8); cudaFree(d_stale_sc); cudaFree(d_stale_su);
+        cudaEventDestroy(ev_d2h);
+        cudaStreamDestroy(copy_s);
+      }
 
       // Multi-iteration CPU->GPU coherent read test (proves zero stale L1/L2 caching on repeated mapped writes!)
       constexpr int R_c = 4, D_c = 768, kGpuC = 3, kCpuC = 5, kTotC = kGpuC + kCpuC;

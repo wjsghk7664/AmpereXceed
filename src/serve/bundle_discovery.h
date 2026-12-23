@@ -34,6 +34,14 @@ struct CachedServeModelInfo {
   int64_t modified_unix = 0;
 };
 
+struct ResolvedServeCatalogEntry {
+  std::string id;
+  bool is_cache = false;
+  std::filesystem::path root_dir;
+  DiscoveredServeBundle bundle;
+  int64_t modified_unix = 0;
+};
+
 // Default AmpereXceed model cache directory:
 //   override_dir -> $VX_CACHE_DIR -> %LOCALAPPDATA%/AmpereXceed/models (Win32)
 //   -> $XDG_CACHE_HOME/amperexceed/models or $HOME/.cache/amperexceed/models (POSIX).
@@ -50,6 +58,15 @@ DiscoveredServeBundle discover_serve_bundle(const std::filesystem::path& input,
 std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::path& dir,
                                                          bool no_drafter = false,
                                                          bool no_vision = false);
+
+// Unified multi-root catalog resolution (physical-path deduplication + external-first final ID assignment)
+// shared identically across `vx list`, `vx rm`, and `vx serve` Router Mode (Codex R5 P1-1).
+std::vector<ResolvedServeCatalogEntry> resolve_serve_model_catalog(
+    const std::vector<std::filesystem::path>& extra_dirs,
+    const std::filesystem::path& cache_dir_override = {},
+    bool include_cache = true,
+    bool no_drafter = false,
+    bool no_vision = false);
 
 // List cached bundles from cache dir (+ optional extra directories).
 std::vector<CachedServeModelInfo> list_cached_serve_models(

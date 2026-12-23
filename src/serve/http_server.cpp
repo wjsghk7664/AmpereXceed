@@ -768,11 +768,22 @@ struct HttpServer::Impl {
             return nullptr;
           }
           const bool router_mode = !catalog.empty();
-          bool active_ok = false;
-          if (active_api) {
-            if (!has_explicit_req_m || matches_id(active_api->model_id())) {
-              active_ok = true;
+          // Codex R5 P1-2: ALWAYS resolve exact full model ID across active model AND catalog FIRST
+          // before ever falling back to stripping Ollama's `:latest` tag!
+          const bool exact_active = (active_api && (!has_explicit_req_m || active_api->model_id() == req_m));
+          std::string exact_cat_match;
+          if (!exact_active && router_mode && has_explicit_req_m) {
+            for (const auto& entry : catalog) {
+              if (entry.id == req_m) {
+                exact_cat_match = entry.id;
+                break;
+              }
             }
+          }
+          bool active_ok = exact_active;
+          if (!active_ok && exact_cat_match.empty() && active_api && allow_ollama_tag_fallback &&
+              normalized_req_m != req_m && active_api->model_id() == normalized_req_m) {
+            active_ok = true;
           }
           if (active_ok) {
             if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
@@ -784,11 +795,16 @@ struct HttpServer::Impl {
             return std::make_shared<ApiLease>(this, active_api);
           }
           if (router_mode && has_explicit_req_m) {
-            for (const auto& entry : catalog) {
-              if (matches_id(entry.id)) {
-                swap_target = entry.id;
-                need_swap = true;
-                break;
+            if (!exact_cat_match.empty()) {
+              swap_target = exact_cat_match;
+              need_swap = true;
+            } else if (allow_ollama_tag_fallback && normalized_req_m != req_m) {
+              for (const auto& entry : catalog) {
+                if (entry.id == normalized_req_m) {
+                  swap_target = entry.id;
+                  need_swap = true;
+                  break;
+                }
               }
             }
             if (!need_swap) unknown_model = true;
@@ -1200,18 +1216,11 @@ struct HttpServer::Impl {
     svr.Post("/api/show", [this, extract_requested_model, model_not_found_reply](const httplib::Request& req, httplib::Response& res) {
       const std::string req_m = extract_requested_model(req.body, /*check_name_field=*/true);
       const bool has_explicit_req_m = !req_m.empty() && req_m != "default";
-      auto matches_tag = [&](const std::string& cand) -> bool {
-        if (cand == req_m) return true;
-        if (req_m.size() > 7 && req_m.compare(req_m.size() - 7, 7, ":latest") == 0) {
-          return cand == req_m.substr(0, req_m.size() - 7);
-        }
-        return false;
-      };
+      const std::string stripped_req_m =
+          (req_m.size() > 7 && req_m.compare(req_m.size() - 7, 7, ":latest") == 0)
+              ? req_m.substr(0, req_m.size() - 7)
+              : req_m;
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
-      if (lease && (!has_explicit_req_m || matches_tag(lease.api->model_id()))) {
-        reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
-        return;
-      }
       std::vector<HttpModelEntry> cat_copy;
       std::string known_id;
       ModelMeta known_meta;
@@ -1225,38 +1234,53 @@ struct HttpServer::Impl {
         has_known_meta = has_last_known_meta;
         is_loading = loading;
       }
+      if (!has_explicit_req_m) {
+        if (lease) {
+          reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
+          return;
+        }
+        if (cat_copy.empty() && !known_id.empty() && has_known_meta && !is_loading) {
+          reply(res, ollama_show(known_id, known_meta));
+          return;
+        }
+        reply(res, HttpReply{503, "application/json", "{}"});
+        return;
+      }
+      // Pass 1 (Codex R5 P1-2): Exact full ID match across active model AND catalog takes strict precedence over `:latest` stripping!
+      if (lease && lease.api->model_id() == req_m) {
+        reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
+        return;
+      }
       if (!cat_copy.empty()) {
         for (const auto& entry : cat_copy) {
-          if (matches_tag(entry.id)) {
+          if (entry.id == req_m) {
             reply(res, ollama_show(entry.id, entry.meta));
             return;
           }
         }
-        if (has_explicit_req_m) {
-          reply(res, model_not_found_reply(req_m));
-          return;
-        }
-      } else if (has_explicit_req_m) {
-        if (lease) {
-          reply(res, model_not_found_reply(req_m));
-          return;
-        }
-        if (!known_id.empty()) {
-          if (matches_tag(known_id)) {
-            if (has_known_meta && !is_loading) {
-              reply(res, ollama_show(known_id, known_meta));
-              return;
-            }
-          } else {
-            reply(res, model_not_found_reply(req_m));
-            return;
-          }
-        }
-      } else if (!lease && !known_id.empty() && has_known_meta && !is_loading) {
-        reply(res, ollama_show(known_id, known_meta));
+      } else if (!lease && !known_id.empty() && known_id == req_m) {
+        reply(res, (has_known_meta && !is_loading) ? ollama_show(known_id, known_meta) : HttpReply{503, "application/json", "{}"});
         return;
       }
-      reply(res, lease ? ollama_show(lease.api->model_id(), lease.api->model_meta()) : HttpReply{503, "application/json", "{}"});
+      // Pass 2: Fall back to stripped `:latest` ONLY when no exact full ID matched anywhere.
+      if (stripped_req_m != req_m) {
+        if (lease && lease.api->model_id() == stripped_req_m) {
+          reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
+          return;
+        }
+        if (!cat_copy.empty()) {
+          for (const auto& entry : cat_copy) {
+            if (entry.id == stripped_req_m) {
+              reply(res, ollama_show(entry.id, entry.meta));
+              return;
+            }
+          }
+        } else if (!lease && !known_id.empty() && known_id == stripped_req_m) {
+          reply(res, (has_known_meta && !is_loading) ? ollama_show(known_id, known_meta) : HttpReply{503, "application/json", "{}"});
+          return;
+        }
+      }
+      reply(res, model_not_found_reply(req_m));
     });
     svr.Post("/tokenize", [this](const httplib::Request& req, httplib::Response& res) {
       auto lease = acquire_api();

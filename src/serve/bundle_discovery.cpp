@@ -704,20 +704,63 @@ struct ResolvedServeModelEntry {
   int64_t modified_unix = 0;
 };
 
-// Shared resolved model registry used identically by BOTH `list_cached_serve_models()` and
-// `remove_cached_serve_model()` so post-disambiguation IDs (`<root>/<id>`) and external-vs-cache
-// ownership NEVER diverge (Codex R2 P0-1).
+// Codex R5 P0-1: Single unified external-model protected ID collector shared identically by BOTH
+// `build_resolved_serve_model_registry()` (final ID reservation) and `remove_cached_serve_model()`
+// (deletion refusal), including `<root_label>/<raw_filename>`, `<root_label>/<stem>`,
+// `<root_label>/<model_id>`, and `<root_label>/<display_name>`.
+void collect_external_protected_ids(const ResolvedServeModelEntry& entry,
+                                    std::set<std::string>& out_exact,
+                                    std::set<std::string>& out_ci) {
+  if (entry.is_cache) return;
+  auto add = [&](const std::string& s) {
+    if (s.empty()) return;
+    out_exact.insert(s);
+    out_ci.insert(to_lower_ascii(s));
+  };
+  add(entry.final_id);
+  add(entry.bundle.model_id);
+  if (!entry.root_label.empty() && !entry.bundle.model_id.empty()) {
+    add(entry.root_label + "/" + entry.bundle.model_id);
+  }
+  if (!entry.bundle.display_name.empty()) {
+    add(entry.bundle.display_name);
+    if (!entry.root_label.empty()) add(entry.root_label + "/" + entry.bundle.display_name);
+  }
+  const std::string estem = vx::platform::path_to_utf8(entry.bundle.model_path.stem());
+  if (!estem.empty()) {
+    add(estem);
+    if (!entry.root_label.empty()) add(entry.root_label + "/" + estem);
+  }
+  const std::string efn = vx::platform::path_to_utf8(entry.bundle.model_path.filename());
+  if (!efn.empty()) {
+    add(efn);
+    if (!entry.root_label.empty()) add(entry.root_label + "/" + efn);
+    const std::string erel =
+        relative_dir_label(vx::platform::utf8_path(entry.bundle.source_dir), entry.root_dir);
+    if (!erel.empty()) {
+      add(erel + "/" + efn);
+      if (!entry.root_label.empty()) add(entry.root_label + "/" + erel + "/" + efn);
+    }
+  }
+}
+
+// Shared resolved model registry used identically by `list_cached_serve_models()`,
+// `remove_cached_serve_model()`, and `resolve_serve_model_catalog()` (Router Mode) so post-disambiguation
+// IDs (`<root>/<id>`) and external-vs-cache ownership NEVER diverge (Codex R2/R4/R5 P0-1 & P1-1).
 std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     const std::vector<std::filesystem::path>& extra_dirs,
-    const std::filesystem::path& cache_dir_override) {
+    const std::filesystem::path& cache_dir_override,
+    bool include_cache = true,
+    bool no_drafter = false,
+    bool no_vision = false) {
   const fs::path cache_root = resolve_existing_dir_canonical(default_vx_cache_dir(cache_dir_override));
   std::vector<std::pair<fs::path, bool>> roots;
-  if (!cache_root.empty()) roots.emplace_back(cache_root, true);
+  if (include_cache && !cache_root.empty()) roots.emplace_back(cache_root, true);
   for (const auto& d : extra_dirs) {
     if (d.empty()) continue;
     const fs::path er = resolve_existing_dir_canonical(d);
     if (er.empty()) continue;
-    if (!cache_root.empty() && paths_lexically_equal(er, cache_root)) continue;
+    const bool is_this_cache = (!cache_root.empty() && paths_lexically_equal(er, cache_root));
     bool dup_root = false;
     for (const auto& [prev_r, _] : roots) {
       if (paths_lexically_equal(prev_r, er)) {
@@ -725,7 +768,7 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
         break;
       }
     }
-    if (!dup_root) roots.emplace_back(er, false);
+    if (!dup_root) roots.emplace_back(er, is_this_cache);
   }
 
   std::vector<ResolvedServeModelEntry> out;
@@ -735,7 +778,7 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
   for (const auto& [root, is_cache] : roots) {
     std::string root_label = vx::platform::path_to_utf8(root.filename());
     if (root_label.empty()) root_label = "root";
-    const auto bundles = scan_serve_models_dir(root, false, false);
+    const auto bundles = scan_serve_models_dir(root, no_drafter, no_vision);
     for (const auto& b : bundles) {
       std::error_code cec;
       const fs::path canon = fs::weakly_canonical(b.model_path, cec);
@@ -754,41 +797,14 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     }
   }
 
-  // Codex R4 P0-1: Reserve ALL external models' protected canonical IDs BEFORE assigning `final_id`
-  // to cache entries, and resolve external entries first so no cache file can EVER be assigned (or
-  // reassigned after deleting a sibling `.fitq`/`.gguf`) a `final_id` colliding with an external
-  // model's protected ID (`<root_label>/<intrinsic_id>`, `<root_label>/<stem>`, etc.)!
+  // Reserve ALL external models' protected canonical IDs BEFORE assigning `final_id` to cache entries!
   std::map<std::string, int> id_counts;
   for (const auto& it : out) id_counts[it.final_id]++;
 
   std::set<std::string> ext_protected_exact;
   std::set<std::string> ext_protected_ci;
-  auto add_ext_protected = [&](const std::string& s) {
-    if (s.empty()) return;
-    ext_protected_exact.insert(s);
-    ext_protected_ci.insert(to_lower_ascii(s));
-  };
   for (const auto& it : out) {
-    if (it.is_cache) continue;
-    add_ext_protected(it.bundle.model_id);
-    if (!it.root_label.empty() && !it.bundle.model_id.empty()) {
-      add_ext_protected(it.root_label + "/" + it.bundle.model_id);
-    }
-    if (!it.bundle.display_name.empty()) {
-      add_ext_protected(it.bundle.display_name);
-      if (!it.root_label.empty()) add_ext_protected(it.root_label + "/" + it.bundle.display_name);
-    }
-    const std::string estem = vx::platform::path_to_utf8(it.bundle.model_path.stem());
-    if (!estem.empty()) {
-      add_ext_protected(estem);
-      if (!it.root_label.empty()) add_ext_protected(it.root_label + "/" + estem);
-    }
-    if (it.bundle.shard_count == 1) {
-      const std::string efn = vx::platform::path_to_utf8(it.bundle.model_path.filename());
-      if (!efn.empty() && !it.root_label.empty()) {
-        add_ext_protected(it.root_label + "/" + efn);
-      }
-    }
+    collect_external_protected_ids(it, ext_protected_exact, ext_protected_ci);
   }
 
   std::set<std::string> used_final_ids;
@@ -837,6 +853,29 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     out[i].final_id = fid;
     used_final_ids.insert(fid);
     used_final_ids_ci.insert(to_lower_ascii(fid));
+  }
+  return out;
+}
+
+std::vector<ResolvedServeCatalogEntry> resolve_serve_model_catalog(
+    const std::vector<std::filesystem::path>& extra_dirs,
+    const std::filesystem::path& cache_dir_override,
+    bool include_cache,
+    bool no_drafter,
+    bool no_vision) {
+  auto registry = build_resolved_serve_model_registry(
+      extra_dirs, cache_dir_override, include_cache, no_drafter, no_vision);
+  std::vector<ResolvedServeCatalogEntry> out;
+  out.reserve(registry.size());
+  for (auto& e : registry) {
+    ResolvedServeCatalogEntry item;
+    item.id = e.final_id;
+    item.is_cache = e.is_cache;
+    item.root_dir = std::move(e.root_dir);
+    item.bundle = std::move(e.bundle);
+    item.bundle.model_id = item.id;
+    item.modified_unix = e.modified_unix;
+    out.push_back(std::move(item));
   }
   return out;
 }
@@ -976,38 +1015,20 @@ bool remove_cached_serve_model(std::string_view query,
       dir_stem_counts[{entry.bundle.source_dir, entry.bundle.display_name}]++;
     } else {
       external_entries.push_back(&entry);
-      external_display_ids_exact.insert(entry.final_id);
-      external_display_ids_ci.insert(to_lower_ascii(entry.final_id));
-      external_display_ids_exact.insert(entry.bundle.model_id);
-      external_display_ids_ci.insert(to_lower_ascii(entry.bundle.model_id));
-      // Codex R3 P0-1: Always protect `<root_label>/<intrinsic_id>` for EVERY external model
-      // regardless of whether a root-level collision currently exists, so deleting `cache/m` first
-      // NEVER causes a subsequent `vx rm org/m` to fall through to a cache split alias `org/m`!
-      if (!entry.root_label.empty() && !entry.bundle.model_id.empty()) {
-        const std::string ext_qualified = entry.root_label + "/" + entry.bundle.model_id;
-        external_display_ids_exact.insert(ext_qualified);
-        external_display_ids_ci.insert(to_lower_ascii(ext_qualified));
-        all_display_ids_exact.insert(ext_qualified);
-        all_display_ids_ci.insert(to_lower_ascii(ext_qualified));
+      // Codex R5 P0-1: Reuse the exact same external protected ID set as `build_resolved_serve_model_registry()`
+      // (including `<root_label>/<raw_filename>`, `<root_label>/<stem>`, `<root_label>/<model_id>`, etc.)!
+      std::set<std::string> ext_ex;
+      std::set<std::string> ext_ci;
+      collect_external_protected_ids(entry, ext_ex, ext_ci);
+      for (const auto& s : ext_ex) {
+        external_display_ids_exact.insert(s);
+        external_alias_ids_exact.insert(s);
+        all_display_ids_exact.insert(s);
       }
-      if (!entry.bundle.display_name.empty()) {
-        external_alias_ids_exact.insert(entry.bundle.display_name);
-        external_alias_ids_ci.insert(to_lower_ascii(entry.bundle.display_name));
-        if (!entry.root_label.empty()) {
-          const std::string ext_qdisp = entry.root_label + "/" + entry.bundle.display_name;
-          external_alias_ids_exact.insert(ext_qdisp);
-          external_alias_ids_ci.insert(to_lower_ascii(ext_qdisp));
-        }
-      }
-      const std::string estem = vx::platform::path_to_utf8(entry.bundle.model_path.stem());
-      if (!estem.empty()) {
-        external_alias_ids_exact.insert(estem);
-        external_alias_ids_ci.insert(to_lower_ascii(estem));
-        if (!entry.root_label.empty()) {
-          const std::string ext_qstem = entry.root_label + "/" + estem;
-          external_alias_ids_exact.insert(ext_qstem);
-          external_alias_ids_ci.insert(to_lower_ascii(ext_qstem));
-        }
+      for (const auto& s : ext_ci) {
+        external_display_ids_ci.insert(s);
+        external_alias_ids_ci.insert(s);
+        all_display_ids_ci.insert(s);
       }
     }
   }

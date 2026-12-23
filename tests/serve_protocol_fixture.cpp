@@ -6729,6 +6729,9 @@ void test_v040_usability_suite() {
                 r_ui->body.find("draftChatId") != std::string::npos &&
                 r_ui->body.find("draftOrphaned") != std::string::npos &&
                 r_ui->body.find("draftEpoch") != std::string::npos &&
+                r_ui->body.find("draftDiscardGen") != std::string::npos &&
+                r_ui->body.find("inFlightImageReads") != std::string::npos &&
+                r_ui->body.find("attachChatId") != std::string::npos &&
                 r_ui->body.find("showOrphanBanner") != std::string::npos &&
                 r_ui->body.find("editSnap.baseRev") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
@@ -8233,6 +8236,33 @@ void test_v040_usability_suite() {
                   fs::exists(r4org / "m.gguf", r2_ec),
               "R4-P0-1: rm org/m after rm org/m.fitq REFUSES deletion and preserves BOTH cache/org/m.gguf AND external org/m.gguf");
 
+        // R5-P0-1: External filename-qualified `org/m.gguf` AND bare `m.gguf` MUST ALSO refuse deletion (unified external protection)!
+        check(!vx::serve::remove_cached_serve_model("org/m.gguf", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
+                  fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
+                  fs::exists(r4org / "m.gguf", r2_ec),
+              "R5-P0-1: rm org/m.gguf after rm org/m.fitq REFUSES deletion and preserves BOTH cache/org/m.gguf AND external org/m.gguf");
+        check(!vx::serve::remove_cached_serve_model("m.gguf", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
+                  fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
+                  fs::exists(r4org / "m.gguf", r2_ec),
+              "R5-P0-1: rm m.gguf REFUSES deletion and preserves BOTH cache/org/m.gguf AND external org/m.gguf");
+
+        // R5-P1-1: `vx list` and Router `resolve_serve_model_catalog` produce 100% identical `ID -> physical file` mappings!
+        const auto router_cat = vx::serve::resolve_serve_model_catalog(
+            {r4cache, r4org}, r4cache, /*include_cache=*/false, false, false);
+        std::map<std::string, std::string> list_id_to_path;
+        for (const auto& it : lst_after) {
+          list_id_to_path[it.id] = vx::platform::path_to_utf8(fs::weakly_canonical(it.bundle.model_path, r2_ec));
+        }
+        std::map<std::string, std::string> router_id_to_path;
+        for (const auto& it : router_cat) {
+          router_id_to_path[it.id] = vx::platform::path_to_utf8(fs::weakly_canonical(it.bundle.model_path, r2_ec));
+        }
+        check(list_id_to_path == router_id_to_path &&
+                  router_id_to_path.count("cache/m") == 1 &&
+                  router_id_to_path.count("cache/org/m") == 1 &&
+                  router_id_to_path.count("org/m") == 1,
+              "R5-P1-1: vx list and Router resolve_serve_model_catalog produce 100% identical ID -> physical path map");
+
         check(vx::serve::remove_cached_serve_model("cache/org/m", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
                   !fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
                   fs::exists(r4org / "m.gguf", r2_ec),
@@ -8488,6 +8518,81 @@ void test_v040_usability_suite() {
               "R2-P1-3: unloaded single-model /v1/chat/completions primary reloads -> 200");
 
         sched.stop();
+        svr.stop();
+      }
+
+      // 8f. R5-P1-2: Exact full model ID takes strict precedence over Ollama `:latest` stripping in Router Mode!
+      {
+        const std::string tmpl_src =
+            "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        auto vd = make_test_vocab(tmpl_src);
+        vx::serve::Tokenizer tok(vd);
+        vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+        auto trie = make_trie(tok);
+        ScriptedBackend beA(tok.n_vocab(), tok.data().eos);
+        ScriptedBackend beB(tok.n_vocab(), tok.data().eos);
+        vx::serve::SchedConfig sc;
+        sc.max_active = 2;
+        sc.park_slots = 0;
+        vx::serve::Scheduler schedA(beA, sc);
+        vx::serve::Scheduler schedB(beB, sc);
+        vx::serve::ApiConfig acA;
+        acA.model_id = "primary";
+        acA.model_meta.context_length = 4096;
+        vx::serve::Api apiA(schedA, tok, &tmpl, trie, acA);
+        vx::serve::ApiConfig acB;
+        acB.model_id = "primary:latest";
+        acB.model_meta.context_length = 2048;
+        vx::serve::Api apiB(schedB, tok, &tmpl, trie, acB);
+
+        vx::serve::HttpConfig hc;
+        hc.host = "127.0.0.1";
+        hc.port = 0;
+        hc.threads = 4;
+        vx::serve::HttpServer svr(apiA, hc);
+        vx::serve::HttpModelEntry eA;
+        eA.id = "primary";
+        eA.meta = apiA.model_meta();
+        eA.loaded = true;
+        vx::serve::HttpModelEntry eB;
+        eB.id = "primary:latest";
+        eB.meta = apiB.model_meta();
+        eB.loaded = false;
+        svr.set_model_catalog({eA, eB});
+        svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+          const std::string m = json::parse(body).value("model", "");
+          if (m == "primary") {
+            publish(&apiA);
+            return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"primary"})"};
+          }
+          if (m == "primary:latest") {
+            publish(&apiB);
+            return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"primary:latest"})"};
+          }
+          return vx::serve::HttpReply{404, "application/json", R"({"error":{"code":"model_not_found"}})"};
+        });
+        svr.start();
+
+        httplib::Client cli("127.0.0.1", svr.port());
+        cli.set_read_timeout(10);
+        // Active is `primary` (ctx=4096), catalog also has exact `primary:latest` (ctx=2048):
+        // `/api/show primary:latest` MUST match exact `primary:latest` (2048), NOT active `primary` (4096)!
+        auto r_sh = cli.Post("/api/show", R"({"name":"primary:latest"})", "application/json");
+        check(r_sh && r_sh->status == 200 &&
+                  json::parse(r_sh->body)["model_info"]["qwen4exp.context_length"] == 2048,
+              "R5-P1-2: /api/show primary:latest prefers exact full ID (ctx=2048) over active stripped primary (ctx=4096)");
+
+        auto t_b = tok.encode("fromB", true);
+        t_b.push_back(tok.data().eos);
+        beB.set_script(t_b);
+        auto r_gen = cli.Post("/api/generate", R"({"model":"primary:latest","prompt":"hi","stream":false})", "application/json");
+        check(r_gen && r_gen->status == 200 &&
+                  json::parse(r_gen->body)["model"] == "primary:latest",
+              "R5-P1-2: /api/generate primary:latest swaps to exact full ID primary:latest instead of serving active primary");
+
+        schedA.stop();
+        schedB.stop();
         svr.stop();
       }
 

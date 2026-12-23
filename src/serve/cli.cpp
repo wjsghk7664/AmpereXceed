@@ -1602,52 +1602,23 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
   }
 
-  // BX P1-18: Disambiguate colliding model IDs across multiple `--models-dir` roots instead of silently shadowing!
-  struct RawCatalogItem {
-    DiscoveredServeBundle bundle;
-    std::string root_label;
-  };
-  std::vector<RawCatalogItem> raw_catalog_items;
-  std::set<std::string> seen_catalog_canon;
-  for (const auto& md : models_dirs) {
-    std::error_code ec;
-    const fs::path canon_md = fs::weakly_canonical(md, ec);
-    const fs::path use_md = ec ? md : canon_md;
-    std::string rlabel = path_to_utf8(use_md.filename());
-    if (rlabel.empty()) rlabel = "models";
-    auto found = scan_serve_models_dir(use_md, no_drafter_cli, no_vision_cli);
-    for (auto& b : found) {
-      std::error_code cec;
-      const fs::path cp = fs::weakly_canonical(b.model_path, cec);
-      const std::string ckey = path_to_utf8(cec ? b.model_path : cp);
-      if (!seen_catalog_canon.insert(ckey).second) continue;
-      raw_catalog_items.push_back(RawCatalogItem{std::move(b), rlabel});
-    }
-  }
-  std::map<std::string, int> cat_id_counts;
-  for (const auto& item : raw_catalog_items) cat_id_counts[item.bundle.model_id]++;
+  // Codex R5 P1-1: Use the EXACT SAME unified catalog resolver (`resolve_serve_model_catalog`) as
+  // `vx list` and `vx rm` so physical-path deduplication and external-first final IDs match 1:1!
+  const fs::path cache_dir_opt = a_serve.has("cache-dir") ? utf8_path(a_serve.get("cache-dir")) : fs::path{};
+  const auto resolved_catalog = resolve_serve_model_catalog(
+      models_dirs, cache_dir_opt, /*include_cache=*/false, no_drafter_cli, no_vision_cli);
   std::map<std::string, DiscoveredServeBundle> catalog_map;
   std::vector<HttpModelEntry> http_catalog;
-  for (auto& item : raw_catalog_items) {
-    std::string final_id = item.bundle.model_id;
-    if (cat_id_counts[final_id] > 1) {
-      std::string cand = item.root_label + "/" + final_id;
-      if (catalog_map.count(cand) > 0 || cat_id_counts.count(cand) > 0) {
-        int suffix = 2;
-        while (catalog_map.count(cand + "#" + std::to_string(suffix)) > 0) ++suffix;
-        cand += "#" + std::to_string(suffix);
-      }
-      final_id = std::move(cand);
-      item.bundle.model_id = final_id;
-    }
+  http_catalog.reserve(resolved_catalog.size());
+  for (const auto& item : resolved_catalog) {
     HttpModelEntry entry;
-    entry.id = final_id;
+    entry.id = item.id;
     entry.meta.size_bytes = item.bundle.total_bytes;
     entry.meta.quantization_level = item.bundle.quant_tag;
     entry.meta.has_vision = !item.bundle.vision_path.empty();
     entry.loaded = false;
     http_catalog.push_back(std::move(entry));
-    catalog_map.emplace(final_id, std::move(item.bundle));
+    catalog_map.emplace(item.id, item.bundle);
   }
   if (!has_initial_model && catalog_map.empty()) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
@@ -1876,11 +1847,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
     return true;  // both are built-in mock with no physical file or tok-dir
   };
+  auto strip_ollama_latest_tag = [](std::string_view sv) -> std::string {
+    if (sv.size() > 7 && sv.compare(sv.size() - 7, 7, ":latest") == 0) {
+      return std::string(sv.substr(0, sv.size() - 7));
+    }
+    return std::string(sv);
+  };
   auto check_model_id_catalog_collision = [&](const std::string& resolved_id,
                                               const fs::path& phys_path,
                                               const fs::path& tok_dir,
                                               std::string& collision_err_out) -> bool {
     if (resolved_id.empty()) return false;
+    const std::string norm_id = strip_ollama_latest_tag(resolved_id);
     if (auto cit = catalog_map.find(resolved_id); cit != catalog_map.end()) {
       if (!same_physical_model_path(phys_path, cit->second.model_path)) {
         collision_err_out = std::format(
@@ -1899,6 +1877,25 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             phys_path.empty() ? std::string("<mock>") : path_to_utf8(phys_path),
             resolved_id,
             ait->second.phys_path.empty() ? std::string("<mock>") : path_to_utf8(ait->second.phys_path));
+        return true;
+      }
+    }
+    // Codex R5 P1-2: Reject aliases that collide under Ollama `:latest` normalization (`primary` vs `primary:latest`)!
+    for (const auto& [cid, cb] : catalog_map) {
+      (void)cb;
+      if (cid != resolved_id && strip_ollama_latest_tag(cid) == norm_id) {
+        collision_err_out = std::format(
+            "model ID '{}' conflicts with existing catalog entry '{}' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id",
+            resolved_id, cid);
+        return true;
+      }
+    }
+    for (const auto& [aid, ab] : alias_registry) {
+      (void)ab;
+      if (aid != resolved_id && strip_ollama_latest_tag(aid) == norm_id) {
+        collision_err_out = std::format(
+            "model ID '{}' conflicts with existing model alias '{}' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id",
+            resolved_id, aid);
         return true;
       }
     }

@@ -389,6 +389,8 @@ let editingState = null;  // { chatId, msgId, baseRev, displayIdx }
 let draftChatId = null;   // Chat ID owning the current composer text/images (plain OR edit draft)
 let draftOrphaned = false; // Blocks send when originating chat was deleted/modified in another tab until Move/Discard
 let draftEpoch = 0;       // Incremented on every prompt input, image attach/remove, chat switch, or draft reset
+let draftDiscardGen = 0;  // Incremented on explicit Discard/clearEditMode(true) to drop stale async FileReader reads
+let inFlightImageReads = 0; // Active async FileReader count (treated as part of composer draft)
 let activeTurn = null;    // { chatId, msgId, parentUserMsgId, replaceMsgId, baseRev, draft, dropped, wrap, bodyEl, thinkDetails, thinkBody, thinkSum }
 let sendingTurn = false;
 let abortCtrl = null;
@@ -413,6 +415,7 @@ function clearEditMode(resetDraft = false){
     draftOrphaned = false;
     clearOrphanBanner();
     draftEpoch++;
+    draftDiscardGen++;
     promptEl.value = "";
     promptEl.style.height = "auto";
     pendingImages = [];
@@ -557,7 +560,7 @@ function wireCopyButtons(container, blocks){
 )HTML";
 
     static constexpr std::string_view kPart3 = R"HTML(function hasComposerDraft(){
-  return Boolean((promptEl && promptEl.value.trim().length > 0) || pendingImages.length > 0);
+  return Boolean((promptEl && promptEl.value.trim().length > 0) || pendingImages.length > 0 || inFlightImageReads > 0);
 }
 function clearOrphanBanner(){
   const ob = $("orphanDraftBanner");
@@ -635,6 +638,9 @@ function checkDraftOrphanedAfterSync(prevActiveChatId){
     }
   }
   if (deleted || editBroken){
+    // Codex R5 P0-2: Detach stale editingState immediately while keeping draftOrphaned, draftChatId,
+    // composer text/images, and #orphanDraftBanner intact across sidebar switches / + New Chat!
+    clearEditMode(false);
     draftChatId = boundId;
     draftOrphaned = true;
     showOrphanBanner(
@@ -660,9 +666,11 @@ function renderSidebar(){
       e.stopPropagation();
       const targetId = c.id;
       const deletingEdited = Boolean(editingState && editingState.chatId === targetId);
-      const deletingDraft = Boolean(draftChatId && draftChatId === targetId);
-      if (deletingEdited || deletingDraft || targetId === activeChatId) {
-        clearEditMode(deletingEdited || deletingDraft);
+      const deletingDraft = Boolean(!draftOrphaned && draftChatId && draftChatId === targetId);
+      if (deletingEdited || deletingDraft) {
+        clearEditMode(true);
+      } else if (targetId === activeChatId && !draftOrphaned) {
+        clearEditMode(false);
       }
       deletedChats[targetId] = Date.now();
       if (activeTurn && activeTurn.chatId === targetId){
@@ -681,8 +689,10 @@ function renderSidebar(){
       });
     };
     item.onclick = () => {
-      if (editingState && editingState.chatId !== c.id) clearEditMode(true);
-      else if (c.id !== activeChatId) clearEditMode(false);
+      if (!draftOrphaned){
+        if (editingState && editingState.chatId !== c.id) clearEditMode(true);
+        else if (c.id !== activeChatId) clearEditMode(false);
+      }
       activeChatId = c.id;
       draftEpoch++;
       if (!draftOrphaned && hasComposerDraft()) draftChatId = c.id;
@@ -719,6 +729,7 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingTurn) return;
+      if (draftOrphaned){ showOrphanBanner(); return; }
       const ac = activeChat();
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
@@ -734,7 +745,7 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
     rgBtn.onclick = () => {
       if (abortCtrl || sendingTurn) return;
       clearErrorBanner();
-      clearEditMode(Boolean(editingState));
+      if (!draftOrphaned) clearEditMode(Boolean(editingState));
       const ac = activeChat();
       const last = ac && ac.messages.length ? ac.messages[ac.messages.length - 1] : null;
       if (!last || last.role !== "assistant") return;
@@ -864,10 +875,44 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
-  for (const f of files){
-    if (!f || !f.type.startsWith("image/")) continue;
+  const imgFiles = Array.from(files || []).filter(f => f && f.type && f.type.startsWith("image/"));
+  if (!imgFiles.length) return;
+  if (draftOrphaned){ showOrphanBanner(); return; }
+  // Codex R5 P0-4: Capture originating chatId + discard generation BEFORE starting async FileReader
+  // so delayed onload callbacks from deleted chats or discarded drafts NEVER leak into another chat!
+  const attachChatId = editingState ? editingState.chatId : (draftChatId || activeChatId);
+  if (!draftChatId && attachChatId) draftChatId = attachChatId;
+  const attachGen = draftDiscardGen;
+  draftEpoch++;
+  for (const f of imgFiles){
+    inFlightImageReads++;
     const r = new FileReader();
-    r.onload = () => { pendingImages.push(r.result); markDraftTouched(); renderImageStrip(); };
+    const finishRead = () => {
+      inFlightImageReads = Math.max(0, inFlightImageReads - 1);
+      if (!hasComposerDraft() && !editingState){
+        if (draftOrphaned && draftChatId === attachChatId){
+          draftOrphaned = false;
+          draftChatId = null;
+          clearOrphanBanner();
+        } else if (!draftOrphaned){
+          draftChatId = null;
+        }
+      }
+    };
+    r.onload = () => {
+      const valid = (attachGen === draftDiscardGen && attachChatId === activeChatId &&
+                     !isChatDeleted(attachChatId) && chats.some(c => c.id === attachChatId));
+      if (!valid){
+        finishRead();
+        return;
+      }
+      inFlightImageReads = Math.max(0, inFlightImageReads - 1);
+      pendingImages.push(r.result);
+      markDraftTouched();
+      renderImageStrip();
+    };
+    r.onerror = finishRead;
+    r.onabort = finishRead;
     r.readAsDataURL(f);
   }
 }
@@ -1230,7 +1275,8 @@ async function ensureModelLoaded(modelId, signal){
       const userMsg = { id: makeMsgId(), role: "user", text, images: imgs };
       c.messages.push(userMsg);
       touchChat(c);
-      activeChatId = c.id;
+      // Codex R5 P0-3: Do NOT force `activeChatId = c.id` inside the lock! `turnInit.chatId` already pins
+      // the outgoing turn so switching to another chat during Web Lock wait preserves activeChatId & draftChatId!
       writeChatsToStorage();
       turnInit = { chatId: c.id, parentUserMsgId: userMsg.id, baseRev: c.rev, replaceMsgId: null };
     });
@@ -1238,21 +1284,28 @@ async function ensureModelLoaded(modelId, signal){
     sendingTurn = false;
   }
   const sameImages = pendingImages.length === imgs.length && pendingImages.every((v, i) => v === imgs[i]);
-  const draftUnchangedDuringWait = (draftEpoch === sentDraftEpoch) && (promptEl.value === rawPrompt) && sameImages && (activeChatId === sentChatId);
+  const composerContentUnchanged = (promptEl.value === rawPrompt) && sameImages && (inFlightImageReads === 0);
+  const draftUnchangedDuringWait = (draftEpoch === sentDraftEpoch) && composerContentUnchanged && (activeChatId === sentChatId);
   if (conflictMsg){
     clearEditMode(false);
-    draftChatId = targetChatId;
-    draftOrphaned = true;
-    showOrphanBanner(conflictMsg);
+    const userAuthoredNewDraftElsewhere =
+      (draftEpoch !== sentDraftEpoch) && (activeChatId !== sentChatId) && (draftChatId === activeChatId);
+    if (!userAuthoredNewDraftElsewhere && (hasComposerDraft() || Boolean(editSnap))){
+      draftChatId = targetChatId;
+      draftOrphaned = true;
+      showOrphanBanner(conflictMsg);
+    }
     showErrorBanner(conflictMsg);
     renderSidebar(); renderChat();
     return;
   }
-  if (draftUnchangedDuringWait){
+  if (draftUnchangedDuringWait || composerContentUnchanged){
     clearEditMode(true);
   } else {
     clearEditMode(false);
-    draftChatId = hasComposerDraft() ? activeChatId : null;
+    if (!draftOrphaned && hasComposerDraft() && (!draftChatId || draftChatId === targetChatId) && activeChatId === sentChatId){
+      draftChatId = activeChatId;
+    }
   }
   renderSidebar(); renderChat();
   if (turnInit) await runAssistantTurn(turnInit);
@@ -1286,7 +1339,7 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
-  clearEditMode(Boolean(editingState));
+  if (!draftOrphaned) clearEditMode(Boolean(editingState));
   const nc = { id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() };
   chats.unshift(nc); activeChatId = nc.id;
   draftEpoch++;

@@ -149,6 +149,7 @@ struct HttpServer::Impl {
   bool loading = false;
   bool swapping = false;
   std::string pending_model;
+  std::string last_known_model_id;
   std::vector<HttpModelEntry> catalog;
   HttpServer::SwapFn swap_fn;
   HttpServer::UnloadFn unload_fn;
@@ -160,6 +161,7 @@ struct HttpServer::Impl {
   std::ofstream log;
 
   Impl(Api* a, const HttpConfig& cfg) : active_api(a), cancel_api(a), c(cfg) {
+    if (a) last_known_model_id = a->model_id();
     svr.set_tcp_nodelay(true);
   }
 
@@ -708,6 +710,7 @@ struct HttpServer::Impl {
         } else if (!shutting_down) {
           active_api = next_api;
           cancel_api = next_api;
+          last_known_model_id = next_api->model_id();
           loading = false;
           pending_model.clear();
         }
@@ -718,10 +721,11 @@ struct HttpServer::Impl {
         return HttpReply{500, "application/json", json_error(e.what(), "server_error")};
       }
     };
-    // P1-1: Single unified model-routing & ApiLease acquisition path shared by ALL model-accepting endpoints
+    // P1-1 / R2-P1-3: Single unified model-routing & ApiLease acquisition path shared by ALL model-accepting endpoints
     // (OpenAI /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, Anthropic /v1/messages*,
-    // and Ollama /api/chat, /api/generate, /api/embed, /api/embeddings). Atomically checks active model ID
-    // AND increments `inflight` under `state_mu`, auto-swapping cataloged models (and 404 before unload if unknown).
+    // and Ollama /api/chat, /api/generate, /api/embed, /api/embeddings). Atomically validates requested model ID
+    // (in BOTH Router Mode and single-model mode, applying `:latest` normalization ONLY on Ollama routes whether
+    // loaded or unloaded) AND increments `inflight` under `state_mu`, auto-swapping/reloading when eligible.
     auto acquire_api_for_model = [this, extract_requested_model, model_not_found_reply, run_swap_or_load](
                                      const std::string& body,
                                      bool allow_ollama_tag_fallback,
@@ -731,11 +735,15 @@ struct HttpServer::Impl {
       if (out_busy) *out_busy = false;
       const std::string req_m = extract_requested_model(body, check_name_field);
       const bool has_explicit_req_m = !req_m.empty() && req_m != "default";
+      const std::string normalized_req_m =
+          (allow_ollama_tag_fallback && req_m.size() > 7 &&
+           req_m.compare(req_m.size() - 7, 7, ":latest") == 0)
+              ? req_m.substr(0, req_m.size() - 7)
+              : req_m;
       auto matches_id = [&](const std::string& cand) -> bool {
         if (cand == req_m) return true;
-        if (allow_ollama_tag_fallback && req_m.size() > 7 &&
-            req_m.compare(req_m.size() - 7, 7, ":latest") == 0) {
-          return cand == req_m.substr(0, req_m.size() - 7);
+        if (allow_ollama_tag_fallback && normalized_req_m != req_m) {
+          return cand == normalized_req_m;
         }
         return false;
       };
@@ -743,7 +751,7 @@ struct HttpServer::Impl {
       for (int attempt = 0; attempt < 4; ++attempt) {
         std::string swap_target;
         bool need_swap = false;
-        bool unknown_in_router = false;
+        bool unknown_model = false;
         {
           std::lock_guard lk(state_mu);
           if (shutting_down) {
@@ -754,7 +762,7 @@ struct HttpServer::Impl {
           const bool router_mode = !catalog.empty();
           bool active_ok = false;
           if (active_api) {
-            if (!has_explicit_req_m || matches_id(active_api->model_id()) || !router_mode) {
+            if (!has_explicit_req_m || matches_id(active_api->model_id())) {
               active_ok = true;
             }
           }
@@ -775,13 +783,26 @@ struct HttpServer::Impl {
                 break;
               }
             }
-            if (!need_swap) unknown_in_router = true;
-          } else if (!active_api && !router_mode && has_explicit_req_m && swap_fn) {
-            swap_target = req_m;
-            need_swap = true;
+            if (!need_swap) unknown_model = true;
+          } else if (!router_mode && has_explicit_req_m) {
+            if (active_api) {
+              unknown_model = true;
+            } else if (swap_fn) {
+              if (!last_known_model_id.empty()) {
+                if (matches_id(last_known_model_id)) {
+                  swap_target = last_known_model_id;
+                  need_swap = true;
+                } else {
+                  unknown_model = true;
+                }
+              } else {
+                swap_target = normalized_req_m;
+                need_swap = true;
+              }
+            }
           }
         }
-        if (unknown_in_router) {
+        if (unknown_model) {
           err_out = model_not_found_reply(req_m);
           return nullptr;
         }
@@ -1170,6 +1191,7 @@ struct HttpServer::Impl {
     });
     svr.Post("/api/show", [this, extract_requested_model, model_not_found_reply](const httplib::Request& req, httplib::Response& res) {
       const std::string req_m = extract_requested_model(req.body, /*check_name_field=*/true);
+      const bool has_explicit_req_m = !req_m.empty() && req_m != "default";
       auto matches_tag = [&](const std::string& cand) -> bool {
         if (cand == req_m) return true;
         if (req_m.size() > 7 && req_m.compare(req_m.size() - 7, 7, ":latest") == 0) {
@@ -1178,14 +1200,16 @@ struct HttpServer::Impl {
         return false;
       };
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
-      if (lease && (req_m.empty() || matches_tag(lease.api->model_id()))) {
+      if (lease && (!has_explicit_req_m || matches_tag(lease.api->model_id()))) {
         reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
         return;
       }
       std::vector<HttpModelEntry> cat_copy;
+      std::string known_id;
       {
         std::lock_guard lk(state_mu);
         cat_copy = catalog;
+        known_id = last_known_model_id;
       }
       if (!cat_copy.empty()) {
         for (const auto& entry : cat_copy) {
@@ -1194,7 +1218,12 @@ struct HttpServer::Impl {
             return;
           }
         }
-        if (!req_m.empty()) {
+        if (has_explicit_req_m) {
+          reply(res, model_not_found_reply(req_m));
+          return;
+        }
+      } else if (has_explicit_req_m) {
+        if (lease || (!known_id.empty() && !matches_tag(known_id))) {
           reply(res, model_not_found_reply(req_m));
           return;
         }
@@ -1325,6 +1354,7 @@ void HttpServer::set_loading_state(bool loading, std::string pending_model) {
   {
     std::lock_guard lk(impl_->state_mu);
     impl_->loading = loading;
+    if (loading && !pending_model.empty()) impl_->last_known_model_id = pending_model;
     impl_->pending_model = loading ? std::move(pending_model) : std::string{};
   }
   if (!loading) impl_->load_cv.notify_all();
@@ -1345,6 +1375,9 @@ bool HttpServer::load_initial_api(std::string pending_model,
       return false;
     }
     impl_->loading = true;
+    if (!pending_model.empty() && impl_->last_known_model_id.empty()) {
+      impl_->last_known_model_id = pending_model;
+    }
     impl_->pending_model = std::move(pending_model);
   }
   struct LoadGuard {
@@ -1368,6 +1401,7 @@ bool HttpServer::load_initial_api(std::string pending_model,
     if (!impl_->shutting_down) {
       impl_->active_api = api;
       impl_->cancel_api = api;
+      impl_->last_known_model_id = api->model_id();
     }
     return true;
   } catch (const std::exception& e) {
@@ -1386,6 +1420,7 @@ void HttpServer::publish_api(Api* api) {
     } else if (!impl_->shutting_down) {
       impl_->active_api = api;
       impl_->cancel_api = api;
+      impl_->last_known_model_id = api->model_id();
       impl_->loading = false;
       impl_->pending_model.clear();
     }

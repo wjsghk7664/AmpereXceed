@@ -1826,15 +1826,60 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::string init_load_error;
   std::string initial_pending_id;
   std::string initial_reload_id;
+  fs::path init_phys_path;
   ApiConfig serve_ac;
 
+  auto same_physical_model_path = [](const fs::path& lhs, const fs::path& rhs) -> bool {
+    if (lhs.empty() || rhs.empty()) return false;
+    std::error_code ec;
+    if (fs::equivalent(lhs, rhs, ec) && !ec) return true;
+    std::error_code ec1, ec2;
+    const fs::path c1 = fs::weakly_canonical(lhs, ec1);
+    const fs::path c2 = fs::weakly_canonical(rhs, ec2);
+    const std::string s1 = path_to_utf8(ec1 ? lhs : c1);
+    const std::string s2 = path_to_utf8(ec2 ? rhs : c2);
+#if defined(_WIN32)
+    return to_lower_copy(s1) == to_lower_copy(s2);
+#else
+    return s1 == s2;
+#endif
+  };
+
   if (has_initial_model) {
+    if (a_serve.has("model")) init_phys_path = utf8_path(a_serve.get("model"));
+    else if (!a_serve.pos.empty()) init_phys_path = utf8_path(a_serve.pos[0]);
+
+    // If the initial model file already belongs to --models-dir and no explicit --alias/--model-id was passed,
+    // bind its model-id to the catalog's canonical ID so /v1/models, /health, and catalog_map stay 100% unified.
+    if (!a_serve.has("model-id") && !init_phys_path.empty() && !catalog_map.empty()) {
+      for (const auto& [cid, cb] : catalog_map) {
+        if (same_physical_model_path(init_phys_path, cb.model_path)) {
+          a_serve.opt["model-id"] = cid;
+          cur_args.opt["model-id"] = cid;
+          break;
+        }
+      }
+    }
+
     initial_pending_id = a_serve.has("model-id")
                              ? a_serve.get("model-id")
-                             : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
-                                                     : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem())
-                                                                             : (explicit_mock ? std::string("mock") : std::string("model"))));
+                             : (!init_phys_path.empty() ? path_to_utf8(init_phys_path.stem())
+                                                        : (explicit_mock ? std::string("mock") : std::string("model")));
     initial_reload_id = initial_pending_id;
+
+    // R2-P1-2: Fail loudly at startup if the initial model's effective ID collides with a DIFFERENT file in --models-dir!
+    if (!catalog_map.empty() && !initial_pending_id.empty()) {
+      if (auto cit = catalog_map.find(initial_pending_id); cit != catalog_map.end()) {
+        if (!same_physical_model_path(init_phys_path, cit->second.model_path)) {
+          fail("vx serve: initial model ID '{}' ({}) collides with --models-dir catalog entry ({}); "
+               "pass a distinct --alias <id>",
+               initial_pending_id,
+               init_phys_path.empty() ? std::string("<mock>") : path_to_utf8(init_phys_path),
+               path_to_utf8(cit->second.model_path));
+        }
+      }
+    }
+
     // P1-3: Keep the initial model (including `--alias primary`) in the Router catalog so swapping A -> B -> primary succeeds!
     if (!http_catalog.empty() && !initial_reload_id.empty()) {
       bool exists_in_cat = false;
@@ -1902,7 +1947,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     };
     bool matched_initial_reload = false;
     bool need_fresh_discovery = false;
-    if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
+    if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
+      // Reload initial model (works for both single-model unload->load AND Router Mode A(--alias primary)->B->primary!)
+      next_a = a_serve;
+      matched_initial_reload = true;
+    } else if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
       // Trusted `--models-dir` catalog lookup by model ID
       const auto& b = cat_it->second;
       new_model = path_to_utf8(b.model_path);
@@ -1921,10 +1970,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (!vis_off && !next_a.has("mmproj") && !has_env_mm && !b.vision_path.empty()) {
         next_a.opt["auto-mmproj"] = path_to_utf8(b.vision_path);
       }
-    } else if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
-      // Reload initial model (works for both single-model unload->load AND Router Mode A(--alias primary)->B->primary!)
-      next_a = a_serve;
-      matched_initial_reload = true;
     } else {
       std::error_code ec;
       const bool path_exists = fs::exists(utf8_path(new_model), ec);
@@ -2308,8 +2353,16 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                     "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
               }
             }
+            const std::string actual_id = rt->api->model_id();
+            if (!catalog_map.empty() && !actual_id.empty()) {
+              if (auto cit = catalog_map.find(actual_id);
+                  cit != catalog_map.end() && !same_physical_model_path(init_phys_path, cit->second.model_path)) {
+                fail("initial model resolved ID '{}' collides with --models-dir catalog entry '{}'; pass a distinct --alias <id>",
+                     actual_id, path_to_utf8(cit->second.model_path));
+              }
+            }
             const std::string prev_pending = initial_reload_id;
-            initial_reload_id = rt->api->model_id();
+            initial_reload_id = actual_id;
             if (!http_catalog.empty() && !initial_reload_id.empty()) {
               HttpModelEntry init_entry;
               init_entry.id = initial_reload_id;
@@ -2974,6 +3027,7 @@ int cmd_ctl(const Args& a) {
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
     if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    else if (a.get("ctx-auto", "0") == "1") body["ctx"] = "auto";
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {

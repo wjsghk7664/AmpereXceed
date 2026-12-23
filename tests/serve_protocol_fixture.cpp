@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "gguf/gguf.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/bundle_discovery.h"
@@ -6715,12 +6716,20 @@ void test_v040_usability_suite() {
                 r_ui->body.find("window.addEventListener(\"storage\"") != std::string::npos &&
                 r_ui->body.find("makeMsgId") != std::string::npos &&
                 r_ui->body.find("activeTurn") != std::string::npos &&
-                r_ui->body.find("syncTurnToLiveChat") != std::string::npos &&
+                r_ui->body.find("withChatStoreLock") != std::string::npos &&
+                r_ui->body.find("navigator.locks") != std::string::npos &&
+                r_ui->body.find("parentUserMsgId") != std::string::npos &&
+                r_ui->body.find("isTurnStillValid") != std::string::npos &&
+                r_ui->body.find("commitTurnToLiveChat") != std::string::npos &&
+                r_ui->body.find("replaceMsgId") != std::string::npos &&
+                r_ui->body.find("sawDone && sawFinishReason") != std::string::npos &&
+                r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
+                r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
                 r_ui->body.find("isChatDeleted") != std::string::npos &&
                 r_ui->body.find("showErrorBanner") != std::string::npos &&
                 r_ui->body.find("if (ev && ev.error)") != std::string::npos &&
                 r_ui->body.find("touchChat(streamingChat)") == std::string::npos,
-            "v040: GET /ui serves hardened AmpereXceed WebUI with activeTurn binding, permanent tombstones, SSE error handling, editBanner");
+            "v040: GET /ui serves hardened AmpereXceed WebUI with Web Locks, parentUserMsgId/baseRev guard, non-destructive Regenerate, default_max_tokens>0");
     }
 
     // 2c. Publish active API -> /health becomes 200 ok; /v1/models & /api/tags list full multi-model catalog
@@ -8124,6 +8133,247 @@ void test_v040_usability_suite() {
       schedA.stop();
       schedB.stop();
       svr.stop();
+    }
+
+    // 8) Codex Round 2 Regressions (P0-1, P1-1, P1-3, P1-4, P1-6)
+    {
+      // 8a. R2-P0-1: Shared resolved model registry between list_cached_serve_models & remove_cached_serve_model
+      const fs::path r2base = fs::temp_directory_path() / "vx_ax_codex_r2_regs";
+      std::error_code r2_ec;
+      fs::remove_all(r2base, r2_ec);
+      const fs::path r2cache = r2base / "cache";
+      const fs::path r2org = r2base / "org";
+      fs::create_directories(r2cache / "org", r2_ec);
+      fs::create_directories(r2org, r2_ec);
+      {
+        std::ofstream(r2cache / "m.gguf", std::ios::binary) << "CACHE_M";
+        std::ofstream(r2org / "m.gguf", std::ios::binary) << "EXT_ORG_M";
+        std::ofstream(r2cache / "org" / "m-00001-of-00002.gguf", std::ios::binary) << "SPLIT1";
+        std::ofstream(r2cache / "org" / "m-00002-of-00002.gguf", std::ios::binary) << "SPLIT2";
+      }
+      const auto r2list = vx::serve::list_cached_serve_models({r2org}, r2cache);
+      std::set<std::string> r2ids;
+      for (const auto& item : r2list) r2ids.insert(item.id);
+      check(r2ids.count("cache/m") == 1 && r2ids.count("org/m") == 1 &&
+                r2ids.count("org/m-00001-of-00002") == 1,
+            "R2-P0-1: list_cached_serve_models assigns distinct final IDs cache/m, org/m, org/m-00001-of-00002");
+
+      std::string r2_rm_id, r2_rm_err;
+      check(!vx::serve::remove_cached_serve_model("org/m", r2_rm_id, r2_rm_err, r2cache, {r2org}) &&
+                fs::exists(r2org / "m.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec) &&
+                fs::exists(r2cache / "m.gguf", r2_ec),
+            "R2-P0-1: rm org/m refuses external model ID instead of falling through to cache split alias org/m");
+      check(vx::serve::remove_cached_serve_model("cache/m", r2_rm_id, r2_rm_err, r2cache, {r2org}) &&
+                r2_rm_id == "cache/m" &&
+                !fs::exists(r2cache / "m.gguf", r2_ec) &&
+                fs::exists(r2org / "m.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec),
+            "R2-P0-1: rm cache/m resolves disambiguated final ID and removes ONLY cache/m.gguf");
+
+      // 8b. R2-P1-1: ModelFiles::open() supports 4-6 digit case-insensitive split GGUF files
+      auto write_mini_gguf_shard = [](const fs::path& p, const std::string& tname) {
+        std::vector<uint8_t> buf;
+        auto push_u32 = [&](uint32_t v) {
+          for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_u64 = [&](uint64_t v) {
+          for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+        push_u32(3u);  // version 3
+        push_u64(1u);  // 1 tensor
+        push_u64(0u);  // 0 kv
+        push_u64(static_cast<uint64_t>(tname.size()));
+        buf.insert(buf.end(), tname.begin(), tname.end());
+        push_u32(1u);  // ndims = 1
+        push_u64(4u);  // ne[0] = 4 floats
+        push_u32(0u);  // GGML_TYPE_F32 = 0
+        push_u64(0u);  // offset = 0
+        while (buf.size() % 32u != 0u) buf.push_back(0u);
+        for (int i = 0; i < 16; ++i) buf.push_back(0u);  // 4 * sizeof(float)
+        std::ofstream os(p, std::ios::binary);
+        os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      };
+      const fs::path sp_dir = r2base / "splits";
+      fs::create_directories(sp_dir, r2_ec);
+      write_mini_gguf_shard(sp_dir / "demo-0001-of-0002.gguf", "t0");
+      write_mini_gguf_shard(sp_dir / "demo-0002-of-0002.gguf", "t1");
+      write_mini_gguf_shard(sp_dir / "UPDEMO-0001-OF-0002.GGUF", "u0");
+      write_mini_gguf_shard(sp_dir / "UPDEMO-0002-OF-0002.GGUF", "u1");
+      write_mini_gguf_shard(sp_dir / "six-000001-of-000002.gguf", "s0");
+      write_mini_gguf_shard(sp_dir / "six-000002-of-000002.gguf", "s1");
+      write_mini_gguf_shard(sp_dir / "miss-0001-of-0002.gguf", "m0");
+
+      {
+        const auto mf4 = vx::gguf::ModelFiles::open(sp_dir / "demo-0001-of-0002.gguf");
+        check(mf4.shards().size() == 2 && mf4.tensor("t0") != nullptr && mf4.tensor("t1") != nullptr,
+              "R2-P1-1: ModelFiles::open loads 4-digit split GGUF shards (demo-0001-of-0002 + 0002)");
+        const auto mf4_s2 = vx::gguf::ModelFiles::open(sp_dir / "demo-0002-of-0002.gguf");
+        check(mf4_s2.shards().size() == 2 && mf4_s2.tensor("t0") != nullptr && mf4_s2.tensor("t1") != nullptr,
+              "R2-P1-1: ModelFiles::open from shard 2 discovers shard 1 cleanly");
+        const auto mf_up = vx::gguf::ModelFiles::open(sp_dir / "UPDEMO-0001-OF-0002.GGUF");
+        check(mf_up.shards().size() == 2 && mf_up.tensor("u0") != nullptr && mf_up.tensor("u1") != nullptr,
+              "R2-P1-1: ModelFiles::open loads uppercase 4-digit split GGUF (UPDEMO-0001-OF-0002.GGUF)");
+        const auto mf6 = vx::gguf::ModelFiles::open(sp_dir / "six-000001-of-000002.gguf");
+        check(mf6.shards().size() == 2 && mf6.tensor("s0") != nullptr && mf6.tensor("s1") != nullptr,
+              "R2-P1-1: ModelFiles::open loads 6-digit split GGUF shards");
+        bool miss_threw = false;
+        std::string miss_msg;
+        try {
+          (void)vx::gguf::ModelFiles::open(sp_dir / "miss-0001-of-0002.gguf");
+        } catch (const std::exception& e) {
+          miss_threw = true;
+          miss_msg = e.what();
+        }
+        check(miss_threw && miss_msg.find("0002-of-0002") != std::string::npos,
+              "R2-P1-1: missing 4-digit split shard throws preserving 4-digit width in error path");
+      }
+
+      // 8c. R2-P1-4: Gemma 4 HF DFlash directory auto-discovery separation & --no-drafter guard
+      const fs::path g4_dir = r2base / "gemma4_bundle";
+      fs::create_directories(g4_dir / "gemma4-dflash-b16", r2_ec);
+      {
+        std::ofstream(g4_dir / "gemma4-26b-a4b.gguf", std::ios::binary) << "G4";
+        std::ofstream(g4_dir / "gemma4-dflash-b16" / "config.json", std::ios::binary) << R"({"hidden_size":2816})";
+        std::ofstream(g4_dir / "gemma4-dflash-b16" / "model.safetensors", std::ios::binary) << "SF";
+      }
+      const auto g4_b = vx::serve::discover_serve_bundle(g4_dir / "gemma4-26b-a4b.gguf", /*no_drafter=*/false, /*no_vision=*/false);
+      check(!g4_b.dflash_dir.empty() && g4_b.drafter_path.empty(),
+            "R2-P1-4: discover_serve_bundle routes adjacent Gemma 4 HF DFlash dir to dflash_dir (not drafter_path)");
+      const auto g4_b_off = vx::serve::discover_serve_bundle(g4_dir / "gemma4-26b-a4b.gguf", /*no_drafter=*/true, /*no_vision=*/false);
+      check(g4_b_off.dflash_dir.empty(),
+            "R2-P1-4: discover_serve_bundle suppresses dflash_dir when no_drafter=true");
+
+      // 8d. R2-P1-6: Multi-line TOML arrays with comments, trailing comma, and '#' inside quotes
+      {
+        const fs::path toml_ml = r2base / "multiline.toml";
+        {
+          std::ofstream tf(toml_ml);
+          tf << "# server config\n"
+             << "models_dir = [\n"
+             << "  \"tests\", # first root\n"
+             << "  \"scripts\", # second root\n"
+             << "  \"dir#with_hash\",\n"
+             << "]\n"
+             << "port = 9191 # inline comment\n";
+        }
+        std::map<std::string, std::string> cfg_kv;
+        std::string cfg_err;
+        check(vx::serve::load_serve_config_file(toml_ml, cfg_kv, cfg_err),
+              "R2-P1-6: load_serve_config_file parses multi-line TOML models_dir array with inline comments");
+        check(cfg_kv["models-dir"] == "tests\nscripts\ndir#with_hash" && cfg_kv["port"] == "9191",
+              "R2-P1-6: multi-line TOML models_dir preserves all entries and '#' inside quotes");
+
+        const fs::path toml_bad = r2base / "unterminated.toml";
+        {
+          std::ofstream tf(toml_bad);
+          tf << "models_dir = [\n  \"tests\",\n";
+        }
+        cfg_kv.clear();
+        cfg_err.clear();
+        check(!vx::serve::load_serve_config_file(toml_bad, cfg_kv, cfg_err) && !cfg_err.empty(),
+              "R2-P1-6: unterminated multi-line TOML array fails loudly with error");
+      }
+
+      // 8e. R2-P1-3: Single-model HttpServer enforces model-ID validation & Ollama `:latest` normalization whether loaded or unloaded
+      {
+        const std::string tmpl_src =
+            "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        auto vd = make_test_vocab(tmpl_src);
+        vx::serve::Tokenizer tok(vd);
+        vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+        auto trie = make_trie(tok);
+        ScriptedBackend be(tok.n_vocab(), tok.data().eos);
+        vx::serve::SchedConfig sc;
+        sc.max_active = 2;
+        sc.park_slots = 0;
+        vx::serve::Scheduler sched(be, sc);
+        vx::serve::ApiConfig ac;
+        ac.model_id = "primary";
+        vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+        vx::serve::HttpConfig hc;
+        hc.host = "127.0.0.1";
+        hc.port = 0;
+        hc.threads = 4;
+        vx::serve::HttpServer svr(api, hc);
+        std::atomic<int> reload_calls{0};
+        std::string last_reload_req;
+        svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+          publish(nullptr);
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+        });
+        svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+          reload_calls.fetch_add(1, std::memory_order_relaxed);
+          const auto j = json::parse(body);
+          last_reload_req = j.value("model", "");
+          if (last_reload_req != "primary") {
+            return vx::serve::HttpReply{404, "application/json", R"({"error":{"code":"model_not_found"}})"};
+          }
+          publish(&api);
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"primary"})"};
+        });
+        svr.start();
+
+        httplib::Client cli("127.0.0.1", svr.port());
+        cli.set_read_timeout(10);
+        auto set_ok = [&]() {
+          auto t_ok = tok.encode("ok", true);
+          t_ok.push_back(tok.data().eos);
+          be.set_script(t_ok);
+        };
+
+        // Loaded state: Ollama `:latest` -> 200; OpenAI `:latest` -> 404; unknown `secondary` -> 404 everywhere (incl. /api/show)
+        set_ok();
+        auto r_og = cli.Post("/api/generate", R"({"model":"primary:latest","prompt":"hi","stream":false})", "application/json");
+        check(r_og && r_og->status == 200, "R2-P1-3: loaded single-model /api/generate primary:latest -> 200");
+        auto r_sh_ok = cli.Post("/api/show", R"({"name":"primary:latest"})", "application/json");
+        check(r_sh_ok && r_sh_ok->status == 200, "R2-P1-3: loaded single-model /api/show primary:latest -> 200");
+        auto r_sh_bad = cli.Post("/api/show", R"({"name":"secondary"})", "application/json");
+        check(r_sh_bad && r_sh_bad->status == 404 && json::parse(r_sh_bad->body)["error"]["code"] == "model_not_found",
+              "R2-P1-3: loaded single-model /api/show unknown secondary -> 404");
+        auto r_oc_bad = cli.Post("/api/chat", R"({"model":"secondary","messages":[{"role":"user","content":"hi"}],"stream":false})", "application/json");
+        check(r_oc_bad && r_oc_bad->status == 404 && json::parse(r_oc_bad->body)["error"]["code"] == "model_not_found",
+              "R2-P1-3: loaded single-model /api/chat unknown secondary -> 404");
+        auto r_oa_tag = cli.Post("/v1/chat/completions", R"({"model":"primary:latest","messages":[{"role":"user","content":"hi"}],"temperature":0})", "application/json");
+        check(r_oa_tag && r_oa_tag->status == 404 && json::parse(r_oa_tag->body)["error"]["code"] == "model_not_found",
+              "R2-P1-3: loaded single-model OpenAI route does NOT strip Ollama :latest suffix -> 404");
+        auto r_oa_bad = cli.Post("/v1/chat/completions", R"({"model":"secondary","messages":[{"role":"user","content":"hi"}],"temperature":0})", "application/json");
+        check(r_oa_bad && r_oa_bad->status == 404 && json::parse(r_oa_bad->body)["error"]["code"] == "model_not_found",
+              "R2-P1-3: loaded single-model /v1/chat/completions unknown secondary -> 404");
+
+        // Unloaded state: unknown `secondary` & OpenAI `primary:latest` return 404 WITHOUT calling swap; Ollama `primary:latest` reloads normalized `primary`!
+        auto r_un = cli.Post("/v1/models/unload", "{}", "application/json");
+        check(r_un && r_un->status == 200, "R2-P1-3: single-model unload -> 200");
+        const int calls_before = reload_calls.load();
+        auto r_un_bad = cli.Post("/api/chat", R"({"model":"secondary","messages":[{"role":"user","content":"hi"}],"stream":false})", "application/json");
+        check(r_un_bad && r_un_bad->status == 404 && reload_calls.load() == calls_before,
+              "R2-P1-3: unloaded single-model /api/chat unknown secondary -> 404 without invoking swap");
+        auto r_un_oa_tag = cli.Post("/v1/chat/completions", R"({"model":"primary:latest","messages":[{"role":"user","content":"hi"}],"temperature":0})", "application/json");
+        check(r_un_oa_tag && r_un_oa_tag->status == 404 && reload_calls.load() == calls_before,
+              "R2-P1-3: unloaded single-model OpenAI primary:latest -> 404 without invoking swap");
+
+        set_ok();
+        auto r_un_og = cli.Post("/api/generate", R"({"model":"primary:latest","prompt":"hi","stream":false})", "application/json");
+        check(r_un_og && r_un_og->status == 200 && reload_calls.load() == calls_before + 1 && last_reload_req == "primary",
+              "R2-P1-3: unloaded single-model /api/generate primary:latest reloads normalized 'primary' -> 200");
+
+        // Unload again -> exact OpenAI `primary` reloads cleanly -> 200
+        check(cli.Post("/v1/models/unload", "{}", "application/json")->status == 200, "R2-P1-3: second unload -> 200");
+        set_ok();
+        auto r_un_oa_ok = cli.Post("/v1/chat/completions", R"({"model":"primary","messages":[{"role":"user","content":"hi"}],"temperature":0})", "application/json");
+        check(r_un_oa_ok && r_un_oa_ok->status == 200 && last_reload_req == "primary",
+              "R2-P1-3: unloaded single-model /v1/chat/completions primary reloads -> 200");
+
+        sched.stop();
+        svr.stop();
+      }
+
+      fs::remove_all(r2base, r2_ec);
     }
   }
 }

@@ -50,7 +50,8 @@ struct Gemma4Config {
   double expert_vram_gb = -1.0;         // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;         // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false;
-  std::string drafter_path;             // optional DFlash GGUF path ("" = none unless VX_DFLASH_MODEL/VX_DRAFTER set)
+  std::string drafter_path;             // optional DFlash GGUF/HF dir path ("" = none unless VX_DFLASH_MODEL/VX_DRAFTER set)
+  bool drafter_is_auto = false;         // true when drafter_path came from bundle auto-discovery (incompatible -> skip gracefully)
   int draft_depth = 15;                 // max speculative draft tokens (DFlash B-1 or Suffix)
   bool draft_depth_explicit = false;
   int load_threads = 0;                 // 0 = auto CPU thread count

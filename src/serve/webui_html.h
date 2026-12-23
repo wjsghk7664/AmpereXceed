@@ -298,25 +298,73 @@ function touchChat(c){
   c.rev = (Number.isFinite(c.rev) ? c.rev : 0) + 1;
   c.updatedAt = Date.now();
 }
-function syncTurnToLiveChat(turn, snapshotMsg, doTouch = false){
-  if (!turn || isChatDeleted(turn.chatId)) return null;
-  const liveChat = chats.find(x => x.id === turn.chatId);
-  if (!liveChat) return null;
-  let liveMsg = liveChat.messages.find(m => m.id === turn.msgId);
-  if (!liveMsg){
-    liveMsg = Object.assign({}, snapshotMsg, {
-      id: turn.msgId,
-      tool_calls: Array.isArray(snapshotMsg.tool_calls) ? snapshotMsg.tool_calls.slice() : []
-    });
-    liveChat.messages.push(liveMsg);
-  } else {
-    liveMsg.text = snapshotMsg.text;
-    liveMsg.reasoning = snapshotMsg.reasoning;
-    liveMsg.tool_calls = Array.isArray(snapshotMsg.tool_calls) ? snapshotMsg.tool_calls.slice() : [];
-    liveMsg.thinkSec = snapshotMsg.thinkSec;
-    liveMsg.meta = snapshotMsg.meta;
+let _storeLockTail = Promise.resolve();
+function withChatStoreLock(fn){
+  const run = () => {
+    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function"){
+      return navigator.locks.request("ax_chat_store", () => fn());
+    }
+    return Promise.resolve().then(fn);
+  };
+  const p = _storeLockTail.then(run, run);
+  _storeLockTail = p.catch(() => {});
+  return p;
+}
+function refreshChatsFromStorage(){
+  const merged = mergeChatsWithStorage(chats, deletedChats);
+  chats = merged.mergedChats;
+  deletedChats = merged.mergedDeleted;
+  if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
+  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+}
+function writeChatsToStorage(){
+  try {
+    localStorage.setItem("ax_chats", JSON.stringify(chats));
+    localStorage.setItem("ax_deleted_chats", JSON.stringify(deletedChats));
+  } catch (e) {
+    const b = $("loadBanner");
+    if (b) {
+      b.textContent = lang === "ko"
+        ? "브라우저 저장 공간이 가득 찼습니다 — 오래된 대화를 내보내거나 삭제해 주세요."
+        : "Browser storage is full — export or delete old chats to continue saving.";
+      b.classList.add("show");
+    }
   }
-  if (doTouch) touchChat(liveChat);
+}
+function isTurnStillValid(turn, liveChat){
+  if (!turn || turn.dropped || isChatDeleted(turn.chatId)) return false;
+  const c = liveChat || chats.find(x => x.id === turn.chatId);
+  if (!c) return false;
+  if (Number.isFinite(turn.baseRev) && c.rev !== turn.baseRev) return false;
+  const msgs = Array.isArray(c.messages) ? c.messages : [];
+  if (turn.replaceMsgId){
+    if (!msgs.length || msgs[msgs.length - 1].id !== turn.replaceMsgId) return false;
+    if (turn.parentUserMsgId && (msgs.length < 2 || msgs[msgs.length - 2].id !== turn.parentUserMsgId)) return false;
+    return true;
+  }
+  if (turn.parentUserMsgId){
+    if (!msgs.length || msgs[msgs.length - 1].id !== turn.parentUserMsgId) return false;
+  } else if (msgs.length > 0){
+    return false;
+  }
+  return true;
+}
+function commitTurnToLiveChat(turn, snapshotMsg){
+  if (!turn) return null;
+  const liveChat = chats.find(x => x.id === turn.chatId);
+  if (!liveChat || !isTurnStillValid(turn, liveChat)) return null;
+  const finalMsg = Object.assign({}, snapshotMsg, {
+    id: turn.msgId,
+    tool_calls: Array.isArray(snapshotMsg.tool_calls) ? snapshotMsg.tool_calls.slice() : []
+  });
+  if (turn.replaceMsgId){
+    const idx = liveChat.messages.findIndex(m => m.id === turn.replaceMsgId);
+    if (idx < 0) return null;
+    liveChat.messages[idx] = finalMsg;
+  } else {
+    liveChat.messages.push(finalMsg);
+  }
+  touchChat(liveChat);
   return liveChat;
 }
 function showErrorBanner(msg){
@@ -338,7 +386,8 @@ if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1,
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
-let activeTurn = null;    // { chatId, msgId, draft }
+let activeTurn = null;    // { chatId, msgId, parentUserMsgId, replaceMsgId, baseRev, draft, dropped, wrap, bodyEl, thinkDetails, thinkBody, thinkSum }
+let sendingTurn = false;
 let abortCtrl = null;
 let serverInfo = { model: "default", vision: false, max_context: 4096, loaded: true };
 let modelLoadedMap = {};
@@ -349,23 +398,8 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
 function saveChats(){
-  const merged = mergeChatsWithStorage(chats, deletedChats);
-  chats = merged.mergedChats;
-  deletedChats = merged.mergedDeleted;
-  if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
-  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
-  try {
-    localStorage.setItem("ax_chats", JSON.stringify(chats));
-    localStorage.setItem("ax_deleted_chats", JSON.stringify(deletedChats));
-  } catch (e) {
-    const b = $("loadBanner");
-    if (b) {
-      b.textContent = lang === "ko"
-        ? "브라우저 저장 공간이 가득 찼습니다 — 오래된 대화를 내보내거나 삭제해 주세요."
-        : "Browser storage is full — export or delete old chats to continue saving.";
-      b.classList.add("show");
-    }
-  }
+  refreshChatsFromStorage();
+  writeChatsToStorage();
 }
 function clearEditMode(resetDraft = false){
   editingState = null;
@@ -525,16 +559,26 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
-      const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
-      if (deletingEdited || c.id === activeChatId) {
+      const targetId = c.id;
+      const deletingEdited = Boolean(editingState && editingState.chatId === targetId);
+      if (deletingEdited || targetId === activeChatId) {
         clearEditMode(deletingEdited);
       }
-      deletedChats[c.id] = Date.now();
-      if (activeTurn && activeTurn.chatId === c.id && abortCtrl) abortCtrl.abort();
-      chats = chats.filter(x => x.id !== c.id);
+      deletedChats[targetId] = Date.now();
+      if (activeTurn && activeTurn.chatId === targetId){
+        activeTurn.dropped = true;
+        if (abortCtrl) abortCtrl.abort();
+      }
+      chats = chats.filter(x => x.id !== targetId);
       if (!chats.length) chats.push({ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() });
-      if (activeChatId === c.id) activeChatId = chats[0].id;
-      saveChats(); renderSidebar(); renderChat();
+      if (activeChatId === targetId) activeChatId = chats[0].id;
+      renderSidebar(); renderChat();
+      withChatStoreLock(() => {
+        deletedChats[targetId] = Math.max(deletedChats[targetId] || 0, Date.now());
+        refreshChatsFromStorage();
+        writeChatsToStorage();
+        renderSidebar(); renderChat();
+      });
     };
     item.onclick = () => {
       if (editingState && editingState.chatId !== c.id) clearEditMode(true);
@@ -549,7 +593,7 @@ function wireCopyButtons(container, blocks){
   }
 }
 
-function buildMsgNode(msg, idx){
+function buildMsgNode(msg, idx, isLiveDraft = false){
   const d = document.createElement("div");
   d.className = "msg " + msg.role;
   const head = document.createElement("div");
@@ -572,7 +616,7 @@ function buildMsgNode(msg, idx){
     edBtn.className = "msg-act";
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
-      if (abortCtrl) return;
+      if (abortCtrl || sendingTurn) return;
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
@@ -580,18 +624,27 @@ function buildMsgNode(msg, idx){
       promptEl.focus();
     };
     acts.appendChild(edBtn);
-  } else if (idx === activeChat().messages.length - 1){
+  } else if (!isLiveDraft && idx === activeChat().messages.length - 1){
     const rgBtn = document.createElement("button");
     rgBtn.className = "msg-act";
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
-      if (abortCtrl) return;
+      if (abortCtrl || sendingTurn) return;
+      clearErrorBanner();
       clearEditMode(Boolean(editingState));
       const ac = activeChat();
-      ac.messages.pop();
-      touchChat(ac);
-      saveChats(); renderChat();
-      runAssistantTurn();
+      const last = ac && ac.messages.length ? ac.messages[ac.messages.length - 1] : null;
+      if (!last || last.role !== "assistant") return;
+      const prevUser = (ac.messages.length >= 2 && ac.messages[ac.messages.length - 2].role === "user")
+        ? ac.messages[ac.messages.length - 2]
+        : null;
+      // Keep the previous good assistant answer intact in memory & localStorage until regeneration succeeds!
+      runAssistantTurn({
+        chatId: ac.id,
+        parentUserMsgId: prevUser ? prevUser.id : null,
+        baseRev: ac.rev,
+        replaceMsgId: last.id
+      });
     };
     acts.appendChild(rgBtn);
   }
@@ -660,11 +713,33 @@ function buildMsgNode(msg, idx){
 function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
-  if (!c.messages.length){
+  const showLiveTurn = Boolean(activeTurn && activeTurn.chatId === c.id && !activeTurn.dropped);
+  if (!c.messages.length && !showLiveTurn){
     chatEl.innerHTML = `<div class="empty"><h2>${t("emptyTitle")}</h2><p>${t("emptyDesc")}</p></div>`;
     return;
   }
-  c.messages.forEach((m, i) => chatEl.appendChild(buildMsgNode(m, i).wrap));
+  c.messages.forEach((m, i) => {
+    if (showLiveTurn && activeTurn.replaceMsgId && m.id === activeTurn.replaceMsgId){
+      const built = buildMsgNode(activeTurn.draft, i, true);
+      activeTurn.wrap = built.wrap;
+      activeTurn.bodyEl = built.body;
+      activeTurn.thinkDetails = built.thinkDetails;
+      activeTurn.thinkBody = built.thinkBody;
+      activeTurn.thinkSum = built.thinkSum;
+      chatEl.appendChild(built.wrap);
+    } else {
+      chatEl.appendChild(buildMsgNode(m, i, false).wrap);
+    }
+  });
+  if (showLiveTurn && !activeTurn.replaceMsgId){
+    const built = buildMsgNode(activeTurn.draft, c.messages.length, true);
+    activeTurn.wrap = built.wrap;
+    activeTurn.bodyEl = built.body;
+    activeTurn.thinkDetails = built.thinkDetails;
+    activeTurn.thinkBody = built.thinkBody;
+    activeTurn.thinkSum = built.thinkSum;
+    chatEl.appendChild(built.wrap);
+  }
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
@@ -719,7 +794,7 @@ function authHeaders(){
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
     if (d.max_context) $("maxTok").max = String(d.max_context);
-    if (d.default_max_tokens && !$("maxTok").dataset.touched){
+    if (Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0 && !$("maxTok").dataset.touched){
       const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
       $("maxTok").value = String(cap);
     }
@@ -798,14 +873,20 @@ async function ensureModelLoaded(modelId, signal){
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(){
-  const turnChatId = activeChatId;
+    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(opts = {}){
+  const turnChatId = opts.chatId || activeChatId;
   const c0 = chats.find(x => x.id === turnChatId);
   if (!c0 || isChatDeleted(turnChatId)) return;
+  const replaceMsgId = opts.replaceMsgId || null;
+  const parentUserMsgId = (opts.parentUserMsgId !== undefined)
+    ? opts.parentUserMsgId
+    : (c0.messages.length ? c0.messages[c0.messages.length - 1].id : null);
+  const baseRev = Number.isFinite(opts.baseRev) ? opts.baseRev : c0.rev;
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
   for (const m of c0.messages){
+    if (replaceMsgId && m.id === replaceMsgId) continue;
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -821,25 +902,35 @@ async function ensureModelLoaded(modelId, signal){
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
   const msgId = makeMsgId();
   const draftMsg = { id: msgId, role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
-  const turn = { chatId: turnChatId, msgId, draft: draftMsg };
-  c0.messages.push(Object.assign({}, draftMsg, { tool_calls: [] }));
-  touchChat(c0);
-  saveChats();
-  renderChat();
-  const nodes = chatEl.querySelectorAll(".msg.assistant");
-  const wrap = nodes.length ? nodes[nodes.length - 1] : null;
-  const bodyEl = wrap ? wrap.querySelector(".md") : null;
-  let thinkDetails = null, thinkBody = null, thinkSum = null;
+  const turn = {
+    chatId: turnChatId,
+    msgId,
+    parentUserMsgId,
+    replaceMsgId,
+    baseRev,
+    draft: draftMsg,
+    dropped: false,
+    wrap: null,
+    bodyEl: null,
+    thinkDetails: null,
+    thinkBody: null,
+    thinkSum: null
+  };
   let thinkT0 = 0;
   let turnError = null;
+  let aborted = false;
+  let sawDone = false;
+  let sawFinishReason = false;
 
   activeTurn = turn;
-  abortCtrl = new AbortController();
+  const turnAbortCtrl = new AbortController();
+  abortCtrl = turnAbortCtrl;
   sendBtn.textContent = t("stop");
   sendBtn.className = "danger";
+  renderChat();
 
   try {
-    await ensureModelLoaded(chosenModel, abortCtrl.signal);
+    await ensureModelLoaded(chosenModel, turnAbortCtrl.signal);
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -850,9 +941,10 @@ async function ensureModelLoaded(modelId, signal){
       top_k: parseInt($("topK").value || "0", 10),
       min_p: parseFloat($("minP").value || "0"),
       repeat_penalty: parseFloat($("repPen").value || "1"),
-      max_tokens: parseInt($("maxTok").value || "4096", 10),
       reasoning_effort: $("reasonSel").value || "auto"
     };
+    const parsedMaxTok = parseInt($("maxTok").value || "", 10);
+    if (Number.isFinite(parsedMaxTok) && parsedMaxTok >= 1) reqBody.max_tokens = parsedMaxTok;
     const seedStr = ($("seedBox").value || "").trim();
     if (seedStr !== "") reqBody.seed = parseInt(seedStr, 10);
     const rawSchema = ($("schemaBox").value || "").trim();
@@ -861,7 +953,7 @@ async function ensureModelLoaded(modelId, signal){
     }
 
     const resp = await fetch("/v1/chat/completions", {
-      method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: abortCtrl.signal
+      method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: turnAbortCtrl.signal
     });
     if (!resp.ok){
       turnError = `HTTP ${resp.status}: ` + await resp.text();
@@ -870,16 +962,16 @@ async function ensureModelLoaded(modelId, signal){
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
-    const isDomAttached = () => activeChatId === turnChatId && bodyEl && bodyEl.isConnected;
+    const isDomAttached = () => !turn.dropped && activeChatId === turnChatId && turn.bodyEl && turn.bodyEl.isConnected;
     const paintMd = () => {
       if (!isDomAttached()) return;
       const r = renderMarkdown(draftMsg.text);
-      bodyEl.innerHTML = r.html;
-      wireCopyButtons(bodyEl, r.blocks);
+      turn.bodyEl.innerHTML = r.html;
+      wireCopyButtons(turn.bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
     };
     let sseErr = false;
-    while (!sseErr){
+    while (!sseErr && !turn.dropped){
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -890,7 +982,7 @@ async function ensureModelLoaded(modelId, signal){
         for (const line of frame.split("\n")){
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
+          if (payload === "[DONE]"){ sawDone = true; continue; }
           const ev = JSON.parse(payload);
           if (ev && ev.error){
             turnError = (typeof ev.error === "string") ? ev.error : (ev.error.message || JSON.stringify(ev.error));
@@ -899,44 +991,44 @@ async function ensureModelLoaded(modelId, signal){
             break;
           }
           if (ev.choices && ev.choices.length){
+            if (typeof ev.choices[0].finish_reason === "string" && ev.choices[0].finish_reason.length > 0){
+              sawFinishReason = true;
+            }
             const delta = ev.choices[0].delta || {};
             if (delta.reasoning_content){
               draftMsg.reasoning += delta.reasoning_content;
               if (!thinkT0) thinkT0 = performance.now();
               draftMsg.thinkSec = (performance.now() - thinkT0) / 1000;
-              syncTurnToLiveChat(turn, draftMsg, false);
               if (isDomAttached()){
-                if (!thinkDetails){
-                  thinkDetails = document.createElement("details");
-                  thinkDetails.className = "think";
-                  thinkDetails.open = true;
-                  thinkSum = document.createElement("summary");
-                  thinkBody = document.createElement("div");
-                  thinkBody.className = "think-body";
-                  thinkDetails.appendChild(thinkSum);
-                  thinkDetails.appendChild(thinkBody);
-                  wrap.insertBefore(thinkDetails, bodyEl);
+                if (!turn.thinkDetails){
+                  turn.thinkDetails = document.createElement("details");
+                  turn.thinkDetails.className = "think";
+                  turn.thinkDetails.open = true;
+                  turn.thinkSum = document.createElement("summary");
+                  turn.thinkBody = document.createElement("div");
+                  turn.thinkBody.className = "think-body";
+                  turn.thinkDetails.appendChild(turn.thinkSum);
+                  turn.thinkDetails.appendChild(turn.thinkBody);
+                  turn.wrap.insertBefore(turn.thinkDetails, turn.bodyEl);
                 }
-                thinkSum.textContent = `${t("thinking")} (${draftMsg.thinkSec.toFixed(1)}s)`;
-                thinkBody.textContent = draftMsg.reasoning;
+                turn.thinkSum.textContent = `${t("thinking")} (${draftMsg.thinkSec.toFixed(1)}s)`;
+                turn.thinkBody.textContent = draftMsg.reasoning;
               }
             }
             if (delta.content){
-              if (thinkDetails && thinkDetails.open && !draftMsg.text) thinkDetails.open = false;
+              if (turn.thinkDetails && turn.thinkDetails.open && !draftMsg.text) turn.thinkDetails.open = false;
               draftMsg.text += delta.content;
-              syncTurnToLiveChat(turn, draftMsg, false);
               const now = performance.now();
               if (now - renderTick > 45){ renderTick = now; paintMd(); }
             }
             if (delta.tool_calls && delta.tool_calls.length){
               for (const tc of delta.tool_calls) draftMsg.tool_calls.push(tc);
-              syncTurnToLiveChat(turn, draftMsg, false);
             }
           }
           if (ev.meta_info) finalMeta = ev.meta_info;
           if (ev.usage) finalUsage = ev.usage;
         }
-        if (sseErr) break;
+        if (sseErr || turn.dropped) break;
       }
     }
     paintMd();
@@ -945,51 +1037,71 @@ async function ensureModelLoaded(modelId, signal){
       draftMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
     }
   } catch (e){
-    if (e && e.name !== "AbortError") turnError = e.message || String(e);
+    if (e && e.name === "AbortError") aborted = true;
+    else turnError = e.message || String(e);
   } finally {
+    if (turnAbortCtrl.signal.aborted) aborted = true;
     abortCtrl = null;
     activeTurn = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
     const hasPayload = Boolean(draftMsg.text || draftMsg.reasoning || draftMsg.tool_calls.length);
     if (turnError) showErrorBanner("Error: " + turnError);
-    if (!isChatDeleted(turnChatId)){
-      const liveChat = chats.find(x => x.id === turnChatId);
-      if (liveChat){
-        if (turnError && !hasPayload){
-          liveChat.messages = liveChat.messages.filter(m => m.id !== msgId);
-          touchChat(liveChat);
-        } else {
-          syncTurnToLiveChat(turn, draftMsg, true);
+    // P1-7 + BX P0-5 + CX-R4 P0-1 + R2-P0-2: Never persist empty assistant messages; on Regenerate ONLY replace old
+    // answer when !turnError && !aborted && sawDone && sawFinishReason && hasPayload; serialize commit under Web Locks!
+    const regenComplete = !turnError && !aborted && sawDone && sawFinishReason && hasPayload;
+    const shouldCommit = !turn.dropped && (turn.replaceMsgId ? regenComplete : hasPayload);
+    await withChatStoreLock(() => {
+      refreshChatsFromStorage();
+      if (shouldCommit){
+        const liveChat = chats.find(x => x.id === turnChatId);
+        if (liveChat && isTurnStillValid(turn, liveChat)){
+          commitTurnToLiveChat(turn, draftMsg);
+          writeChatsToStorage();
         }
       }
-    }
-    saveChats(); renderSidebar(); renderChat(); pollStatus();
+    });
+    renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
 }
 
-function sendOrStop(){
+async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
+  if (sendingTurn) return;
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
+  sendingTurn = true;
   clearErrorBanner();
-  const c = activeChat();
-  if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
-    c.messages = c.messages.slice(0, editingState.index);
-    clearEditMode(false);
-  } else if (editingState && editingState.chatId !== c.id) {
-    clearEditMode(false);
-  }
-  if (!c.title) c.title = (text || "Image chat").slice(0, 34);
-  c.messages.push({ id: makeMsgId(), role: "user", text, images: pendingImages.slice() });
-  touchChat(c);
+  const targetChatId = activeChatId;
+  const editSnap = editingState ? { chatId: editingState.chatId, index: editingState.index } : null;
+  const imgs = pendingImages.slice();
+  clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(); renderSidebar(); renderChat();
-  runAssistantTurn();
+  let turnInit = null;
+  try {
+    await withChatStoreLock(() => {
+      refreshChatsFromStorage();
+      const c = chats.find(x => x.id === targetChatId) || activeChat();
+      if (editSnap && editSnap.chatId === c.id && editSnap.index >= 0 && editSnap.index < c.messages.length){
+        c.messages = c.messages.slice(0, editSnap.index);
+      }
+      if (!c.title) c.title = (text || "Image chat").slice(0, 34);
+      const userMsg = { id: makeMsgId(), role: "user", text, images: imgs };
+      c.messages.push(userMsg);
+      touchChat(c);
+      activeChatId = c.id;
+      writeChatsToStorage();
+      turnInit = { chatId: c.id, parentUserMsgId: userMsg.id, baseRev: c.rev, replaceMsgId: null };
+    });
+  } finally {
+    sendingTurn = false;
+  }
+  renderSidebar(); renderChat();
+  if (turnInit) await runAssistantTurn(turnInit);
 }
 
 sendBtn.onclick = sendOrStop;
@@ -1022,8 +1134,14 @@ $("newChatBtn").onclick = () => {
   clearEditMode(Boolean(editingState));
   const nc = { id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() };
   chats.unshift(nc); activeChatId = nc.id;
-  saveChats(); renderSidebar(); renderChat();
+  renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
+  withChatStoreLock(() => {
+    refreshChatsFromStorage();
+    if (!chats.some(x => x.id === nc.id)) chats.unshift(nc);
+    writeChatsToStorage();
+    renderSidebar();
+  });
 };
 $("exportMdBtn").onclick = () => {
   const c = activeChat();
@@ -1062,20 +1180,13 @@ window.addEventListener("storage", e => {
   if (e.key === "ax_lang" && e.newValue){ lang = e.newValue; applyI18n(); renderSidebar(); return; }
   if (e.key === "ax_theme" && e.newValue){ theme = e.newValue; applyTheme(); return; }
   if (e.key === "ax_chats" || e.key === "ax_deleted_chats"){
-    const merged = mergeChatsWithStorage(chats, deletedChats);
-    chats = merged.mergedChats;
-    deletedChats = merged.mergedDeleted;
-    if (activeTurn){
-      if (isChatDeleted(activeTurn.chatId)){
-        if (abortCtrl) abortCtrl.abort();
-      } else {
-        syncTurnToLiveChat(activeTurn, activeTurn.draft, false);
-      }
+    refreshChatsFromStorage();
+    if (activeTurn && !isTurnStillValid(activeTurn)){
+      activeTurn.dropped = true;
+      if (abortCtrl) abortCtrl.abort();
     }
-    if (!chats.length) chats = [{ id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: Date.now() }];
-    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
     renderSidebar();
-    if (!abortCtrl || !activeTurn || activeChatId !== activeTurn.chatId) renderChat();
+    if (!abortCtrl || !activeTurn || activeTurn.dropped || activeChatId !== activeTurn.chatId) renderChat();
   }
 });
 

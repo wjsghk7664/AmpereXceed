@@ -739,32 +739,39 @@ struct Gemma4Engine::Impl {
       }
     }
     if (!df_path.empty() && !is_off(df_path) && cfg.draft_depth > 0) {
+      const bool strict_drafter = !cfg.drafter_path.empty() && !cfg.drafter_is_auto;
       std::error_code ec;
       const auto p = platform::utf8_path(df_path);
-      if (is_dflash_safetensors_dir(p)) {
-        const DFlashSpec sp = parse_dflash_safetensors_spec(p);
-        if (sp.n_embd == hp.n_embd) {
-          dflash_sf_dir = p;
-        } else if (!cfg.drafter_path.empty()) {
-          vx::fail("gemma4: DFlash SafeTensors drafter '{}' hidden_size {} != model n_embd {}",
-                   df_path, sp.n_embd, hp.n_embd);
-        }
-      } else if (std::filesystem::is_regular_file(p, ec)) {
-        auto cand = std::make_unique<gguf::ModelFiles>(gguf::ModelFiles::open(p));
-        if (is_dflash_gguf(*cand)) {
-          const auto* emb_kv = cand->kv("dflash.embedding_length");
-          const int df_emb = emb_kv ? static_cast<int>(emb_kv->as_int()) : 0;
-          if (df_emb == hp.n_embd) {
-            dflash_mf = std::move(cand);
-          } else if (!cfg.drafter_path.empty()) {
-            vx::fail("gemma4: DFlash drafter '{}' embedding_length {} != model n_embd {}",
-                     df_path, df_emb, hp.n_embd);
+      try {
+        if (is_dflash_safetensors_dir(p)) {
+          const DFlashSpec sp = parse_dflash_safetensors_spec(p);
+          if (sp.n_embd == hp.n_embd) {
+            dflash_sf_dir = p;
+          } else if (strict_drafter) {
+            vx::fail("gemma4: DFlash SafeTensors drafter '{}' hidden_size {} != model n_embd {}",
+                     df_path, sp.n_embd, hp.n_embd);
           }
-        } else if (!cfg.drafter_path.empty()) {
-          vx::fail("gemma4: --drafter '{}' is not a valid DFlash GGUF or SafeTensors directory", df_path);
+        } else if (std::filesystem::is_regular_file(p, ec)) {
+          auto cand = std::make_unique<gguf::ModelFiles>(gguf::ModelFiles::open(p));
+          if (is_dflash_gguf(*cand)) {
+            const auto* emb_kv = cand->kv("dflash.embedding_length");
+            const int df_emb = emb_kv ? static_cast<int>(emb_kv->as_int()) : 0;
+            if (df_emb == hp.n_embd) {
+              dflash_mf = std::move(cand);
+            } else if (strict_drafter) {
+              vx::fail("gemma4: DFlash drafter '{}' embedding_length {} != model n_embd {}",
+                       df_path, df_emb, hp.n_embd);
+            }
+          } else if (strict_drafter) {
+            vx::fail("gemma4: --drafter '{}' is not a valid DFlash GGUF or SafeTensors directory", df_path);
+          }
+        } else if (strict_drafter) {
+          vx::fail("gemma4: --drafter '{}' does not exist (expected DFlash .gguf or HF SafeTensors dir with config.json + model.safetensors)", df_path);
         }
-      } else if (!cfg.drafter_path.empty()) {
-        vx::fail("gemma4: --drafter '{}' does not exist (expected DFlash .gguf or HF SafeTensors dir with config.json + model.safetensors)", df_path);
+      } catch (const std::exception& e) {
+        if (strict_drafter) throw;
+        std::fprintf(stderr, "gemma4: skipping incompatible auto-discovered drafter '%s': %s\n",
+                     df_path.c_str(), e.what());
       }
     }
 

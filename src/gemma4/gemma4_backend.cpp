@@ -1487,10 +1487,30 @@ Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,
     if (c.load_threads < 0) fail("gemma4: --load-threads {}: expected >= 0", c.load_threads);
   }
 
+  auto is_disable_drafter = [](std::string_view sv) -> bool {
+    std::string lo;
+    lo.reserve(sv.size());
+    for (unsigned char ch : sv) lo.push_back(static_cast<char>(std::tolower(ch)));
+    return lo == "0" || lo == "off" || lo == "none" || lo == "false" || lo == "disabled";
+  };
+  c.drafter_is_auto = false;
   if (has_opt(norm, "drafter")) c.drafter_path = get_opt(norm, "drafter");
   else if (has_opt(norm, "dflash")) c.drafter_path = get_opt(norm, "dflash");
   else if (const auto env_g4 = platform::env_utf8("VX_G4_DFLASH"); env_g4 && !env_g4->empty()) c.drafter_path = *env_g4;
+  else if (const auto env_d1 = platform::env_utf8("VX_DFLASH_MODEL"); env_d1 && !env_d1->empty()) c.drafter_path = *env_d1;
+  else if (const auto env_d2 = platform::env_utf8("VX_DFLASH2_MODEL"); env_d2 && !env_d2->empty()) c.drafter_path = *env_d2;
   else if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) c.drafter_path = *env_dr;
+  else if (has_opt(norm, "auto-dflash-dir")) {
+    c.drafter_path = get_opt(norm, "auto-dflash-dir");
+    c.drafter_is_auto = true;
+  } else if (has_opt(norm, "auto-drafter")) {
+    c.drafter_path = get_opt(norm, "auto-drafter");
+    c.drafter_is_auto = true;
+  }
+  if (!c.drafter_path.empty() && is_disable_drafter(c.drafter_path)) {
+    c.drafter_path = "none";
+    c.drafter_is_auto = false;
+  }
 
   c.draft_depth = default_draft_depth;
   if (has_opt(norm, "draft")) {
@@ -1509,7 +1529,10 @@ Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,
   const bool no_draft = flag_on(norm, "no-spec") || flag_on(norm, "no-drafter");
   if (no_draft || c.draft_depth == 0) {
     c.draft_depth = 0;
-    if (no_draft) c.drafter_path = "none";
+    if (no_draft) {
+      c.drafter_path = "none";
+      c.drafter_is_auto = false;
+    }
   }
 
   if (sel.mode == kern::Mode::Exact) {

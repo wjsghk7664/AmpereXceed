@@ -695,23 +695,43 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
   return out;
 }
 
-std::vector<CachedServeModelInfo> list_cached_serve_models(
+struct ResolvedServeModelEntry {
+  std::string final_id;
+  bool is_cache = false;
+  fs::path root_dir;
+  DiscoveredServeBundle bundle;
+  int64_t modified_unix = 0;
+};
+
+// Shared resolved model registry used identically by BOTH `list_cached_serve_models()` and
+// `remove_cached_serve_model()` so post-disambiguation IDs (`<root>/<id>`) and external-vs-cache
+// ownership NEVER diverge (Codex R2 P0-1).
+std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     const std::vector<std::filesystem::path>& extra_dirs,
     const std::filesystem::path& cache_dir_override) {
-  std::vector<fs::path> roots;
-  roots.push_back(default_vx_cache_dir(cache_dir_override));
+  const fs::path cache_root = resolve_existing_dir_canonical(default_vx_cache_dir(cache_dir_override));
+  std::vector<std::pair<fs::path, bool>> roots;
+  if (!cache_root.empty()) roots.emplace_back(cache_root, true);
   for (const auto& d : extra_dirs) {
-    if (!d.empty()) roots.push_back(d);
+    if (d.empty()) continue;
+    const fs::path er = resolve_existing_dir_canonical(d);
+    if (er.empty()) continue;
+    if (!cache_root.empty() && paths_lexically_equal(er, cache_root)) continue;
+    bool dup_root = false;
+    for (const auto& [prev_r, _] : roots) {
+      if (paths_lexically_equal(prev_r, er)) {
+        dup_root = true;
+        break;
+      }
+    }
+    if (!dup_root) roots.emplace_back(er, false);
   }
 
-  std::vector<CachedServeModelInfo> out;
+  std::vector<ResolvedServeModelEntry> out;
   std::vector<std::string> out_root_labels;
   std::set<std::string> seen_canon;
-  std::error_code ec;
 
-  for (const auto& raw_root : roots) {
-    const fs::path root = resolve_existing_dir_canonical(raw_root);
-    if (root.empty()) continue;
+  for (const auto& [root, is_cache] : roots) {
     std::string root_label = vx::platform::path_to_utf8(root.filename());
     if (root_label.empty()) root_label = "root";
     const auto bundles = scan_serve_models_dir(root, false, false);
@@ -721,33 +741,50 @@ std::vector<CachedServeModelInfo> list_cached_serve_models(
       const std::string ckey = vx::platform::path_to_utf8(cec ? b.model_path : canon);
       if (!seen_canon.insert(ckey).second) continue;
 
-      CachedServeModelInfo info;
-      info.id = b.model_id;
-      info.entry_path = b.model_path;
-      info.bundle = b;
-      info.modified_unix = file_mtime_unix(b.model_path);
-      out.push_back(std::move(info));
+      ResolvedServeModelEntry entry;
+      entry.final_id = b.model_id;
+      entry.is_cache = is_cache;
+      entry.root_dir = root;
+      entry.bundle = b;
+      entry.modified_unix = file_mtime_unix(b.model_path);
+      out.push_back(std::move(entry));
       out_root_labels.push_back(root_label);
     }
   }
 
   // Disambiguate colliding model IDs across multiple roots (never silently shadow or duplicate IDs).
   std::map<std::string, int> id_counts;
-  for (const auto& it : out) id_counts[it.id]++;
+  for (const auto& it : out) id_counts[it.final_id]++;
   std::set<std::string> used_final_ids;
   for (size_t i = 0; i < out.size(); ++i) {
-    if (id_counts[out[i].id] > 1) {
-      std::string cand = out_root_labels[i] + "/" + out[i].id;
+    if (id_counts[out[i].final_id] > 1) {
+      std::string cand = out_root_labels[i] + "/" + out[i].final_id;
       if (used_final_ids.count(cand) > 0 || id_counts.count(cand) > 0) {
         int suffix = 2;
         while (used_final_ids.count(cand + "#" + std::to_string(suffix)) > 0) ++suffix;
         cand += "#" + std::to_string(suffix);
       }
-      out[i].id = std::move(cand);
+      out[i].final_id = std::move(cand);
     }
-    used_final_ids.insert(out[i].id);
+    used_final_ids.insert(out[i].final_id);
   }
+  return out;
+}
 
+std::vector<CachedServeModelInfo> list_cached_serve_models(
+    const std::vector<std::filesystem::path>& extra_dirs,
+    const std::filesystem::path& cache_dir_override) {
+  auto registry = build_resolved_serve_model_registry(extra_dirs, cache_dir_override);
+  std::vector<CachedServeModelInfo> out;
+  out.reserve(registry.size());
+  for (auto& e : registry) {
+    CachedServeModelInfo info;
+    info.id = std::move(e.final_id);
+    info.entry_path = e.bundle.model_path;
+    info.bundle = std::move(e.bundle);
+    info.modified_unix = e.modified_unix;
+    out.push_back(std::move(info));
+  }
   std::sort(out.begin(), out.end(), [](const CachedServeModelInfo& a, const CachedServeModelInfo& b) {
     if (a.modified_unix != b.modified_unix) return a.modified_unix > b.modified_unix;
     return a.id < b.id;
@@ -837,25 +874,47 @@ bool remove_cached_serve_model(std::string_view query,
     return true;
   }
 
-  const auto bundles = scan_serve_models_dir(root, false, false);
+  // Codex R2 P0-1: Share the EXACT same resolved model registry (`final_id`, `is_cache`, `bundle`)
+  // as `list_cached_serve_models()` so post-disambiguation IDs (e.g. `cache/m`, `org/m`) resolve
+  // identically and external listed IDs NEVER fall through to cache alias deletion!
+  const auto registry = build_resolved_serve_model_registry(extra_dirs, cache_dir_override);
 
-  // P0-1: Inspect visible non-cache extra directories (e.g. `./models` shown by `vx list`) so a bare query
-  // matching an external model ID NEVER silently deletes a different model in cache via short alias!
+  std::vector<const ResolvedServeModelEntry*> cache_entries;
+  std::vector<const ResolvedServeModelEntry*> external_entries;
   std::set<std::string> external_display_ids_exact;
   std::set<std::string> external_display_ids_ci;
   std::set<std::string> external_alias_ids_exact;
   std::set<std::string> external_alias_ids_ci;
-  for (const auto& raw_ex : extra_dirs) {
-    const fs::path ex_root = resolve_existing_dir_canonical(raw_ex);
-    if (ex_root.empty() || paths_lexically_equal(ex_root, root)) continue;
-    for (const auto& eb : scan_serve_models_dir(ex_root, false, false)) {
-      external_display_ids_exact.insert(eb.model_id);
-      external_display_ids_ci.insert(to_lower_ascii(eb.model_id));
-      if (!eb.display_name.empty()) {
-        external_alias_ids_exact.insert(eb.display_name);
-        external_alias_ids_ci.insert(to_lower_ascii(eb.display_name));
+  std::set<std::string> all_display_ids_exact;
+  std::set<std::string> all_display_ids_ci;
+  std::unordered_map<std::string, int> single_filename_counts_exact;
+  std::unordered_map<std::string, int> single_filename_counts_ci;
+  std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
+
+  for (const auto& entry : registry) {
+    all_display_ids_exact.insert(entry.final_id);
+    all_display_ids_ci.insert(to_lower_ascii(entry.final_id));
+    all_display_ids_exact.insert(entry.bundle.model_id);
+    all_display_ids_ci.insert(to_lower_ascii(entry.bundle.model_id));
+    if (entry.is_cache) {
+      cache_entries.push_back(&entry);
+      if (entry.bundle.shard_count == 1) {
+        const std::string fn = vx::platform::path_to_utf8(entry.bundle.model_path.filename());
+        single_filename_counts_exact[fn]++;
+        single_filename_counts_ci[to_lower_ascii(fn)]++;
       }
-      const std::string estem = vx::platform::path_to_utf8(eb.model_path.stem());
+      dir_stem_counts[{entry.bundle.source_dir, entry.bundle.display_name}]++;
+    } else {
+      external_entries.push_back(&entry);
+      external_display_ids_exact.insert(entry.final_id);
+      external_display_ids_ci.insert(to_lower_ascii(entry.final_id));
+      external_display_ids_exact.insert(entry.bundle.model_id);
+      external_display_ids_ci.insert(to_lower_ascii(entry.bundle.model_id));
+      if (!entry.bundle.display_name.empty()) {
+        external_alias_ids_exact.insert(entry.bundle.display_name);
+        external_alias_ids_ci.insert(to_lower_ascii(entry.bundle.display_name));
+      }
+      const std::string estem = vx::platform::path_to_utf8(entry.bundle.model_path.stem());
       if (!estem.empty()) {
         external_alias_ids_exact.insert(estem);
         external_alias_ids_ci.insert(to_lower_ascii(estem));
@@ -863,31 +922,27 @@ bool remove_cached_serve_model(std::string_view query,
     }
   }
 
-  // Two-pass ID/alias resolution (P0-1 + BX P0-1 + P0-2 + Codex R4-R12):
-  // Pass 1 finalizes ALL display IDs and global/per-dir stem & filename counts so NO alias shadows a listed ID
-  // and physical root dup-ext stems (e.g. root `m.gguf` + `m.fitq` alongside `org/m.gguf`) trigger ambiguity!
-  std::set<std::string> all_display_ids_exact;
-  std::set<std::string> all_display_ids_ci;
-  std::unordered_map<std::string, int> single_filename_counts_exact;
-  std::unordered_map<std::string, int> single_filename_counts_ci;
-  std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
-  for (const auto& b : bundles) {
-    all_display_ids_exact.insert(b.model_id);
-    all_display_ids_ci.insert(to_lower_ascii(b.model_id));
-    if (b.shard_count == 1) {
-      const std::string fn = vx::platform::path_to_utf8(b.model_path.filename());
-      single_filename_counts_exact[fn]++;
-      single_filename_counts_ci[to_lower_ascii(fn)]++;
-    }
-    dir_stem_counts[{b.source_dir, b.display_name}]++;
-  }
-
-  std::vector<const DiscoveredServeBundle*> display_exact_matches;
-  std::vector<const DiscoveredServeBundle*> alias_exact_matches;
-  std::vector<const DiscoveredServeBundle*> combined_ci_matches;
+  std::vector<const ResolvedServeModelEntry*> final_ext_exact;
+  std::vector<const ResolvedServeModelEntry*> final_ext_ci;
+  std::vector<const ResolvedServeModelEntry*> display_exact_matches;
+  std::vector<const ResolvedServeModelEntry*> alias_exact_matches;
+  std::vector<const ResolvedServeModelEntry*> combined_ci_matches;
   bool has_repo_conflict_model = false;
 
-  for (const auto& b : bundles) {
+  for (const auto* ep : external_entries) {
+    if (ep->final_id == q) final_ext_exact.push_back(ep);
+    if (to_lower_ascii(ep->final_id) == q_low) final_ext_ci.push_back(ep);
+  }
+  if (!final_ext_exact.empty()) {
+    err_out = "model ID '" + std::string(query) +
+              "' refers to an external model outside the user cache (" +
+              vx::platform::path_to_utf8(final_ext_exact[0]->bundle.model_path) +
+              "); delete the external file directly instead of `vx rm`";
+    return false;
+  }
+
+  for (const auto* cp : cache_entries) {
+    const auto& b = cp->bundle;
     const fs::path sd = vx::platform::utf8_path(b.source_dir);
     const std::string rel_dir = relative_dir_label(sd, root);
     const bool in_subdir = !rel_dir.empty();
@@ -895,19 +950,19 @@ bool remove_cached_serve_model(std::string_view query,
     const std::string raw_filename = vx::platform::path_to_utf8(b.model_path.filename());
     const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
 
-    if (b.model_id == q) display_exact_matches.push_back(&b);
+    if (cp->final_id == q) display_exact_matches.push_back(cp);
 
     std::set<std::string> exact_aliases;
     std::set<std::string> exact_only_aliases;
     std::set<std::string> ci_aliases;
     auto add_alias = [&](const std::string& a, bool allow_exact, bool allow_ci) {
-      if (a.empty() || a == b.model_id) return;
+      if (a.empty() || a == cp->final_id) return;
       if (allow_exact && all_display_ids_exact.count(a) == 0) exact_aliases.insert(a);
       const std::string al = to_lower_ascii(a);
       if (allow_ci && all_display_ids_ci.count(al) == 0) ci_aliases.insert(al);
     };
     auto add_exact_only_alias = [&](const std::string& a) {
-      if (a.empty() || a == b.model_id) return;
+      if (a.empty() || a == cp->final_id) return;
       if (all_display_ids_exact.count(a) == 0) exact_only_aliases.insert(a);
     };
 
@@ -915,8 +970,6 @@ bool remove_cached_serve_model(std::string_view query,
       add_alias(rel_dir + "/" + shard1_stem, true, true);
       add_alias(rel_dir + "/" + b.display_name, true, true);
       (void)stem_unique_in_dir;
-      // Bare short stem for subdir models: registered on EVERY candidate so 1 match succeeds (unique across cache)
-      // and >=2 matches trigger an explicit ambiguity error rather than silent mismatch!
       add_alias(shard1_stem, true, true);
       if (b.shard_count > 1) {
         add_alias(b.display_name,
@@ -929,12 +982,10 @@ bool remove_cached_serve_model(std::string_view query,
       }
     } else if (b.shard_count == 1) {
       add_exact_only_alias(raw_filename);
-      // Include physical stem/display_name aliases when root disambiguation promoted model_id to filename
-      // (e.g. root `m.gguf` + `m.fitq` alongside `org/m.gguf`: `vx rm m` must refuse with ambiguity!).
-      if (b.display_name != b.model_id) {
+      if (b.display_name != cp->final_id) {
         add_alias(b.display_name, true, true);
       }
-      if (shard1_stem != b.model_id && shard1_stem != b.display_name) {
+      if (shard1_stem != cp->final_id && shard1_stem != b.display_name) {
         add_alias(shard1_stem, true, true);
       }
     } else {
@@ -944,10 +995,10 @@ bool remove_cached_serve_model(std::string_view query,
     }
 
     if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0) {
-      alias_exact_matches.push_back(&b);
+      alias_exact_matches.push_back(cp);
     }
 
-    bool hit_ci = (to_lower_ascii(b.model_id) == q_low) || (ci_aliases.count(q_low) > 0);
+    bool hit_ci = (to_lower_ascii(cp->final_id) == q_low) || (ci_aliases.count(q_low) > 0);
     if (!hit_ci) {
       for (const auto& ea : exact_aliases) {
         if (to_lower_ascii(ea) == q_low) {
@@ -956,7 +1007,7 @@ bool remove_cached_serve_model(std::string_view query,
         }
       }
     }
-    if (hit_ci) combined_ci_matches.push_back(&b);
+    if (hit_ci) combined_ci_matches.push_back(cp);
 
     // Unified root/subdir repo-conflict protection so bare `org__demo` or `org/m` NEVER wipes a repo directory
     // when ANY colliding model exists!
@@ -965,6 +1016,7 @@ bool remove_cached_serve_model(std::string_view query,
         has_repo_conflict_model = true;
       } else {
         std::set<std::string> conflict_ids;
+        conflict_ids.insert(cp->final_id);
         conflict_ids.insert(b.model_id);
         conflict_ids.insert(b.display_name);
         if (b.shard_count == 1) conflict_ids.insert(raw_filename);
@@ -991,37 +1043,30 @@ bool remove_cached_serve_model(std::string_view query,
     return false;
   }
 
-  const DiscoveredServeBundle* target = nullptr;
+  const ResolvedServeModelEntry* target_entry = nullptr;
   if (display_exact_matches.size() == 1) {
-    if (external_display_ids_exact.count(q) > 0) {
-      err_out = "ambiguous model ID '" + std::string(query) +
-                "' exists in both the user cache and an external directory (e.g. ./models); "
-                "specify --cache-dir explicitly or remove the file directly";
-      return false;
-    }
-    target = display_exact_matches[0];
+    target_entry = display_exact_matches[0];
   } else if (display_exact_matches.size() > 1) {
     err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
               std::to_string(display_exact_matches.size()) +
               " cached models; use the exact listed ID or 'hf:org/repo'";
     return false;
-  } else if (external_display_ids_exact.count(q) > 0 || external_display_ids_ci.count(q_low) > 0 ||
+  } else if (!final_ext_ci.empty() || external_display_ids_exact.count(q) > 0 ||
+             external_display_ids_ci.count(q_low) > 0 ||
              external_alias_ids_exact.count(q) > 0 || external_alias_ids_ci.count(q_low) > 0) {
     err_out = "model ID '" + std::string(query) +
-              "' matches a model outside the user cache (e.g. ./models) rather than an exact cached ID; "
-              "use the exact cache-qualified ID (e.g. subdir/model) or delete the external file directly";
+              "' matches a model outside the user cache (e.g. ./models or --models-dir) rather than an exact cached ID; "
+              "use the exact listed cache ID (from `vx list`) or delete the external file directly";
     return false;
   } else if (alias_exact_matches.size() == 1) {
-    const DiscoveredServeBundle* cand = alias_exact_matches[0];
+    const ResolvedServeModelEntry* cand = alias_exact_matches[0];
     if (q.find('/') == std::string::npos) {
-      // BX P0-1: Check physical stem/display_name/filename collisions across ALL bundles
-      // (including root dup-ext `m.gguf` + `m.fitq` alongside `org/m.gguf`!).
       size_t bare_conflicts = 0;
-      for (const auto& other : bundles) {
-        if (&other == cand) continue;
-        const std::string o_stem = vx::platform::path_to_utf8(other.model_path.stem());
-        const std::string o_fn = vx::platform::path_to_utf8(other.model_path.filename());
-        if (other.display_name == q || o_stem == q || (other.shard_count == 1 && o_fn == q)) {
+      for (const auto* other : cache_entries) {
+        if (other == cand) continue;
+        const std::string o_stem = vx::platform::path_to_utf8(other->bundle.model_path.stem());
+        const std::string o_fn = vx::platform::path_to_utf8(other->bundle.model_path.filename());
+        if (other->bundle.display_name == q || o_stem == q || (other->bundle.shard_count == 1 && o_fn == q)) {
           ++bare_conflicts;
         }
       }
@@ -1032,26 +1077,27 @@ bool remove_cached_serve_model(std::string_view query,
         return false;
       }
     }
-    target = cand;
+    target_entry = cand;
   } else if (alias_exact_matches.size() > 1) {
     err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
               std::to_string(alias_exact_matches.size()) +
               " cached models; use the exact listed ID or 'hf:org/repo'";
     return false;
   } else if (combined_ci_matches.size() == 1) {
-    const DiscoveredServeBundle* cand = combined_ci_matches[0];
+    const ResolvedServeModelEntry* cand = combined_ci_matches[0];
     size_t ci_conflicts = 0;
-    for (const auto& other : bundles) {
-      if (&other == cand) continue;
-      const fs::path osd = vx::platform::utf8_path(other.source_dir);
+    for (const auto* other : cache_entries) {
+      if (other == cand) continue;
+      const fs::path osd = vx::platform::utf8_path(other->bundle.source_dir);
       const std::string odir = relative_dir_label(osd, root);
-      const std::string ostem = vx::platform::path_to_utf8(other.model_path.stem());
-      const std::string ofn = vx::platform::path_to_utf8(other.model_path.filename());
-      bool collides = (to_lower_ascii(other.display_name) == q_low) ||
+      const std::string ostem = vx::platform::path_to_utf8(other->bundle.model_path.stem());
+      const std::string ofn = vx::platform::path_to_utf8(other->bundle.model_path.filename());
+      bool collides = (to_lower_ascii(other->final_id) == q_low) ||
+                      (to_lower_ascii(other->bundle.display_name) == q_low) ||
                       (to_lower_ascii(ostem) == q_low) ||
                       (to_lower_ascii(ofn) == q_low);
       if (!collides && !odir.empty()) {
-        collides = (to_lower_ascii(odir + "/" + other.display_name) == q_low) ||
+        collides = (to_lower_ascii(odir + "/" + other->bundle.display_name) == q_low) ||
                    (to_lower_ascii(odir + "/" + ostem) == q_low) ||
                    (to_lower_ascii(odir + "/" + ofn) == q_low);
       }
@@ -1063,13 +1109,16 @@ bool remove_cached_serve_model(std::string_view query,
                 " cached models with different casing; specify exact case or 'hf:org/repo'";
       return false;
     }
-    target = cand;
+    target_entry = cand;
   } else if (combined_ci_matches.size() > 1) {
     err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
               std::to_string(combined_ci_matches.size()) +
               " cached models with different casing; specify exact case or 'hf:org/repo'";
     return false;
   }
+
+  const DiscoveredServeBundle* target = target_entry ? &target_entry->bundle : nullptr;
+  const std::string target_removed_id = target_entry ? target_entry->final_id : std::string{};
 
   if (target != nullptr) {
     const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(target->source_dir));
@@ -1179,7 +1228,7 @@ bool remove_cached_serve_model(std::string_view query,
         if (!prune.has_parent_path() || prune.parent_path() == prune) break;
         prune = strip_trailing_separators(prune.parent_path());
       }
-      removed_id_out = target->model_id;
+      removed_id_out = target_removed_id.empty() ? target->model_id : target_removed_id;
       return true;
     }
     err_out = "failed removing files for '" + target->model_id + "'";
@@ -1281,24 +1330,43 @@ bool load_serve_config_file(const std::filesystem::path& path,
     }
   }
 
-  std::istringstream lines(raw);
-  std::string line;
-  int line_no = 0;
-  while (std::getline(lines, line)) {
-    ++line_no;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+  auto strip_toml_line = [](std::string s) -> std::string {
+    if (!s.empty() && s.back() == '\r') s.pop_back();
     bool in_sq = false, in_dq = false, esc = false;
     size_t comment_pos = std::string::npos;
-    for (size_t i = 0; i < line.size(); ++i) {
-      const char c = line[i];
+    for (size_t i = 0; i < s.size(); ++i) {
+      const char c = s[i];
       if (esc) { esc = false; continue; }
       if (in_dq && c == '\\') { esc = true; continue; }
       if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
       if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
       if (!in_sq && !in_dq && c == '#') { comment_pos = i; break; }
     }
-    if (comment_pos != std::string::npos) line.resize(comment_pos);
-    const std::string t = trim_ws(line);
+    if (comment_pos != std::string::npos) s.resize(comment_pos);
+    return trim_ws(s);
+  };
+  auto array_bracket_balance = [](std::string_view s) -> int {
+    int bal = 0;
+    bool in_sq = false, in_dq = false, esc = false;
+    for (char c : s) {
+      if (esc) { esc = false; continue; }
+      if (in_dq && c == '\\') { esc = true; continue; }
+      if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
+      if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
+      if (!in_sq && !in_dq) {
+        if (c == '[') ++bal;
+        else if (c == ']') --bal;
+      }
+    }
+    return bal;
+  };
+
+  std::istringstream lines(raw);
+  std::string line;
+  int line_no = 0;
+  while (std::getline(lines, line)) {
+    ++line_no;
+    const std::string t = strip_toml_line(std::move(line));
     if (t.empty()) continue;
     if (t.front() == '[' && t.back() == ']') continue;
     const size_t eq = t.find('=');
@@ -1306,11 +1374,29 @@ bool load_serve_config_file(const std::filesystem::path& path,
       err_out = "TOML syntax error at line " + std::to_string(line_no) + ": missing '='";
       return false;
     }
+    const int start_line = line_no;
     const std::string key = normalize_key(trim_ws(std::string_view(t).substr(0, eq)));
     std::string val = trim_ws(std::string_view(t).substr(eq + 1));
     if (key.empty()) {
       err_out = "TOML syntax error at line " + std::to_string(line_no) + ": empty key";
       return false;
+    }
+    // Codex R2 P1-6: Accumulate multi-line TOML arrays (`key = [\n "a",\n "b",\n]`) stripping `#` comments outside quotes.
+    if (!val.empty() && val.front() == '[') {
+      while (array_bracket_balance(val) > 0) {
+        std::string cont;
+        if (!std::getline(lines, cont)) {
+          err_out = "TOML syntax error at line " + std::to_string(start_line) + ": unterminated array";
+          return false;
+        }
+        ++line_no;
+        const std::string ct = strip_toml_line(std::move(cont));
+        if (!ct.empty()) {
+          val.push_back(' ');
+          val += ct;
+        }
+      }
+      val = trim_ws(val);
     }
     auto unquote = [](std::string_view sv) -> std::string {
       std::string s = trim_ws(sv);

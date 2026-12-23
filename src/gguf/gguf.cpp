@@ -1,9 +1,11 @@
 #include "gguf/gguf.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <regex>
+#include <unordered_map>
 #include <utility>
 
 #include "core/error.h"
@@ -369,19 +371,60 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     return mf;
   }
 
-  static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
+  // Codex R2 P1-1: Match bundle_discovery's 4-6 digit case-insensitive split GGUF convention
+  // (`<stem>-NNNN-of-MMMM.gguf`, 4..6 digits, case-insensitive) and resolve actual sibling shard filenames on disk.
+  static const std::regex split(R"(^(.+)-([0-9]{4,6})-of-([0-9]{4,6})\.gguf$)", std::regex::icase);
   std::smatch m;
   const auto u8name = path.filename().u8string();
   const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
   std::vector<fs::path> files;
   if (std::regex_match(name, m, split)) {
+    const std::string stem = m[1].str();
+    const int idx_self = std::stoi(m[2].str());
     const int count = std::stoi(m[3].str());
-    if (count <= 0) fail("invalid GGUF shard count {} in {}", count, name);
+    const int w_idx = static_cast<int>(m[2].str().size());
+    const int w_cnt = static_cast<int>(m[3].str().size());
+    if (count <= 0 || idx_self < 1 || idx_self > count) {
+      fail("invalid GGUF shard index {}/{} in {}", idx_self, count, name);
+    }
+    auto to_lower_ascii = [](std::string_view sv) {
+      std::string out;
+      out.reserve(sv.size());
+      for (unsigned char ch : sv) out.push_back(static_cast<char>(std::tolower(ch)));
+      return out;
+    };
+    const std::string stem_low = to_lower_ascii(stem);
+    const fs::path parent = path.parent_path();
+    const fs::path scan_dir = parent.empty() ? fs::path(".") : parent;
+    std::unordered_map<int, fs::path> on_disk;
+    std::error_code ec;
+    for (const auto& ent : fs::directory_iterator(scan_dir, ec)) {
+      if (!ent.is_regular_file(ec)) continue;
+      const auto eu8 = ent.path().filename().u8string();
+      const std::string ename(reinterpret_cast<const char*>(eu8.data()), eu8.size());
+      std::smatch em;
+      if (!std::regex_match(ename, em, split)) continue;
+      if (to_lower_ascii(em[1].str()) != stem_low) continue;
+      const int eidx = std::stoi(em[2].str());
+      const int ecnt = std::stoi(em[3].str());
+      if (ecnt != count) continue;
+      if (eidx < 1 || eidx > count) {
+        fail("out-of-range GGUF shard {}/{} in {}", eidx, ecnt, ename);
+      }
+      if (!on_disk.emplace(eidx, ent.path()).second) {
+        fail("duplicate GGUF shard {}/{} for {}", eidx, count, stem);
+      }
+    }
     for (int k = 1; k <= count; ++k) {
-      char tail[32];
-      std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", k, count);
-      const std::string shard_u8 = m[1].str() + tail;
-      files.push_back(path.parent_path() / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
+      auto it = on_disk.find(k);
+      if (it != on_disk.end()) {
+        files.push_back(it->second);
+      } else {
+        char tail[48];
+        std::snprintf(tail, sizeof tail, "-%0*d-of-%0*d.gguf", w_idx, k, w_cnt, count);
+        const std::string shard_u8 = stem + tail;
+        files.push_back(parent / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
+      }
     }
   } else {
     files.push_back(path);

@@ -1093,6 +1093,7 @@ struct Mistral5Engine::Impl {
   bool all_resident = false;
   int super_chunk_cap = 0;
   bool cpu_hybrid_enabled = false;
+  bool overlap_sc_enabled = true;
   std::unique_ptr<fitq1_cpu::Fitq1CpuPool> cpu_pool;
   double dec1_cpu_frac = 0.78;
   double decv_cpu_frac = 0.78;
@@ -1827,6 +1828,12 @@ struct Mistral5Engine::Impl {
       }
     }
     {
+      overlap_sc_enabled = true;
+      if (const char* ov = std::getenv("VX_M5_OVERLAP_SC"); ov && *ov) {
+        std::string s(ov);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false") overlap_sc_enabled = false;
+      }
       // Enable hybrid GPU + CPU AVX2 / AVX-512 VNNI FITQ 1.0 MoE offload ONLY when offloading is active in non-deterministic mode!
       // Zero threads and zero pinned host scratch are allocated on 100%-resident GPUs or exact/reproducible modes.
       const char* hyb_env = std::getenv("VX_M5_CPU_HYBRID");
@@ -3605,7 +3612,7 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaHostAlloc(&Rk.h_ar_buf, ar_elems * sizeof(float), cudaHostAllocPortable));
     }
     if (!mf->is_fitq() || mtp_mf) {
-      const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
+      const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, Rk.H_l * 64, 2 * D});
       VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
     }
 
@@ -5175,14 +5182,7 @@ struct Mistral5Engine::Impl {
 
   // ---- Shortcut-MoE Cross-Stage Prelaunch (overlaps router/z_d2h/CPU-MoE/PCIe-DMA with GDP/MQA!) ----
   bool can_prelaunch_sc_moe(int layer_idx) const {
-    static const bool env_allow = []() {
-      const char* s = std::getenv("VX_M5_OVERLAP_SC");
-      if (!s || !*s) return true;
-      std::string v(s);
-      for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      return !(v == "0" || v == "off" || v == "false");
-    }();
-    if (!env_allow || det_mode() || trace_on || layer_idx < 0 || layer_idx >= hp.n_layer) return false;
+    if (!overlap_sc_enabled || det_mode() || trace_on || layer_idx < 0 || layer_idx >= hp.n_layer) return false;
     // Skip prelaunch on 100%-resident layers so they stay on the zero-sync GPU-side resident fast path.
     for (int r = 0; r < W; ++r) {
       const RankCtx& Rk = ranks[static_cast<size_t>(r)];

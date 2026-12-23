@@ -2276,10 +2276,102 @@ __global__ void __launch_bounds__(256) m5_rmsnorm_concat2_kernel(
   __shared__ float sma[32], smb[32];
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
+  const int tid = static_cast<int>(threadIdx.x);
   const float* ar = a + static_cast<int64_t>(r) * D;
   const float* br = b + static_cast<int64_t>(r) * D;
+  float* yr = out_2d + static_cast<int64_t>(r) * (2 * D);
+  if ((D == 3072 || D == 5632) &&
+      ((reinterpret_cast<uintptr_t>(ar) | reinterpret_cast<uintptr_t>(br) |
+        reinterpret_cast<uintptr_t>(nwa) | reinterpret_cast<uintptr_t>(nwb) |
+        reinterpret_cast<uintptr_t>(yr)) & 15u) == 0u) {
+    const int D4 = D >> 2;
+    const float4* a4 = reinterpret_cast<const float4*>(ar);
+    const float4* b4 = reinterpret_cast<const float4*>(br);
+    const float4* wa4 = reinterpret_cast<const float4*>(nwa);
+    const float4* wb4 = reinterpret_cast<const float4*>(nwb);
+    float4* y4 = reinterpret_cast<float4*>(yr);
+    if (D == 3072) {
+      float4 va[3], vb[3];
+      float ssa = 0.0f, ssb = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const int idx = tid + k * 256;
+        va[k] = __ldg(a4 + idx);
+        vb[k] = __ldg(b4 + idx);
+        ssa = fmaf(va[k].x, va[k].x, fmaf(va[k].y, va[k].y, fmaf(va[k].z, va[k].z, fmaf(va[k].w, va[k].w, ssa))));
+        ssb = fmaf(vb[k].x, vb[k].x, fmaf(vb[k].y, vb[k].y, fmaf(vb[k].z, vb[k].z, fmaf(vb[k].w, vb[k].w, ssb))));
+      }
+      ssa = m5_block_sum(ssa, sma);
+      ssb = m5_block_sum(ssb, smb);
+      const float inva = rsqrtf(ssa * (1.0f / 3072.0f) + eps);
+      const float invb = rsqrtf(ssb * (1.0f / 3072.0f) + eps);
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const int idx = tid + k * 256;
+        const float4 wa = __ldg(wa4 + idx), wb = __ldg(wb4 + idx);
+        y4[idx]      = make_float4(va[k].x * inva * wa.x, va[k].y * inva * wa.y, va[k].z * inva * wa.z, va[k].w * inva * wa.w);
+        y4[D4 + idx] = make_float4(vb[k].x * invb * wb.x, vb[k].y * invb * wb.y, vb[k].z * invb * wb.z, vb[k].w * invb * wb.w);
+      }
+      return;
+    }
+    // Flash-422B D == 5632 (5632 / 4 = 1408 = 5 x 256 + 128).
+    // Process `a` then `b` sequentially to halve register pressure (~38 regs, 0 B spill, 6 CTAs/SM, single DRAM pass each!).
+    {
+      float4 v[6];
+      float ss = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 5; ++k) {
+        v[k] = __ldg(a4 + tid + k * 256);
+        ss = fmaf(v[k].x, v[k].x, fmaf(v[k].y, v[k].y, fmaf(v[k].z, v[k].z, fmaf(v[k].w, v[k].w, ss))));
+      }
+      if (tid < 128) {
+        v[5] = __ldg(a4 + tid + 1280);
+        ss = fmaf(v[5].x, v[5].x, fmaf(v[5].y, v[5].y, fmaf(v[5].z, v[5].z, fmaf(v[5].w, v[5].w, ss))));
+      }
+      ss = m5_block_sum(ss, sma);
+      const float inv = rsqrtf(ss * (1.0f / 5632.0f) + eps);
+#pragma unroll
+      for (int k = 0; k < 5; ++k) {
+        const int idx = tid + k * 256;
+        const float4 w = __ldg(wa4 + idx);
+        y4[idx] = make_float4(v[k].x * inv * w.x, v[k].y * inv * w.y, v[k].z * inv * w.z, v[k].w * inv * w.w);
+      }
+      if (tid < 128) {
+        const int idx = tid + 1280;
+        const float4 w = __ldg(wa4 + idx);
+        y4[idx] = make_float4(v[5].x * inv * w.x, v[5].y * inv * w.y, v[5].z * inv * w.z, v[5].w * inv * w.w);
+      }
+    }
+    {
+      float4 v[6];
+      float ss = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 5; ++k) {
+        v[k] = __ldg(b4 + tid + k * 256);
+        ss = fmaf(v[k].x, v[k].x, fmaf(v[k].y, v[k].y, fmaf(v[k].z, v[k].z, fmaf(v[k].w, v[k].w, ss))));
+      }
+      if (tid < 128) {
+        v[5] = __ldg(b4 + tid + 1280);
+        ss = fmaf(v[5].x, v[5].x, fmaf(v[5].y, v[5].y, fmaf(v[5].z, v[5].z, fmaf(v[5].w, v[5].w, ss))));
+      }
+      ss = m5_block_sum(ss, smb);
+      const float inv = rsqrtf(ss * (1.0f / 5632.0f) + eps);
+#pragma unroll
+      for (int k = 0; k < 5; ++k) {
+        const int idx = tid + k * 256;
+        const float4 w = __ldg(wb4 + idx);
+        y4[D4 + idx] = make_float4(v[k].x * inv * w.x, v[k].y * inv * w.y, v[k].z * inv * w.z, v[k].w * inv * w.w);
+      }
+      if (tid < 128) {
+        const int idx = tid + 1280;
+        const float4 w = __ldg(wb4 + idx);
+        y4[D4 + idx] = make_float4(v[5].x * inv * w.x, v[5].y * inv * w.y, v[5].z * inv * w.z, v[5].w * inv * w.w);
+      }
+    }
+    return;
+  }
   float ssa = 0.0f, ssb = 0.0f;
-  for (int i = static_cast<int>(threadIdx.x); i < D; i += static_cast<int>(blockDim.x)) {
+  for (int i = tid; i < D; i += static_cast<int>(blockDim.x)) {
     ssa = fmaf(ar[i], ar[i], ssa);
     ssb = fmaf(br[i], br[i], ssb);
   }
@@ -2287,8 +2379,7 @@ __global__ void __launch_bounds__(256) m5_rmsnorm_concat2_kernel(
   ssb = m5_block_sum(ssb, smb);
   const float inva = rsqrtf(ssa / static_cast<float>(D) + eps);
   const float invb = rsqrtf(ssb / static_cast<float>(D) + eps);
-  float* yr = out_2d + static_cast<int64_t>(r) * (2 * D);
-  for (int i = static_cast<int>(threadIdx.x); i < D; i += static_cast<int>(blockDim.x)) {
+  for (int i = tid; i < D; i += static_cast<int>(blockDim.x)) {
     yr[i]     = ar[i] * inva * nwa[i];
     yr[D + i] = br[i] * invb * nwb[i];
   }
@@ -3947,14 +4038,14 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
                            sh_b1, sh_b2, sh_b3, sh_thresh, sh_rem, sh_out_cnt, sh_eq_cnt, out);
 }
 
-// Split-KV MQA FlashDecoding kernel (all Q_l warps share cooperative K/V tile loads in SMEM across all 7 KvModes!).
-// Grid: (n_splits, R), Block: Q_l * 32.
-__global__ void m5_mqa_decode_split_kernel(
+// Split-KV MQA FlashDecoding kernel (q_grp <= 8 warps share cooperative K/V tile loads in SMEM across all 7 KvModes!).
+// Grid: (n_splits, R, ceil(Q_l / q_grp)), Block: q_grp * 32 (<= 256 threads for sm_80/sm_86 occupancy & register safety on Q_l=32!).
+__global__ void __launch_bounds__(256) m5_mqa_decode_split_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_pool, const void* __restrict__ kv_v_pool,
     const void* __restrict__ kv_k_scale_pool, const void* __restrict__ kv_v_scale_pool,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
     const int32_t* __restrict__ sparse_idx, int topk,
-    int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l, int n_splits,
+    int R, int Q_l, int q_grp, int max_ctx, int n_kv_layers, int kv_l, int n_splits,
     int k_fmt, int v_fmt, float* __restrict__ split_out) {
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];  // 16 KB
@@ -3966,9 +4057,9 @@ __global__ void m5_mqa_decode_split_kernel(
 
   const int tid = static_cast<int>(threadIdx.x);
   const int nthreads = static_cast<int>(blockDim.x);
-  const int qh = tid >> 5;
+  const int qh = static_cast<int>(blockIdx.z) * q_grp + (tid >> 5);
   const int lane = tid & 31;
-  if (qh >= Q_l) return;
+  const bool active_qh = (qh < Q_l);
 
   const int slot = slot_ids[r];
   const int pos_r = pos_ids[r];
@@ -3980,9 +4071,11 @@ __global__ void m5_mqa_decode_split_kernel(
   const int s_beg = sp * per_sp;
   const int s_end = min(eff_len, s_beg + per_sp);
 
-  float* sp_dst = split_out + (static_cast<int64_t>(r) * n_splits * Q_l + static_cast<int64_t>(sp) * Q_l + qh) * 258;
+  float* sp_dst = active_qh
+                      ? (split_out + (static_cast<int64_t>(r) * n_splits * Q_l + static_cast<int64_t>(sp) * Q_l + qh) * 258)
+                      : nullptr;
   if (s_beg >= s_end) {
-    if (lane == 0) {
+    if (active_qh && lane == 0) {
       sp_dst[256] = -FLT_MAX;
       sp_dst[257] = 0.0f;
     }
@@ -3990,12 +4083,14 @@ __global__ void m5_mqa_decode_split_kernel(
   }
 
   // Load Q[qh][0..255] into 8 registers per lane (rotate with orthonormal H_256 when K is NVFP4 Q4!).
-  const float* qr = q_in + (static_cast<int64_t>(r) * Q_l + qh) * 256 + lane * 8;
   float q_reg[8];
+  if (active_qh) {
+    const float* qr = q_in + (static_cast<int64_t>(r) * Q_l + qh) * 256 + lane * 8;
 #pragma unroll
-  for (int k = 0; k < 8; ++k) q_reg[k] = __ldg(qr + k);
-  if (k_fmt == 3) {
-    vx::kern::kvq4_hadamard256_warp8(q_reg, lane);
+    for (int k = 0; k < 8; ++k) q_reg[k] = __ldg(qr + k);
+    if (k_fmt == 3) {
+      vx::kern::kvq4_hadamard256_warp8(q_reg, lane);
+    }
   }
 
   float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4021,29 +4116,33 @@ __global__ void m5_mqa_decode_split_kernel(
     }
     __syncthreads();
 
-    for (int j = 0; j < tlen; ++j) {
-      const float* kj = k_sm + j * 256 + lane * 8;
-      float dot = 0.0f;
+    if (active_qh) {
+      for (int j = 0; j < tlen; ++j) {
+        const float* kj = k_sm + j * 256 + lane * 8;
+        float dot = 0.0f;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) dot = fmaf(q_reg[k], kj[k], dot);
-      const float sc = m5_warp_sum(dot) * kScale;
-      const float m_new = fmaxf(m_val, sc);
-      const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - m_new);
-      const float pv = expf(sc - m_new);
-      l_val = l_val * alpha + pv;
-      const float* vj = v_sm + j * 256 + lane * 8;
+        for (int k = 0; k < 8; ++k) dot = fmaf(q_reg[k], kj[k], dot);
+        const float sc = m5_warp_sum(dot) * kScale;
+        const float m_new = fmaxf(m_val, sc);
+        const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - m_new);
+        const float pv = expf(sc - m_new);
+        l_val = l_val * alpha + pv;
+        const float* vj = v_sm + j * 256 + lane * 8;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) o_acc[k] = fmaf(pv, vj[k], o_acc[k] * alpha);
-      m_val = m_new;
+        for (int k = 0; k < 8; ++k) o_acc[k] = fmaf(pv, vj[k], o_acc[k] * alpha);
+        m_val = m_new;
+      }
     }
     __syncthreads();
   }
 
+  if (active_qh) {
 #pragma unroll
-  for (int k = 0; k < 8; ++k) sp_dst[lane * 8 + k] = o_acc[k];
-  if (lane == 0) {
-    sp_dst[256] = m_val;
-    sp_dst[257] = l_val;
+    for (int k = 0; k < 8; ++k) sp_dst[lane * 8 + k] = o_acc[k];
+    if (lane == 0) {
+      sp_dst[256] = m_val;
+      sp_dst[257] = l_val;
+    }
   }
 }
 
@@ -4427,12 +4526,12 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_kernel(
 #endif
 }
 
-// Prefill MQA FlashAttention kernel (supports all 7 KvModes, sparse & dense).
-__global__ void m5_mqa_prefill_kernel(
+// Prefill MQA FlashAttention kernel (q_grp <= 8 warps/CTA via blockIdx.y, <= 256 threads; supports all 7 KvModes).
+__global__ void __launch_bounds__(256) m5_mqa_prefill_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_slot, const void* __restrict__ kv_v_slot,
     const void* __restrict__ kv_k_scale_slot, const void* __restrict__ kv_v_scale_slot,
     const int32_t* __restrict__ sparse_idx, int topk,
-    int T, int pos0, int Q_l, int k_fmt, int v_fmt, float* __restrict__ attn_out) {
+    int T, int pos0, int Q_l, int q_grp, int k_fmt, int v_fmt, float* __restrict__ attn_out) {
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];
   __shared__ alignas(16) float v_sm[kTile * 256];
@@ -4441,21 +4540,23 @@ __global__ void m5_mqa_prefill_kernel(
   if (t >= T) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int nthreads = static_cast<int>(blockDim.x);
-  const int qh = tid >> 5;
+  const int qh = static_cast<int>(blockIdx.y) * q_grp + (tid >> 5);
   const int lane = tid & 31;
-  if (qh >= Q_l) return;
+  const bool active_qh = (qh < Q_l);
 
   const int kv_len = pos0 + t + 1;
   const bool use_sparse = (sparse_idx != nullptr) && (kv_len > topk);
   const int eff_len = use_sparse ? topk : kv_len;
   const int32_t* row_idx = use_sparse ? (sparse_idx + static_cast<int64_t>(t) * topk) : nullptr;
 
-  const float* qr = q_in + (static_cast<int64_t>(t) * Q_l + qh) * 256 + lane * 8;
   float q_reg[8];
+  if (active_qh) {
+    const float* qr = q_in + (static_cast<int64_t>(t) * Q_l + qh) * 256 + lane * 8;
 #pragma unroll
-  for (int k = 0; k < 8; ++k) q_reg[k] = __ldg(qr + k);
-  if (k_fmt == 3) {
-    vx::kern::kvq4_hadamard256_warp8(q_reg, lane);
+    for (int k = 0; k < 8; ++k) q_reg[k] = __ldg(qr + k);
+    if (k_fmt == 3) {
+      vx::kern::kvq4_hadamard256_warp8(q_reg, lane);
+    }
   }
 
   float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4476,35 +4577,39 @@ __global__ void m5_mqa_prefill_kernel(
     }
     __syncthreads();
 
-    for (int j = 0; j < tlen; ++j) {
-      const float* kj = k_sm + j * 256 + lane * 8;
-      float dot = 0.0f;
+    if (active_qh) {
+      for (int j = 0; j < tlen; ++j) {
+        const float* kj = k_sm + j * 256 + lane * 8;
+        float dot = 0.0f;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) dot = fmaf(q_reg[k], kj[k], dot);
-      const float sc = m5_warp_sum(dot) * kScale;
-      const float m_new = fmaxf(m_val, sc);
-      const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - m_new);
-      const float pv = expf(sc - m_new);
-      l_val = l_val * alpha + pv;
-      const float* vj = v_sm + j * 256 + lane * 8;
+        for (int k = 0; k < 8; ++k) dot = fmaf(q_reg[k], kj[k], dot);
+        const float sc = m5_warp_sum(dot) * kScale;
+        const float m_new = fmaxf(m_val, sc);
+        const float alpha = (m_val == -FLT_MAX) ? 0.0f : expf(m_val - m_new);
+        const float pv = expf(sc - m_new);
+        l_val = l_val * alpha + pv;
+        const float* vj = v_sm + j * 256 + lane * 8;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) o_acc[k] = fmaf(pv, vj[k], o_acc[k] * alpha);
-      m_val = m_new;
+        for (int k = 0; k < 8; ++k) o_acc[k] = fmaf(pv, vj[k], o_acc[k] * alpha);
+        m_val = m_new;
+      }
     }
     __syncthreads();
   }
 
-  const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-  float* dst = attn_out + (static_cast<int64_t>(t) * Q_l + qh) * 256 + lane * 8;
+  if (active_qh) {
+    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    float* dst = attn_out + (static_cast<int64_t>(t) * Q_l + qh) * 256 + lane * 8;
 #pragma unroll
-  for (int k = 0; k < 8; ++k) dst[k] = o_acc[k] * inv_l;
+    for (int k = 0; k < 8; ++k) dst[k] = o_acc[k] * inv_l;
+  }
 }
 
-// Multi-query-token dense causal MQA Prefill (supports all 7 KvModes!).
-__global__ void m5_mqa_prefill_dense_multi_kernel(
+// Multi-query-token dense causal MQA Prefill (q_grp <= 8 via blockIdx.y, q_tile * q_grp <= 8 warps <= 256 threads!).
+__global__ void __launch_bounds__(256) m5_mqa_prefill_dense_multi_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_slot, const void* __restrict__ kv_v_slot,
     const void* __restrict__ kv_k_scale_slot, const void* __restrict__ kv_v_scale_slot,
-    int T, int pos0, int Q_l, int q_tile, int k_fmt, int v_fmt, float* __restrict__ attn_out) {
+    int T, int pos0, int Q_l, int q_grp, int q_tile, int k_fmt, int v_fmt, float* __restrict__ attn_out) {
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];
   __shared__ alignas(16) float v_sm[kTile * 256];
@@ -4514,10 +4619,10 @@ __global__ void m5_mqa_prefill_dense_multi_kernel(
   const int nthreads = static_cast<int>(blockDim.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int qt = warp / Q_l;
-  const int qh = warp - qt * Q_l;
+  const int qt = warp / q_grp;
+  const int qh = static_cast<int>(blockIdx.y) * q_grp + (warp - qt * q_grp);
   const int t = t_base + qt;
-  const bool active = (qt < q_tile) && (t < T);
+  const bool active = (qt < q_tile) && (t < T) && (qh < Q_l);
 
   const int t_last = min(T - 1, t_base + q_tile - 1);
   const int max_kv_len = pos0 + t_last + 1;
@@ -6272,8 +6377,9 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
     return st == 0;
   }
 
-  // Q8_0: M-tiled FP16 dequant + cuBLAS Tensor Core GEMM.
-  constexpr int kMTile = 4608;
+  // Q8_0 / GGML: M-tiled FP16 dequant + cuBLAS Tensor Core GEMM.
+  // Cap FP16 dequant tile to <= 64 MB (32M halfs), preserving 4608 rows for K <= 7281 (Nano D=3072 & Flash D=5632).
+  const int kMTile = std::max(256, std::min(4608, (32 * 1024 * 1024) / std::max(K, 1)));
   const int tile_m = std::min(M, kMTile);
   const size_t need_w = static_cast<size_t>(tile_m) * static_cast<size_t>(K);
   if (!cb->w_f16 || cb->w_cap < need_w) {
@@ -6901,10 +7007,12 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
     const int max_sp = static_cast<int>(std::min<size_t>(16ULL, split_scratch_slots / static_cast<size_t>(R)));
     if (n_splits > max_sp) n_splits = std::max(1, max_sp);
   }
-  const dim3 sp_grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
-  m5_mqa_decode_split_kernel<<<sp_grid, Q_l * 32, 0, s>>>(
+  const int q_grp = std::min(Q_l, 8);
+  const int n_q_blks = (Q_l + q_grp - 1) / q_grp;
+  const dim3 sp_grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R), static_cast<unsigned>(n_q_blks));
+  m5_mqa_decode_split_kernel<<<sp_grid, q_grp * 32, 0, s>>>(
       q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, sparse_idx, topk,
-      R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, k_fmt, v_fmt, split_scratch);
+      R, Q_l, q_grp, max_ctx, n_kv_layers, kv_l, n_splits, k_fmt, v_fmt, split_scratch);
   const dim3 rd_grid(static_cast<unsigned>(Q_l), static_cast<unsigned>(R));
   m5_mqa_decode_reduce_kernel<<<rd_grid, 256, 0, s>>>(split_scratch, R, Q_l, n_splits, attn_out);
 }
@@ -6941,15 +7049,21 @@ void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void*
     }
     return;
   }
-  if (sparse_idx == nullptr && Q_l <= 8) {
-    const int q_tile = (Q_l <= 4) ? 4 : 2;
-    const int n_blk = (T + q_tile - 1) / q_tile;
-    m5_mqa_prefill_dense_multi_kernel<<<n_blk, q_tile * Q_l * 32, 0, s>>>(
-        q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, T, pos0, Q_l, q_tile, k_fmt, v_fmt, attn_out);
+  if (sparse_idx == nullptr) {
+    const int q_grp = std::min(Q_l, 8);
+    const int q_tile = std::clamp(8 / q_grp, 1, 4);
+    const int n_t_blk = (T + q_tile - 1) / q_tile;
+    const int n_q_blk = (Q_l + q_grp - 1) / q_grp;
+    const dim3 grid(static_cast<unsigned>(n_t_blk), static_cast<unsigned>(n_q_blk));
+    m5_mqa_prefill_dense_multi_kernel<<<grid, q_tile * q_grp * 32, 0, s>>>(
+        q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, T, pos0, Q_l, q_grp, q_tile, k_fmt, v_fmt, attn_out);
     return;
   }
-  m5_mqa_prefill_kernel<<<T, Q_l * 32, 0, s>>>(
-      q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, k_fmt, v_fmt,
+  const int q_grp = std::min(Q_l, 8);
+  const int n_q_blk = (Q_l + q_grp - 1) / q_grp;
+  const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_q_blk));
+  m5_mqa_prefill_kernel<<<grid, q_grp * 32, 0, s>>>(
+      q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, q_grp, k_fmt, v_fmt,
       attn_out);
 }
 
@@ -8818,6 +8932,276 @@ int run_synthetic_kcheck(int dev) {
     check_report("Universal GGML Q4_0 linear/split2/MoE vs CPU", ma_q < 1e-4, ma_q, 0.0);
     cudaFree(d_wq4); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_zm);
     cudaFree(d_ptrs); cudaFree(d_st); cudaFree(d_cr); cudaFree(d_cw);
+  }
+
+  // Test 9: Flash-422B Shapes (Q_l=32 & Q_l=20 MQA decode multi-split across F32/F16/Q4 + D=5632 rmsnorm_concat2 + E=512 router + H_l=40 GDP WY)
+  {
+    // 9a. Flash-422B Q_l=32 & non-multiple Q_l=20 MQA decode (dense + sparse, n_splits=4) vs F32 prefill reference
+    for (int Q_f : {32, 20}) {
+      constexpr int T_f = 64, D_kv = 256, topk_f = 32;
+      uint32_t rng = 0xF422B001u ^ static_cast<uint32_t>(Q_f * 131);
+      std::vector<float> h_k(T_f * D_kv), h_v(T_f * D_kv), h_q(T_f * Q_f * D_kv);
+      for (auto& v : h_k) v = lcg(rng) * 0.5f;
+      for (auto& v : h_v) v = lcg(rng) * 0.5f;
+      for (auto& v : h_q) v = lcg(rng) * 0.5f;
+      std::vector<int32_t> h_sids(T_f, 0), h_pids(T_f), h_sidx(T_f * topk_f);
+      for (int t = 0; t < T_f; ++t) {
+        h_pids[t] = t;
+        for (int j = 0; j < topk_f; ++j) h_sidx[t * topk_f + j] = (j * 2 + t) % (t + 1);
+      }
+      float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_sp = nullptr;
+      float *d_dec = nullptr, *d_dec_sp = nullptr, *d_pre = nullptr, *d_pre_sp = nullptr;
+      int32_t *d_sids = nullptr, *d_pids = nullptr, *d_sidx = nullptr;
+      VX_CK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_sp, static_cast<size_t>(16) * Q_f * 258 * sizeof(float)));
+      VX_CK(cudaMalloc(&d_dec, static_cast<size_t>(Q_f) * D_kv * sizeof(float)));
+      VX_CK(cudaMalloc(&d_dec_sp, static_cast<size_t>(Q_f) * D_kv * sizeof(float)));
+      VX_CK(cudaMalloc(&d_pre, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_pre_sp, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_sids, T_f * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_pids, T_f * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_sidx, h_sidx.size() * sizeof(int32_t)));
+      VX_CK(cudaMemcpyAsync(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_sids, h_sids.data(), T_f * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_pids, h_pids.data(), T_f * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_sidx, h_sidx.data(), h_sidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+
+      std::vector<float> ref_d(Q_f * D_kv), ref_s(Q_f * D_kv);
+      const KvMode qmodes[3] = {KvMode::F32, KvMode::F16, KvMode::Q4};
+      const double qtols[3] = {1e-5, 5e-3, 2.0e-1};
+      for (int mi = 0; mi < 3; ++mi) {
+        const KvMode km = qmodes[mi];
+        void *d_kp = nullptr, *d_vp = nullptr, *d_ks = nullptr, *d_vs = nullptr;
+        VX_CK(cudaMalloc(&d_kp, kv_k_span_bytes(km, static_cast<size_t>(T_f) * D_kv)));
+        VX_CK(cudaMalloc(&d_vp, kv_v_span_bytes(km, static_cast<size_t>(T_f) * D_kv)));
+        const size_t ksb = kv_k_scale_span_bytes(km, static_cast<size_t>(T_f) * D_kv);
+        const size_t vsb = kv_v_scale_span_bytes(km, static_cast<size_t>(T_f) * D_kv);
+        if (ksb > 0) VX_CK(cudaMalloc(&d_ks, ksb));
+        if (vsb > 0) VX_CK(cudaMalloc(&d_vs, vsb));
+        launch_m5_kv_append(d_k, d_v, nullptr, d_kp, d_vp, nullptr, d_sids, d_pids, T_f, T_f, 1, 0, km, s, d_ks, d_vs);
+        launch_m5_mqa_decode(d_q + static_cast<size_t>(T_f - 1) * Q_f * D_kv, d_kp, d_vp,
+                             d_sids + (T_f - 1), d_pids + (T_f - 1), nullptr, topk_f,
+                             1, Q_f, T_f, 1, 0, T_f, km, d_sp, d_dec, s, 4, d_ks, d_vs);
+        launch_m5_mqa_decode(d_q + static_cast<size_t>(T_f - 1) * Q_f * D_kv, d_kp, d_vp,
+                             d_sids + (T_f - 1), d_pids + (T_f - 1),
+                             d_sidx + static_cast<size_t>(T_f - 1) * topk_f, topk_f,
+                             1, Q_f, T_f, 1, 0, T_f, km, d_sp, d_dec_sp, s, 4, d_ks, d_vs);
+        if (mi == 0) {
+          launch_m5_mqa_prefill(d_q, d_kp, d_vp, nullptr, topk_f, T_f, 0, Q_f, km, d_pre, s, d_ks, d_vs);
+          launch_m5_mqa_prefill(d_q, d_kp, d_vp, d_sidx, topk_f, T_f, 0, Q_f, km, d_pre_sp, s, d_ks, d_vs);
+        }
+        std::vector<float> od(Q_f * D_kv), os(Q_f * D_kv);
+        VX_CK(cudaMemcpyAsync(od.data(), d_dec, od.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(os.data(), d_dec_sp, os.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        std::vector<float> op, ops;
+        if (mi == 0) {
+          op.resize(h_q.size()); ops.resize(h_q.size());
+          VX_CK(cudaMemcpyAsync(op.data(), d_pre, op.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+          VX_CK(cudaMemcpyAsync(ops.data(), d_pre_sp, ops.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
+        VX_CK(cudaStreamSynchronize(s));
+        if (mi == 0) {
+          ref_d = od; ref_s = os;
+          double md = 0.0;
+          const size_t off = static_cast<size_t>(T_f - 1) * Q_f * D_kv;
+          for (size_t i = 0; i < ref_d.size(); ++i) {
+            md = std::max(md, std::fabs(static_cast<double>(od[i]) - static_cast<double>(op[off + i])));
+            md = std::max(md, std::fabs(static_cast<double>(os[i]) - static_cast<double>(ops[off + i])));
+          }
+          const std::string lbl = "Flash Q" + std::to_string(Q_f) + " MQA F32 decode(sp=4) vs prefill";
+          check_report(lbl.c_str(), md < qtols[0], md, 0.0);
+        } else {
+          auto rel2 = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+              const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+              e2 += d * d;
+              r2 += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+            }
+            return std::sqrt(e2 / std::max(r2, 1e-12));
+          };
+          const double worst = std::max(rel2(od, ref_d), rel2(os, ref_s));
+          const std::string lbl = "Flash Q" + std::to_string(Q_f) + " MQA " + kv_mode_name(km) + " decode(sp=4) vs F32";
+          check_report(lbl.c_str(), worst < qtols[mi], worst, 0.0);
+        }
+        cudaFree(d_kp); cudaFree(d_vp);
+        if (d_ks) cudaFree(d_ks);
+        if (d_vs) cudaFree(d_vs);
+      }
+      cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_sp);
+      cudaFree(d_dec); cudaFree(d_dec_sp); cudaFree(d_pre); cudaFree(d_pre_sp);
+      cudaFree(d_sids); cudaFree(d_pids); cudaFree(d_sidx);
+    }
+
+    // 9b. Flash-422B D=5632 & Nano D=3072 rmsnorm_concat2 vectorized path vs CPU FP64
+    for (int Dc : {3072, 5632}) {
+      constexpr int Rc = 4;
+      uint32_t rng = 0x5632C001u ^ static_cast<uint32_t>(Dc);
+      std::vector<float> ha(Rc * Dc), hb(Rc * Dc), hwa(Dc), hwb(Dc);
+      for (auto& v : ha) v = lcg(rng) * 1.5f;
+      for (auto& v : hb) v = lcg(rng) * 1.5f;
+      for (auto& v : hwa) v = 0.5f + 0.5f * lcg(rng);
+      for (auto& v : hwb) v = 0.5f + 0.5f * lcg(rng);
+      float *da = nullptr, *db = nullptr, *dwa = nullptr, *dwb = nullptr, *do2 = nullptr;
+      VX_CK(cudaMalloc(&da, ha.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&db, hb.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dwa, hwa.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dwb, hwb.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&do2, static_cast<size_t>(Rc) * 2 * Dc * sizeof(float)));
+      VX_CK(cudaMemcpyAsync(da, ha.data(), ha.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(db, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dwa, hwa.data(), hwa.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dwb, hwb.data(), hwb.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      launch_m5_rmsnorm_concat2(da, dwa, db, dwb, 1e-5f, do2, Rc, Dc, s);
+      std::vector<float> ho(static_cast<size_t>(Rc) * 2 * Dc);
+      VX_CK(cudaMemcpyAsync(ho.data(), do2, ho.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      double ma = 0.0;
+      for (int r = 0; r < Rc; ++r) {
+        double sa = 0.0, sb = 0.0;
+        for (int i = 0; i < Dc; ++i) {
+          sa += static_cast<double>(ha[r * Dc + i]) * ha[r * Dc + i];
+          sb += static_cast<double>(hb[r * Dc + i]) * hb[r * Dc + i];
+        }
+        const double inva = 1.0 / std::sqrt(sa / Dc + 1e-5);
+        const double invb = 1.0 / std::sqrt(sb / Dc + 1e-5);
+        for (int i = 0; i < Dc; ++i) {
+          ma = std::max(ma, std::fabs(ho[r * 2 * Dc + i] - ha[r * Dc + i] * inva * hwa[i]));
+          ma = std::max(ma, std::fabs(ho[r * 2 * Dc + Dc + i] - hb[r * Dc + i] * invb * hwb[i]));
+        }
+      }
+      const std::string lbl = "Flash rmsnorm_concat2 D=" + std::to_string(Dc) + " vs CPU";
+      check_report(lbl.c_str(), ma < 1e-5, ma, 0.0);
+      cudaFree(da); cudaFree(db); cudaFree(dwa); cudaFree(dwb); cudaFree(do2);
+    }
+
+    // 9c. Flash-422B H_l=40 GDP WY prefill vs exact FP32 chain
+    {
+      constexpr int H40 = 40, T40 = 32, C40 = H40 * 704;
+      uint32_t rng = 0x6D940040u;
+      std::vector<float> hqkv(T40 * C40), hz(T40 * H40 * 64), ha(T40 * H40), hb(T40 * H40 * 3);
+      std::vector<float> hsa(H40), hdb(H40), hsn(H40 * 64);
+      for (auto& v : hqkv) v = lcg(rng) * 0.4f;
+      for (auto& v : hz) v = lcg(rng) * 0.4f;
+      for (auto& v : ha) v = lcg(rng) * 0.5f;
+      for (auto& v : hb) v = lcg(rng) * 0.5f;
+      for (auto& v : hsa) v = -0.1f - 0.1f * std::fabs(lcg(rng));
+      for (auto& v : hdb) v = lcg(rng) * 0.2f;
+      for (auto& v : hsn) v = 0.8f + 0.2f * lcg(rng);
+      float *dqkv = nullptr, *dz = nullptr, *da = nullptr, *db = nullptr;
+      float *dsa = nullptr, *ddb = nullptr, *dsn = nullptr;
+      float *dS_ref = nullptr, *dS_wy = nullptr, *dws = nullptr, *du_ref = nullptr, *du_wy = nullptr;
+      int32_t *dcs = nullptr, *dco = nullptr, *dcl = nullptr;
+      const size_t s_elems = static_cast<size_t>(H40) * 64 * 128;
+      const size_t ws_f = m5_gdp_wy_workspace_floats(T40, H40);
+      VX_CK(cudaMalloc(&dqkv, hqkv.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dz, hz.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&da, ha.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&db, hb.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dsa, hsa.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&ddb, hdb.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dsn, hsn.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dS_ref, s_elems * sizeof(float)));
+      VX_CK(cudaMalloc(&dS_wy, s_elems * sizeof(float)));
+      VX_CK(cudaMalloc(&dws, ws_f * sizeof(float)));
+      VX_CK(cudaMalloc(&du_ref, hz.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&du_wy, hz.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dcs, sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dco, sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dcl, sizeof(int32_t)));
+      const int32_t zero_i = 0, len_i = T40;
+      VX_CK(cudaMemcpyAsync(dqkv, hqkv.data(), hqkv.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dz, hz.data(), hz.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(da, ha.data(), ha.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(db, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dsa, hsa.data(), hsa.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(ddb, hdb.data(), hdb.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dsn, hsn.data(), hsn.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dcs, &zero_i, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dco, &zero_i, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dcl, &len_i, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemsetAsync(dS_ref, 0, s_elems * sizeof(float), s));
+      VX_CK(cudaMemsetAsync(dS_wy, 0, s_elems * sizeof(float), s));
+      launch_m5_gdp_chain_fused(dqkv, dz, da, db, dsa, ddb, dsn, 1e-5f, 0.0f, H40,
+                                dS_ref, nullptr, dcs, dco, dcl, 1, T40, 1, 0, true, du_ref, s, T40);
+      launch_m5_gdp_prefill_wy(dqkv, dz, da, db, dsa, ddb, dsn, 1e-5f, 0.0f, T40, H40,
+                               dS_wy, dws, du_wy, s);
+      std::vector<float> ur(hz.size()), uw(hz.size());
+      VX_CK(cudaMemcpyAsync(ur.data(), du_ref, ur.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaMemcpyAsync(uw.data(), du_wy, uw.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      double ma = 0.0, e2 = 0.0, r2 = 0.0;
+      for (size_t i = 0; i < ur.size(); ++i) {
+        const double d = static_cast<double>(uw[i]) - static_cast<double>(ur[i]);
+        ma = std::max(ma, std::fabs(d));
+        e2 += d * d;
+        r2 += static_cast<double>(ur[i]) * static_cast<double>(ur[i]);
+      }
+      const double rl2 = std::sqrt(e2 / std::max(r2, 1e-12));
+      check_report("Flash H_l=40 GDP WY prefill vs exact chain", rl2 < 5e-3, ma, rl2);
+      cudaFree(dqkv); cudaFree(dz); cudaFree(da); cudaFree(db);
+      cudaFree(dsa); cudaFree(ddb); cudaFree(dsn);
+      cudaFree(dS_ref); cudaFree(dS_wy); cudaFree(dws); cudaFree(du_ref); cudaFree(du_wy);
+      cudaFree(dcs); cudaFree(dco); cudaFree(dcl);
+    }
+
+    // 9d. Flash-422B E=512, K_top=10, D_lat=1536 fused router_topk_bucket_resident (R=1 & R=4) vs router_topk
+    {
+      constexpr int E512 = 512, K10 = 10, D1536 = 1536;
+      uint32_t rng = 0xE5120010u;
+      std::vector<float> hlg(4 * E512), hbi(E512);
+      for (auto& v : hlg) v = lcg(rng) * 2.0f;
+      for (auto& v : hbi) v = lcg(rng) * 0.25f;
+      float *dlg = nullptr, *dbi = nullptr, *dtw0 = nullptr, *dtw1 = nullptr, *dcw = nullptr, *dar = nullptr;
+      int32_t *dti0 = nullptr, *dti1 = nullptr, *dst = nullptr, *dcr = nullptr, *dcnt = nullptr;
+      uint64_t *dpu = nullptr, *dpd = nullptr;
+      VX_CK(cudaMalloc(&dlg, hlg.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dbi, hbi.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dti0, 4 * K10 * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dti1, 4 * K10 * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dtw0, 4 * K10 * sizeof(float)));
+      VX_CK(cudaMalloc(&dtw1, 4 * K10 * sizeof(float)));
+      VX_CK(cudaMalloc(&dpu, E512 * sizeof(uint64_t)));
+      VX_CK(cudaMalloc(&dpd, E512 * sizeof(uint64_t)));
+      VX_CK(cudaMalloc(&dst, (E512 + 1) * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dcr, 4 * K10 * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dcw, 4 * K10 * sizeof(float)));
+      VX_CK(cudaMalloc(&dcnt, 2 * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&dar, 4 * D1536 * sizeof(float)));
+      VX_CK(cudaMemcpyAsync(dlg, hlg.data(), hlg.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(dbi, hbi.data(), hbi.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      bool ok_e512 = true;
+      for (int Rr : {1, 4}) {
+        VX_CK(cudaMemsetAsync(dar, 0x3F, static_cast<size_t>(Rr) * D1536 * sizeof(float), s));
+        launch_m5_router_topk(dlg, dbi, Rr, E512, K10, false, true, 3.16f, dti0, dtw0, s);
+        launch_m5_router_topk_bucket_resident(dlg, dbi, Rr, E512, K10, false, true, 3.16f,
+                                              0, E512, D1536, nullptr, 64, nullptr, 64,
+                                              dti1, dtw1, dpu, dpd, dst, dcr, dcw, dcnt, dar, s);
+        std::vector<int32_t> i0(Rr * K10), i1(Rr * K10), cnt(2);
+        std::vector<float> w0(Rr * K10), w1(Rr * K10), ar_chk(Rr * D1536);
+        VX_CK(cudaMemcpyAsync(i0.data(), dti0, i0.size() * 4, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(i1.data(), dti1, i1.size() * 4, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(w0.data(), dtw0, w0.size() * 4, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(w1.data(), dtw1, w1.size() * 4, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(cnt.data(), dcnt, 8, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(ar_chk.data(), dar, ar_chk.size() * 4, cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaStreamSynchronize(s));
+        if (cnt[1] != Rr * K10) ok_e512 = false;
+        for (size_t i = 0; i < i0.size(); ++i) {
+          if (i0[i] != i1[i] || std::fabs(w0[i] - w1[i]) > 1e-6f) ok_e512 = false;
+        }
+        for (float v : ar_chk) {
+          if (v != 0.0f) ok_e512 = false;
+        }
+      }
+      check_report("Flash E=512 K_top=10 D_lat=1536 fused router+bucket (R=1/4)", ok_e512, ok_e512 ? 0.0 : 1.0, 0.0);
+      cudaFree(dlg); cudaFree(dbi); cudaFree(dti0); cudaFree(dti1); cudaFree(dtw0); cudaFree(dtw1);
+      cudaFree(dpu); cudaFree(dpd); cudaFree(dst); cudaFree(dcr); cudaFree(dcw); cudaFree(dcnt); cudaFree(dar);
+    }
   }
 
   cudaStreamDestroy(s);

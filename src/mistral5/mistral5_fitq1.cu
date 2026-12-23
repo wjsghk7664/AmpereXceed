@@ -1143,7 +1143,7 @@ __global__ void __launch_bounds__(256) m5_fitq1_rot_row_kernel(
 
 // Grouped MoE per-expert input rotation (each expert g has its own sign_in & rot_in in dn_descs[g]).
 template <bool ExactOnly>
-__global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
+__global__ void __launch_bounds__(256, 2) m5_fitq1_moe_rot_cell_kernel(
     const float* __restrict__ h_in, const Fitq1ExpertDesc* __restrict__ dn_descs,
     const int32_t* __restrict__ starts, int ng_max, int cells_max, int K,
     bool apply_relu2, float clamp_c,
@@ -1198,34 +1198,32 @@ __global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
     }
     return;
   } else {
+    int8_t* dst = x_i8 + static_cast<int64_t>(cell) * K;
+    float* dst_sc = x_scale + cell;
+    int32_t* dst_su = x_sum + cell;
     if (b == 512 && K <= 4096 && (K & 511) == 0) {
       cta_rot512_a8_fast(xrow, sign_in, K, apply_relu2, clamp_c,
-                         x_i8 + static_cast<int64_t>(cell) * K, &x_scale[cell], &x_sum[cell],
-                         sm_rmax, sm_rsum, tid);
+                         dst, dst_sc, dst_su, sm_rmax, sm_rsum, tid);
       return;
     }
     if (b == 512 && K <= 8192 && (K & 511) == 0) {
       cta_rot512_a8_fast_8k(xrow, sign_in, K, apply_relu2, clamp_c,
-                            x_i8 + static_cast<int64_t>(cell) * K, &x_scale[cell], &x_sum[cell],
-                            sm_rmax, sm_rsum, tid);
+                            dst, dst_sc, dst_su, sm_rmax, sm_rsum, tid);
       return;
     }
     if (b == 256 && K <= 2048 && (K & 255) == 0) {
       cta_rot256_a8_fast(xrow, sign_in, K, apply_relu2, clamp_c,
-                         x_i8 + static_cast<int64_t>(cell) * K, &x_scale[cell], &x_sum[cell],
-                         sm_rmax, sm_rsum, tid);
+                         dst, dst_sc, dst_su, sm_rmax, sm_rsum, tid);
       return;
     }
     if (b == 1024 && K <= 4096 && (K & 1023) == 0) {
       cta_rot1024_a8_fast(xrow, sign_in, K, apply_relu2, clamp_c,
-                          x_i8 + static_cast<int64_t>(cell) * K, &x_scale[cell], &x_sum[cell],
-                          sm_dyn, sm_rmax, sm_rsum, tid);
+                          dst, dst_sc, dst_su, sm_dyn, sm_rmax, sm_rsum, tid);
       return;
     }
     if (b == 1024 && K <= 8192 && (K & 1023) == 0) {
       cta_rot1024_a8_fast_8k(xrow, sign_in, K, apply_relu2, clamp_c,
-                             x_i8 + static_cast<int64_t>(cell) * K, &x_scale[cell], &x_sum[cell],
-                             sm_dyn, sm_rmax, sm_rsum, tid);
+                             dst, dst_sc, dst_su, sm_dyn, sm_rmax, sm_rsum, tid);
       return;
     }
     float loc_max = 0.0f;
@@ -1255,7 +1253,6 @@ __global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
       }
       const float amax = fmaxf(cta_reduce_max_256(loc_max, sm_rmax, tid), 1e-8f);
       const float inv_s = 127.0f / amax;
-      int8_t* dst = x_i8 + static_cast<int64_t>(cell) * K;
       int32_t loc_sum = 0;
       for (int i = tid; i < K; i += 256) {
         const int q = max(-127, min(127, __float2int_rn(sm_dyn[i] * inv_s)));
@@ -1264,8 +1261,8 @@ __global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
       }
       const int32_t tot_sum = cta_reduce_sum_i32_256(loc_sum, sm_rsum, tid);
       if (tid == 0) {
-        x_scale[cell] = amax * (1.0f / 127.0f);
-        x_sum[cell] = tot_sum;
+        *dst_sc = amax * (1.0f / 127.0f);
+        *dst_su = tot_sum;
       }
       return;
     }
@@ -1287,7 +1284,6 @@ __global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
     }
     const float amax = fmaxf(cta_reduce_max_256(loc_max, sm_rmax, tid), 1e-8f);
     const float inv_s = 127.0f / amax;
-    int8_t* dst = x_i8 + static_cast<int64_t>(cell) * K;
     int32_t loc_sum = 0;
     for (int i = tid; i < K; i += 256) {
       const int q = max(-127, min(127, __float2int_rn(tmp[i] * inv_s)));
@@ -1296,8 +1292,8 @@ __global__ void __launch_bounds__(256) m5_fitq1_moe_rot_cell_kernel(
     }
     const int32_t tot_sum = cta_reduce_sum_i32_256(loc_sum, sm_rsum, tid);
     if (tid == 0) {
-      x_scale[cell] = amax * (1.0f / 127.0f);
-      x_sum[cell] = tot_sum;
+      *dst_sc = amax * (1.0f / 127.0f);
+      *dst_su = tot_sum;
     }
   }
 }

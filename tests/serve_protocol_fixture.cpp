@@ -6731,6 +6731,9 @@ void test_v040_usability_suite() {
                 r_ui->body.find("evacuateChatDraftsToRecovery") != std::string::npos &&
                 r_ui->body.find("liveAttachmentsOf") != std::string::npos &&
                 r_ui->body.find("reownAttachments") != std::string::npos &&
+                r_ui->body.find("pendingSubmits") != std::string::npos &&
+                r_ui->body.find("invalidatePendingSubmitsForChat") != std::string::npos &&
+                r_ui->body.find("chatDraftVersions") != std::string::npos &&
                 r_ui->body.find("captureTurnParams") != std::string::npos &&
                 r_ui->body.find("deferredDraftChatId") != std::string::npos &&
                 r_ui->body.find("chatDrafts") != std::string::npos &&

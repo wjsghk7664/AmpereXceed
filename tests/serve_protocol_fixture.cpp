@@ -6724,6 +6724,12 @@ void test_v040_usability_suite() {
                 r_ui->body.find("commitTurnToLiveChat") != std::string::npos &&
                 r_ui->body.find("replaceMsgId") != std::string::npos &&
                 r_ui->body.find("validFinish && regenContentOk") != std::string::npos &&
+                r_ui->body.find("content_filter") != std::string::npos &&
+                r_ui->body.find("regenContentOk = hasFinalTextOrTool") != std::string::npos &&
+                r_ui->body.find("draftChatId") != std::string::npos &&
+                r_ui->body.find("draftOrphaned") != std::string::npos &&
+                r_ui->body.find("draftEpoch") != std::string::npos &&
+                r_ui->body.find("showOrphanBanner") != std::string::npos &&
                 r_ui->body.find("editSnap.baseRev") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
                 r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
@@ -8188,6 +8194,50 @@ void test_v040_usability_suite() {
                 !fs::exists(r2cache / "org" / "m-00002-of-00002.gguf", r2_ec) &&
                 fs::exists(r2org / "m.gguf", r2_ec),
             "R3-P0-1: exact listed cache ID org/m-00001-of-00002 still deletes split shards cleanly without touching external org/m.gguf");
+
+      // R4-P0-1: Mixed GGUF + FITQ in cache/org/ alongside external org/m.gguf — deleting `org/m.fitq`
+      // MUST NEVER reassign `cache/org/m.gguf` onto the external protected canonical ID `org/m`!
+      {
+        const fs::path r4base = r2base / "r4_p0_1";
+        const fs::path r4cache = r4base / "cache";
+        const fs::path r4org = r4base / "org";
+        fs::create_directories(r4cache / "org", r2_ec);
+        fs::create_directories(r4org, r2_ec);
+        {
+          std::ofstream(r4cache / "m.gguf", std::ios::binary) << "CM";
+          std::ofstream(r4cache / "org" / "m.gguf", std::ios::binary) << "COM_GGUF";
+          std::ofstream(r4cache / "org" / "m.fitq", std::ios::binary) << "COM_FITQ";
+          std::ofstream(r4org / "m.gguf", std::ios::binary) << "EXT_ORG_M";
+        }
+        const auto lst_before = vx::serve::list_cached_serve_models({r4org}, r4cache);
+        std::set<std::string> ids_before;
+        for (const auto& it : lst_before) ids_before.insert(it.id);
+        check(ids_before.count("org/m") == 1 && ids_before.count("org/m.fitq") == 1 &&
+                  ids_before.count("cache/m") == 1 && ids_before.count("cache/org/m.gguf") == 1,
+              "R4-P0-1: external org/m keeps priority and cache/org/m.gguf never collides with external protected IDs");
+
+        check(vx::serve::remove_cached_serve_model("org/m.fitq", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
+                  !fs::exists(r4cache / "org" / "m.fitq", r2_ec) &&
+                  fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
+                  fs::exists(r4org / "m.gguf", r2_ec),
+              "R4-P0-1: rm org/m.fitq deletes ONLY cache/org/m.fitq");
+
+        const auto lst_after = vx::serve::list_cached_serve_models({r4org}, r4cache);
+        std::set<std::string> ids_after;
+        for (const auto& it : lst_after) ids_after.insert(it.id);
+        check(ids_after.count("org/m") == 1 && ids_after.count("cache/org/m") == 1,
+              "R4-P0-1: after rm org/m.fitq, cache/org/m.gguf gets cache/org/m (NEVER steals external org/m)");
+
+        check(!vx::serve::remove_cached_serve_model("org/m", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
+                  fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
+                  fs::exists(r4org / "m.gguf", r2_ec),
+              "R4-P0-1: rm org/m after rm org/m.fitq REFUSES deletion and preserves BOTH cache/org/m.gguf AND external org/m.gguf");
+
+        check(vx::serve::remove_cached_serve_model("cache/org/m", r2_rm_id, r2_rm_err, r4cache, {r4org}) &&
+                  !fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
+                  fs::exists(r4org / "m.gguf", r2_ec),
+              "R4-P0-1: exact disambiguated ID cache/org/m removes ONLY cache/org/m.gguf");
+      }
 
       // 8b. R2-P1-1: ModelFiles::open() supports 4-6 digit case-insensitive split GGUF files
       auto write_mini_gguf_shard = [](const fs::path& p, const std::string& tname) {

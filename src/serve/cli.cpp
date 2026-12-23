@@ -1848,11 +1848,39 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
 #endif
   };
 
-  // R3-P1-1: Shared catalog ID collision check enforced across startup pre-check, initial load, AND hot-swap!
+  struct ReservedModelBinding {
+    fs::path phys_path;
+    fs::path tok_dir;
+    Args args;
+    bool is_initial = false;
+  };
+  std::map<std::string, ReservedModelBinding> alias_registry;
+
+  // R4-P1-1 / R4-P1-2: Unified physical-model identity & collision check across catalog_map AND alias_registry
+  // (covering initial `--alias` models, `--models-dir` catalog entries, and dynamic swap aliases!).
+  auto extract_args_phys_path = [](const Args& src) -> fs::path {
+    if (src.has("model")) return utf8_path(src.get("model"));
+    if (!src.pos.empty()) return utf8_path(src.pos[0]);
+    return {};
+  };
+  auto extract_args_tok_dir = [](const Args& src) -> fs::path {
+    return src.has("tok-dir") ? utf8_path(src.get("tok-dir")) : fs::path{};
+  };
+  auto same_model_identity = [&](const fs::path& lhs_phys, const fs::path& lhs_tok,
+                                 const fs::path& rhs_phys, const fs::path& rhs_tok) -> bool {
+    if (!lhs_phys.empty() || !rhs_phys.empty()) {
+      return same_physical_model_path(lhs_phys, rhs_phys);
+    }
+    if (!lhs_tok.empty() || !rhs_tok.empty()) {
+      return same_physical_model_path(lhs_tok, rhs_tok);
+    }
+    return true;  // both are built-in mock with no physical file or tok-dir
+  };
   auto check_model_id_catalog_collision = [&](const std::string& resolved_id,
                                               const fs::path& phys_path,
+                                              const fs::path& tok_dir,
                                               std::string& collision_err_out) -> bool {
-    if (catalog_map.empty() || resolved_id.empty()) return false;
+    if (resolved_id.empty()) return false;
     if (auto cit = catalog_map.find(resolved_id); cit != catalog_map.end()) {
       if (!same_physical_model_path(phys_path, cit->second.model_path)) {
         collision_err_out = std::format(
@@ -1863,12 +1891,23 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         return true;
       }
     }
+    if (auto ait = alias_registry.find(resolved_id); ait != alias_registry.end()) {
+      if (!same_model_identity(phys_path, tok_dir, ait->second.phys_path, ait->second.tok_dir)) {
+        collision_err_out = std::format(
+            "model ID '{}' ({}) collides with reserved model alias '{}' ({}); pass a distinct --alias <id> or model_id",
+            resolved_id,
+            phys_path.empty() ? std::string("<mock>") : path_to_utf8(phys_path),
+            resolved_id,
+            ait->second.phys_path.empty() ? std::string("<mock>") : path_to_utf8(ait->second.phys_path));
+        return true;
+      }
+    }
     return false;
   };
 
   if (has_initial_model) {
-    if (a_serve.has("model")) init_phys_path = utf8_path(a_serve.get("model"));
-    else if (!a_serve.pos.empty()) init_phys_path = utf8_path(a_serve.pos[0]);
+    init_phys_path = extract_args_phys_path(a_serve);
+    const fs::path init_tok_dir = extract_args_tok_dir(a_serve);
 
     // If the initial model file already belongs to --models-dir and no explicit --alias/--model-id was passed,
     // bind its model-id to the catalog's canonical ID so /v1/models, /health, and catalog_map stay 100% unified.
@@ -1889,12 +1928,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                                                         : (explicit_mock ? std::string("mock") : std::string("model")));
     initial_reload_id = initial_pending_id;
 
-    // R2-P1-2 / R3-P1-1: Fail loudly at startup if the initial model's effective ID collides with a DIFFERENT file in --models-dir!
+    // R2-P1-2 / R3-P1-1 / R4-P1-1: Fail loudly at startup if the initial model's effective ID collides with a DIFFERENT file in --models-dir!
     {
       std::string col_err;
-      if (check_model_id_catalog_collision(initial_pending_id, init_phys_path, col_err)) {
+      if (check_model_id_catalog_collision(initial_pending_id, init_phys_path, init_tok_dir, col_err)) {
         fail("{}", col_err);
       }
+    }
+    if (!initial_reload_id.empty()) {
+      alias_registry[initial_reload_id] = ReservedModelBinding{init_phys_path, init_tok_dir, a_serve, true};
     }
 
     // P1-3: Keep the initial model (including `--alias primary`) in the Router catalog so swapping A -> B -> primary succeeds!
@@ -1964,12 +2006,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     };
     bool matched_initial_reload = false;
     bool need_fresh_discovery = false;
-    if (!last_published_model_id.empty() && new_model == last_published_model_id) {
-      // R3-P1-2: Reload the last successfully published model (including after `--model-id secondary` swap + unload!)
+    if (auto ait = alias_registry.find(new_model); ait != alias_registry.end()) {
+      // R4-P1-1 / R4-P1-2: Unified lookup for initial `--alias` model AND dynamic swap aliases (e.g. `secondary`)!
+      next_a = ait->second.args;
+      matched_initial_reload = true;
+    } else if (!last_published_model_id.empty() && new_model == last_published_model_id) {
       next_a = last_published_args;
       matched_initial_reload = true;
     } else if (has_initial_model && !initial_reload_id.empty() && new_model == initial_reload_id) {
-      // Reload initial model (works for both single-model unload->load AND Router Mode A(--alias primary)->B->primary!)
       next_a = a_serve;
       matched_initial_reload = true;
     } else if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
@@ -2158,7 +2202,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       }
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/arch options/embedded drafter BEFORE tearing down `rt`.
+    // Phase 2: Pre-check explicit model_id collisions immediately, then pre-load candidate metadata/tokenizer
+    // & validate derived api_config ID, arch options, vision, and embedded drafter BEFORE tearing down `rt`.
+    if (next_a.has("model-id")) {
+      std::string col_err;
+      if (check_model_id_catalog_collision(next_a.get("model-id"),
+                                           extract_args_phys_path(next_a),
+                                           extract_args_tok_dir(next_a),
+                                           col_err)) {
+        return swap_err(400, std::format("invalid swap target: {}", col_err), "invalid_request_error");
+      }
+    }
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
@@ -2178,13 +2232,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           } else if (!next_rt->m.mf->shards().empty()) {
             cand_phys_path = next_rt->m.mf->shards().front().path;
           }
-        } else if (next_a.has("model")) {
-          cand_phys_path = utf8_path(next_a.get("model"));
-        } else if (!next_a.pos.empty()) {
-          cand_phys_path = utf8_path(next_a.pos[0]);
+        } else {
+          cand_phys_path = extract_args_phys_path(next_a);
         }
+        const fs::path cand_tok_dir = extract_args_tok_dir(next_a);
         std::string col_err;
-        if (check_model_id_catalog_collision(cand_ac.model_id, cand_phys_path, col_err)) {
+        if (check_model_id_catalog_collision(cand_ac.model_id, cand_phys_path, cand_tok_dir, col_err)) {
           fail("{}", col_err);
         }
       }
@@ -2254,8 +2307,29 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     try {
       rt = build_runtime(next_a, std::move(next_rt), /*model_loaded=*/true);
       cur_args = std::move(next_a);
-      last_published_model_id = rt->api->model_id();
+      const std::string pub_id = rt->api->model_id();
+      last_published_model_id = pub_id;
       last_published_args = cur_args;
+      if (!pub_id.empty()) {
+        fs::path pub_phys;
+        if (rt->m.mf) {
+          if (rt->m.mf->is_fitq() && rt->m.mf->fitq()) pub_phys = rt->m.mf->fitq()->path();
+          else if (!rt->m.mf->shards().empty()) pub_phys = rt->m.mf->shards().front().path;
+        } else {
+          pub_phys = extract_args_phys_path(cur_args);
+        }
+        const bool keep_init = (alias_registry.count(pub_id) > 0 && alias_registry[pub_id].is_initial);
+        alias_registry[pub_id] = ReservedModelBinding{pub_phys, extract_args_tok_dir(cur_args), cur_args, keep_init};
+        // R4-P1-2: Synchronize dynamic swap alias into HttpServer's Router catalog so unload -> /api/show,
+        // /api/generate, and /v1/models/load all resolve the new alias identically in Router Mode!
+        if (!http_catalog.empty()) {
+          HttpModelEntry swapped_entry;
+          swapped_entry.id = pub_id;
+          swapped_entry.meta = rt->api->model_meta();
+          swapped_entry.loaded = true;
+          http.upsert_catalog_entry(std::move(swapped_entry));
+        }
+      }
       publish(rt->api.get());
     } catch (const std::exception& swap_ex) {
       next_rt.reset();
@@ -2395,9 +2469,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               }
             }
             const std::string actual_id = rt->api->model_id();
+            const fs::path init_tok_dir = extract_args_tok_dir(a_serve);
             {
               std::string col_err;
-              if (check_model_id_catalog_collision(actual_id, init_phys_path, col_err)) {
+              if (check_model_id_catalog_collision(actual_id, init_phys_path, init_tok_dir, col_err)) {
                 init_fatal_config_error.store(true, std::memory_order_release);
                 if (rt && rt->sched) rt->sched->stop();
                 rt.reset();
@@ -2408,6 +2483,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             initial_reload_id = actual_id;
             last_published_model_id = actual_id;
             last_published_args = cur_args;
+            if (!prev_pending.empty() && prev_pending != actual_id) {
+              if (auto pit = alias_registry.find(prev_pending); pit != alias_registry.end() && pit->second.is_initial) {
+                alias_registry.erase(pit);
+              }
+            }
+            if (!actual_id.empty()) {
+              alias_registry[actual_id] = ReservedModelBinding{init_phys_path, init_tok_dir, cur_args, true};
+            }
             if (!http_catalog.empty() && !initial_reload_id.empty()) {
               HttpModelEntry init_entry;
               init_entry.id = initial_reload_id;

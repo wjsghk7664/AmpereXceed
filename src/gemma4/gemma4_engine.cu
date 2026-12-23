@@ -1225,11 +1225,9 @@ struct Gemma4Engine::Impl {
       const int mask_words = (n_vocab + 31) / 32;
       G4_CK(cudaMalloc(&rc.d_mask_words, static_cast<size_t>(logit_rows) * mask_words * sizeof(uint32_t)));
       G4_CK(cudaMalloc(&rc.d_pen_descs, static_cast<size_t>(logit_rows) * sizeof(mistral5::kern::M5PenaltyDesc)));
-      if (rk == 0 && n_taps > 0) {
-        G4_CK(cudaMalloc(&rc.d_taps_bf16, mb_sz * static_cast<size_t>(n_taps) * hp.n_embd * sizeof(uint16_t)));
-      }
 
-      // 4) Initialize DFlash drafter on rank 0 BEFORE sizing routed expert VRAM so DFlash fits cleanly!
+      // 4) Initialize DFlash drafter AND all dedicated DFlash GPU/pinned-host buffers on rank 0 BEFORE sizing
+      // routed expert VRAM, all inside the same non-fatal `drafter_is_auto` guard (Codex R4 P1-3)!
       if (rk == 0 && (dflash_mf || !dflash_sf_dir.empty())) {
         DFlashTargetHooks hooks;
         hooks.n_vocab = n_vocab;
@@ -1271,23 +1269,33 @@ struct Gemma4Engine::Impl {
             G4_CK(cudaMemcpyAsync(d_logits_out, h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice, s));
           }
         };
-        // Codex R3 P1-4: Wrap full Gemma4DFlash construction (incl. open_safetensors() / weight validation)
-        // inside the same non-fatal `drafter_is_auto` guard so corrupt/partial auto-discovered drafters never block serving!
         try {
+          if (n_taps > 0) {
+            G4_CK(cudaMalloc(&rc.d_taps_bf16, mb_sz * static_cast<size_t>(n_taps) * hp.n_embd * sizeof(uint16_t)));
+          }
           if (dflash_mf) {
             dflash = std::make_unique<Gemma4DFlash>(*dflash_mf, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
           } else {
             dflash = std::make_unique<Gemma4DFlash>(dflash_sf_dir, rc.dev, cfg.max_requests, cfg.max_context, std::move(hooks));
           }
+          if (dflash && n_taps > 0) {
+            verify_taps_pin_cap = static_cast<size_t>(logit_rows) * static_cast<size_t>(n_taps) * static_cast<size_t>(hp.n_embd);
+            G4_CK(cudaHostAlloc(&h_verify_taps_pin, verify_taps_pin_cap * sizeof(uint16_t), cudaHostAllocDefault));
+          }
         } catch (const std::exception& e) {
           if (strict_drafter) throw;
-          std::fprintf(stderr, "gemma4: skipping auto-discovered drafter '%s' after initialization failure: %s\n",
+          std::fprintf(stderr, "gemma4: skipping auto-discovered drafter '%s' after initialization/allocation failure: %s\n",
                        df_path.c_str(), e.what());
           dflash.reset();
           dflash_mf.reset();
           dflash_sf_dir.clear();
           n_taps = 0;
           std::fill(tap_layer_to_idx.begin(), tap_layer_to_idx.end(), -1);
+          if (h_verify_taps_pin) {
+            (void)cudaFreeHost(h_verify_taps_pin);
+            h_verify_taps_pin = nullptr;
+            verify_taps_pin_cap = 0;
+          }
           if (rc.d_taps_bf16) {
             (void)cudaSetDevice(rc.dev);
             (void)cudaFree(rc.d_taps_bf16);
@@ -1411,11 +1419,6 @@ struct Gemma4Engine::Impl {
     slot_open.assign(static_cast<size_t>(cfg.max_requests), 0);
     slot_pos.assign(static_cast<size_t>(cfg.max_requests), 0);
     verify_tap_slots.assign(static_cast<size_t>(cfg.max_requests), VerifyTapSlot{});
-    if (dflash && n_taps > 0) {
-      const int logit_rows = std::min(max_batch, std::max(cfg.max_rows, kMaxVerifyChain));
-      verify_taps_pin_cap = static_cast<size_t>(logit_rows) * static_cast<size_t>(n_taps) * static_cast<size_t>(hp.n_embd);
-      G4_CK(cudaHostAlloc(&h_verify_taps_pin, verify_taps_pin_cap * sizeof(uint16_t), cudaHostAllocDefault));
-    }
 
     // Populate EngineInfo
     info.n_vocab = n_vocab;

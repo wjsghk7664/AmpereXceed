@@ -754,21 +754,89 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     }
   }
 
-  // Disambiguate colliding model IDs across multiple roots (never silently shadow or duplicate IDs).
+  // Codex R4 P0-1: Reserve ALL external models' protected canonical IDs BEFORE assigning `final_id`
+  // to cache entries, and resolve external entries first so no cache file can EVER be assigned (or
+  // reassigned after deleting a sibling `.fitq`/`.gguf`) a `final_id` colliding with an external
+  // model's protected ID (`<root_label>/<intrinsic_id>`, `<root_label>/<stem>`, etc.)!
   std::map<std::string, int> id_counts;
   for (const auto& it : out) id_counts[it.final_id]++;
+
+  std::set<std::string> ext_protected_exact;
+  std::set<std::string> ext_protected_ci;
+  auto add_ext_protected = [&](const std::string& s) {
+    if (s.empty()) return;
+    ext_protected_exact.insert(s);
+    ext_protected_ci.insert(to_lower_ascii(s));
+  };
+  for (const auto& it : out) {
+    if (it.is_cache) continue;
+    add_ext_protected(it.bundle.model_id);
+    if (!it.root_label.empty() && !it.bundle.model_id.empty()) {
+      add_ext_protected(it.root_label + "/" + it.bundle.model_id);
+    }
+    if (!it.bundle.display_name.empty()) {
+      add_ext_protected(it.bundle.display_name);
+      if (!it.root_label.empty()) add_ext_protected(it.root_label + "/" + it.bundle.display_name);
+    }
+    const std::string estem = vx::platform::path_to_utf8(it.bundle.model_path.stem());
+    if (!estem.empty()) {
+      add_ext_protected(estem);
+      if (!it.root_label.empty()) add_ext_protected(it.root_label + "/" + estem);
+    }
+    if (it.bundle.shard_count == 1) {
+      const std::string efn = vx::platform::path_to_utf8(it.bundle.model_path.filename());
+      if (!efn.empty() && !it.root_label.empty()) {
+        add_ext_protected(it.root_label + "/" + efn);
+      }
+    }
+  }
+
   std::set<std::string> used_final_ids;
+  std::set<std::string> used_final_ids_ci;
+  // Pass 1: External entries keep priority for their own `<root_label>/<id>` IDs.
   for (size_t i = 0; i < out.size(); ++i) {
-    if (id_counts[out[i].final_id] > 1) {
-      std::string cand = out_root_labels[i] + "/" + out[i].final_id;
-      if (used_final_ids.count(cand) > 0 || id_counts.count(cand) > 0) {
+    if (out[i].is_cache) continue;
+    std::string fid = out[i].final_id;
+    if (id_counts[fid] > 1 || used_final_ids.count(fid) > 0 || used_final_ids_ci.count(to_lower_ascii(fid)) > 0) {
+      std::string cand = out_root_labels[i] + "/" + fid;
+      if (used_final_ids.count(cand) > 0 || used_final_ids_ci.count(to_lower_ascii(cand)) > 0) {
         int suffix = 2;
-        while (used_final_ids.count(cand + "#" + std::to_string(suffix)) > 0) ++suffix;
+        while (used_final_ids.count(cand + "#" + std::to_string(suffix)) > 0 ||
+               used_final_ids_ci.count(to_lower_ascii(cand + "#" + std::to_string(suffix))) > 0) {
+          ++suffix;
+        }
         cand += "#" + std::to_string(suffix);
       }
-      out[i].final_id = std::move(cand);
+      fid = std::move(cand);
     }
-    used_final_ids.insert(out[i].final_id);
+    out[i].final_id = fid;
+    used_final_ids.insert(fid);
+    used_final_ids_ci.insert(to_lower_ascii(fid));
+  }
+  // Pass 2: Cache entries NEVER take any ID that collides with multi-root names, used IDs, or external protected IDs.
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (!out[i].is_cache) continue;
+    std::string fid = out[i].final_id;
+    auto is_taken_for_cache = [&](const std::string& cand) {
+      const std::string clow = to_lower_ascii(cand);
+      return used_final_ids.count(cand) > 0 || used_final_ids_ci.count(clow) > 0 ||
+             ext_protected_exact.count(cand) > 0 || ext_protected_ci.count(clow) > 0;
+    };
+    if (id_counts[fid] > 1 || is_taken_for_cache(fid)) {
+      std::string cand = out_root_labels[i] + "/" + fid;
+      if (is_taken_for_cache(cand) || id_counts.count(cand) > 0) {
+        int suffix = 2;
+        while (is_taken_for_cache(cand + "#" + std::to_string(suffix)) ||
+               id_counts.count(cand + "#" + std::to_string(suffix)) > 0) {
+          ++suffix;
+        }
+        cand += "#" + std::to_string(suffix);
+      }
+      fid = std::move(cand);
+    }
+    out[i].final_id = fid;
+    used_final_ids.insert(fid);
+    used_final_ids_ci.insert(to_lower_ascii(fid));
   }
   return out;
 }

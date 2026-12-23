@@ -2019,8 +2019,8 @@ promptEl.addEventListener("keydown", e => {
   }
 });
 promptEl.addEventListener("input", () => {
-  bumpTextInputVersion(editingState ? editingState.chatId : activeChatId);
   markDraftTouched();
+  bumpTextInputVersion(editingState ? editingState.chatId : activeChatId);
   promptEl.style.height = "auto";
   promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
 });

@@ -391,8 +391,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
   - **`VX_M5_PIN_PCT`**: Overrides host RAM pinning cap percentage (`[1..90]`); `auto` uses `82%` with `>= 24 GiB` headroom on `>= 128 GiB` Linux servers, `72%` on smaller Linux hosts, and `60%` on Windows WDDM.
   - **`VX_M5_CPU_HYBRID` / `VX_M5_OVERLAP_SC`**: `VX_M5_CPU_HYBRID` keeps 0 threads/bytes on 100%-resident GPUs; `VX_M5_OVERLAP_SC=1` prelaunches router/`routed_down`/`z_d2h` before GDP/MQA on offloaded layers (disabled in `exact`/`reproducible`).
   - **`VX_M5_SUPER_CHUNK`**:
-    - `auto` caps within `min(17% of post-staging remaining expert VRAM budget, 660 MiB)` up to `16384`, scales up to `32768` (`min(40%, 2.5 GiB)`) on `< 16%`-resident ultra-low-VRAM setups with `--ctx > 16384`, and caps leaner on `> 75%`-resident setups to protect hot expert VRAM.
-    - Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
+    - `auto` chooses VRAM budget from post-staging remaining expert VRAM (`rem_budget`): default `min(17% of rem_budget, 660 MiB)` (up to `16384` tokens); on ultra-low-residency setups (`total_need > 6 * rem_budget`, i.e. `< 16.7%` VRAM), `min(32% of rem_budget, 1280 MiB)` (up to `16384` tokens), or `min(40% of rem_budget, 2500 MiB)` (up to `32768` tokens) when `--ctx > 16384` and `rem_budget >= 5 GiB`; on high-residency setups (`> 75%` VRAM, `offload_b < total_need / 4`), additionally capped to `min(offload_b / 4, 200 MiB)` to protect hot expert VRAM.
+    - Explicit integer values `N > 0` cap at `min(N, 32768, --ctx)` within free post-margin/post-staging VRAM; `0`/`off`/`false` disables. Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
   - **`VX_M5_DRAFT_LM_Q4`**:
     - Uses per-slot isolated dynamic prompt/history tail slots (up to `2,048` global slots, sharded per rank) for MTP drafting.
     - Requires MTP sidecar + FITQ 1.0 `plain8` `lm_head` (`rot_out=1`, `D%32==0`, `D<=8192`) in non-`exact`/non-`reproducible` mode.

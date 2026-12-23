@@ -7593,7 +7593,7 @@ void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void*
   if ((k_fmt >= 2 && kv_k_scale_slot == nullptr) || (v_fmt >= 2 && kv_v_scale_slot == nullptr)) {
     fail("mistral5: launch_m5_mqa_prefill missing scale slot for kv_mode={}", kv_mode_name(kv_mode));
   }
-  if (kv_mode != KvMode::F32 && (reinterpret_cast<uintptr_t>(q_in) & 15u) == 0u) {
+  if (k_fmt != 0 && (reinterpret_cast<uintptr_t>(q_in) & 15u) == 0u) {
     const int q_tile = (sparse_idx == nullptr && Q_l <= 8) ? (16 / Q_l) : 1;
     const int n_blk = (T + q_tile - 1) / q_tile;
     const int gy = (Q_l + 15) >> 4;
@@ -9746,6 +9746,76 @@ int run_synthetic_kcheck(int dev) {
       cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_sp);
       cudaFree(d_dec); cudaFree(d_dec_sp); cudaFree(d_pre); cudaFree(d_pre_sp);
       cudaFree(d_sids); cudaFree(d_pids); cudaFree(d_sidx);
+    }
+
+    // 9a-2. KvMode::K32V16 FP32-K precision boundary regression (1.0f vs 1.0004f both round to 1.0h in FP16):
+    // verifies prefill & decode BOTH preserve FP32 K (never downcast K32 to FP16 TC).
+    for (int Q_k : {16, 32}) {
+      constexpr int T_k = 66, D_k = 256;
+      std::vector<float> h_q(static_cast<size_t>(T_k) * Q_k * D_k, 1.0f);
+      std::vector<float> h_k(static_cast<size_t>(T_k) * D_k);
+      std::vector<float> h_v(static_cast<size_t>(T_k) * D_k);
+      std::vector<int32_t> h_sids(T_k, 0), h_pids(T_k);
+      for (int t = 0; t < T_k; ++t) {
+        h_pids[t] = t;
+        const float kv = (t & 1) ? 1.0004f : 1.0f;
+        const float vv = (t & 1) ? 1.0f : -1.0f;
+        for (int d = 0; d < D_k; ++d) {
+          h_k[static_cast<size_t>(t) * D_k + d] = kv;
+          h_v[static_cast<size_t>(t) * D_k + d] = vv;
+        }
+      }
+      float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_sp = nullptr;
+      float *d_pre_f32 = nullptr, *d_pre_k32 = nullptr, *d_dec_k32 = nullptr;
+      int32_t *d_sids = nullptr, *d_pids = nullptr;
+      void *d_kp_f32 = nullptr, *d_vp_f32 = nullptr, *d_kp_k32 = nullptr, *d_vp_k32 = nullptr;
+      VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_sp, static_cast<size_t>(16) * Q_k * 258 * sizeof(float)));
+      VX_CK(cudaMalloc(&d_pre_f32, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_pre_k32, h_q.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_dec_k32, static_cast<size_t>(Q_k) * D_k * sizeof(float)));
+      VX_CK(cudaMalloc(&d_sids, T_k * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_pids, T_k * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_kp_f32, kv_k_span_bytes(KvMode::F32, static_cast<size_t>(T_k) * D_k)));
+      VX_CK(cudaMalloc(&d_vp_f32, kv_v_span_bytes(KvMode::F32, static_cast<size_t>(T_k) * D_k)));
+      VX_CK(cudaMalloc(&d_kp_k32, kv_k_span_bytes(KvMode::K32V16, static_cast<size_t>(T_k) * D_k)));
+      VX_CK(cudaMalloc(&d_vp_k32, kv_v_span_bytes(KvMode::K32V16, static_cast<size_t>(T_k) * D_k)));
+      VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_sids, h_sids.data(), T_k * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_pids, h_pids.data(), T_k * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+
+      launch_m5_kv_append(d_k, d_v, nullptr, d_kp_f32, d_vp_f32, nullptr, d_sids, d_pids, T_k, T_k, 1, 0, KvMode::F32, s);
+      launch_m5_kv_append(d_k, d_v, nullptr, d_kp_k32, d_vp_k32, nullptr, d_sids, d_pids, T_k, T_k, 1, 0, KvMode::K32V16, s);
+      launch_m5_mqa_prefill(d_q, d_kp_f32, d_vp_f32, nullptr, 0, T_k, 0, Q_k, KvMode::F32, d_pre_f32, s);
+      launch_m5_mqa_prefill(d_q, d_kp_k32, d_vp_k32, nullptr, 0, T_k, 0, Q_k, KvMode::K32V16, d_pre_k32, s);
+      launch_m5_mqa_decode(d_q + static_cast<size_t>(T_k - 1) * Q_k * D_k, d_kp_k32, d_vp_k32,
+                           d_sids + (T_k - 1), d_pids + (T_k - 1), nullptr, 0,
+                           1, Q_k, T_k, 1, 0, T_k, KvMode::K32V16, d_sp, d_dec_k32, s, 4);
+
+      std::vector<float> pf32(h_q.size()), pk32(h_q.size()), dk32(static_cast<size_t>(Q_k) * D_k);
+      VX_CK(cudaMemcpyAsync(pf32.data(), d_pre_f32, pf32.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaMemcpyAsync(pk32.data(), d_pre_k32, pk32.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaMemcpyAsync(dk32.data(), d_dec_k32, dk32.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+
+      double max_diff = 0.0;
+      const size_t last_off = static_cast<size_t>(T_k - 1) * Q_k * D_k;
+      for (size_t i = 0; i < dk32.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(static_cast<double>(pk32[last_off + i]) - static_cast<double>(pf32[last_off + i])));
+        max_diff = std::max(max_diff, std::fabs(static_cast<double>(dk32[i]) - static_cast<double>(pf32[last_off + i])));
+      }
+      const double signal_ok = std::fabs(static_cast<double>(pk32[last_off]));
+      const std::string lbl = "K32V16 FP32-K boundary precision Q" + std::to_string(Q_k) + " (prefill & decode)";
+      check_report(lbl.c_str(), (max_diff < 1e-5) && (signal_ok > 2e-3), max_diff, 0.0);
+
+      cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_sp);
+      cudaFree(d_pre_f32); cudaFree(d_pre_k32); cudaFree(d_dec_k32);
+      cudaFree(d_sids); cudaFree(d_pids);
+      cudaFree(d_kp_f32); cudaFree(d_vp_f32); cudaFree(d_kp_k32); cudaFree(d_vp_k32);
     }
 
     // 9b. Flash-422B D=5632 & Nano D=3072 rmsnorm_concat2 vectorized path vs CPU FP64

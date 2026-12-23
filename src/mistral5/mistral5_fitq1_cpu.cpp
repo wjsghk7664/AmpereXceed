@@ -1422,14 +1422,22 @@ void gemm_rows_t1_vnni(const uint32_t* streams, const uint16_t* s_row, float uni
       const __m256i xv = _mm256_broadcastsi128_si256(
           _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_i8 + (tc << 4))));
       load_tile_circular_vnni<CODE>(t0, tmp);
-      acc0 = _mm256_dpbusd_epi32(acc0, decode_tile_rowpair_vnni<CODE, 0>(t0, tmp), xv);
-      acc1 = _mm256_dpbusd_epi32(acc1, decode_tile_rowpair_vnni<CODE, 1>(t0, tmp), xv);
-      acc2 = _mm256_dpbusd_epi32(acc2, decode_tile_rowpair_vnni<CODE, 2>(t0, tmp), xv);
-      acc3 = _mm256_dpbusd_epi32(acc3, decode_tile_rowpair_vnni<CODE, 3>(t0, tmp), xv);
-      acc4 = _mm256_dpbusd_epi32(acc4, decode_tile_rowpair_vnni<CODE, 4>(t0, tmp), xv);
-      acc5 = _mm256_dpbusd_epi32(acc5, decode_tile_rowpair_vnni<CODE, 5>(t0, tmp), xv);
-      acc6 = _mm256_dpbusd_epi32(acc6, decode_tile_rowpair_vnni<CODE, 6>(t0, tmp), xv);
-      acc7 = _mm256_dpbusd_epi32(acc7, decode_tile_rowpair_vnni<CODE, 7>(t0, tmp), xv);
+      const __m256i q0 = decode_tile_rowpair_vnni<CODE, 0>(t0, tmp);
+      const __m256i q1 = decode_tile_rowpair_vnni<CODE, 1>(t0, tmp);
+      const __m256i q2 = decode_tile_rowpair_vnni<CODE, 2>(t0, tmp);
+      const __m256i q3 = decode_tile_rowpair_vnni<CODE, 3>(t0, tmp);
+      const __m256i q4 = decode_tile_rowpair_vnni<CODE, 4>(t0, tmp);
+      const __m256i q5 = decode_tile_rowpair_vnni<CODE, 5>(t0, tmp);
+      const __m256i q6 = decode_tile_rowpair_vnni<CODE, 6>(t0, tmp);
+      const __m256i q7 = decode_tile_rowpair_vnni<CODE, 7>(t0, tmp);
+      acc0 = _mm256_dpbusd_epi32(acc0, q0, xv);
+      acc1 = _mm256_dpbusd_epi32(acc1, q1, xv);
+      acc2 = _mm256_dpbusd_epi32(acc2, q2, xv);
+      acc3 = _mm256_dpbusd_epi32(acc3, q3, xv);
+      acc4 = _mm256_dpbusd_epi32(acc4, q4, xv);
+      acc5 = _mm256_dpbusd_epi32(acc5, q5, xv);
+      acc6 = _mm256_dpbusd_epi32(acc6, q6, xv);
+      acc7 = _mm256_dpbusd_epi32(acc7, q7, xv);
     }
 
     int32_t sums[16];
@@ -1485,14 +1493,22 @@ void gemm_rows_multi_vnni(const uint32_t* streams, const uint16_t* s_row, float 
       for (int k = 0; k < kn; ++k) {
         const uint32_t* tile = row_tiles + static_cast<int64_t>(tc0 + k) * TTraits::W;
         load_tile_circular_vnni<CODE>(tile, tmp);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[0][k]), decode_tile_rowpair_vnni<CODE, 0>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[1][k]), decode_tile_rowpair_vnni<CODE, 1>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[2][k]), decode_tile_rowpair_vnni<CODE, 2>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[3][k]), decode_tile_rowpair_vnni<CODE, 3>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[4][k]), decode_tile_rowpair_vnni<CODE, 4>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[5][k]), decode_tile_rowpair_vnni<CODE, 5>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[6][k]), decode_tile_rowpair_vnni<CODE, 6>(tile, tmp));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[7][k]), decode_tile_rowpair_vnni<CODE, 7>(tile, tmp));
+        const __m256i q0 = decode_tile_rowpair_vnni<CODE, 0>(tile, tmp);
+        const __m256i q1 = decode_tile_rowpair_vnni<CODE, 1>(tile, tmp);
+        const __m256i q2 = decode_tile_rowpair_vnni<CODE, 2>(tile, tmp);
+        const __m256i q3 = decode_tile_rowpair_vnni<CODE, 3>(tile, tmp);
+        const __m256i q4 = decode_tile_rowpair_vnni<CODE, 4>(tile, tmp);
+        const __m256i q5 = decode_tile_rowpair_vnni<CODE, 5>(tile, tmp);
+        const __m256i q6 = decode_tile_rowpair_vnni<CODE, 6>(tile, tmp);
+        const __m256i q7 = decode_tile_rowpair_vnni<CODE, 7>(tile, tmp);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[0][k]), q0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[1][k]), q1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[2][k]), q2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[3][k]), q3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[4][k]), q4);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[5][k]), q5);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[6][k]), q6);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[7][k]), q7);
       }
 
       const int col_base = tc0 << 4;

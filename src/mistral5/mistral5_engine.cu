@@ -4259,11 +4259,9 @@ struct Mistral5Engine::Impl {
             : 0ULL;
 
     const char* mmap_env = std::getenv("VX_M5_MMAP_OFFLOAD");
-    const bool mmap_env_set = (mmap_env && *mmap_env);
-    bool use_mmap_offload = false;
-    if (mmap_env_set) {
-      use_mmap_offload = (std::atoi(mmap_env) != 0);
-    } else if (total_offload_bytes > 0) {
+    const bool force_mmap = (mmap_env && *mmap_env && std::atoi(mmap_env) != 0);
+    bool use_mmap_offload = force_mmap;
+    if (!force_mmap && total_offload_bytes > 0) {
       const uint64_t world_offload = total_offload_bytes * static_cast<uint64_t>(W);
       if (world_offload > pinned_budget) {
         use_mmap_offload = true;
@@ -4286,7 +4284,7 @@ struct Mistral5Engine::Impl {
         fitq1_pin_end[static_cast<size_t>(i)] = use_mmap_offload ? n_res_i : m.E_l;
       }
     }
-    if (use_mmap_offload && !mmap_env_set && has_partial_fitq1) {
+    if (use_mmap_offload && !force_mmap && has_partial_fitq1) {
       const uint64_t partial_budget =
           (avail_ram > part_headroom)
               ? std::min<uint64_t>((avail_ram * part_pct) / uint64_t{100}, avail_ram - part_headroom)

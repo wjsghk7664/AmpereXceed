@@ -389,7 +389,8 @@ let editingState = null;      // { chatId, msgId, baseRev, displayIdx, savedPlai
 let chatDrafts = {};          // Single source of truth for per-chat drafts: { [chatId]: { text, attachments, edit, savedPlain } }
 let chatDraftVersions = {};   // Per-chat draft mutation counter bumped on input, attach, remove, or edit change
 let submitSeq = 0;
-let pendingSubmits = [];      // Active in-flight submit records: { id, chatId, isEdit, msgId, draftVersion, snapshotText, snapshotAttIds, attachedToDraft, invalidated }
+let activeSubmitId = null;
+let pendingSubmits = [];      // Active in-flight submit records: { id, chatId, isEdit, msgId, editSnap, draftVersion, snapshotText, snapshotAttachments, snapshotAttIds, attachedToDraft, stage, invalidated, invalidateReason, invalidatedPromise, resolveInvalidated }
 let deferredDraftChatId = null; // Non-null after automatic remote-delete/edit-conflict switch when destination chat holds a deferred draft
 let recoveredDrafts = [];     // Multi-item non-destructive recovery queue: [{ id, text, attachments, fromChatId, reason, edit }]
 let activeTurn = null;        // { chatId, msgId, parentUserMsgId, replaceMsgId, baseRev, draft, dropped, wrap, bodyEl, thinkDetails, thinkBody, thinkSum }
@@ -410,14 +411,6 @@ function saveChats(){
 function bumpDraftVersion(cid){
   if (!cid) return;
   chatDraftVersions[cid] = (chatDraftVersions[cid] || 0) + 1;
-}
-function invalidatePendingSubmitsForChat(cid, reason = "", onlyAttached = true){
-  for (const s of pendingSubmits){
-    if (cid && s.chatId !== cid) continue;
-    if (onlyAttached && !s.attachedToDraft) continue;
-    s.invalidated = true;
-    s.invalidateReason = reason;
-  }
 }
 function makeReadyAttachment(dataUrl, name = "", owner = null){
   return {
@@ -568,8 +561,8 @@ function wireCopyButtons(container, blocks){
 )HTML";
 
     static constexpr std::string_view kPart3 = R"HTML(function showEditMode(chatId, msgId, baseRev, idx, savedPlain = null){
+  // Codex R10 P1-2: Rendering the edit banner is view state, NOT a user draft mutation (do NOT bump draftVersion here!).
   editingState = { chatId, msgId, baseRev, displayIdx: idx, savedPlain: savedPlain || null };
-  bumpDraftVersion(chatId);
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -604,17 +597,24 @@ function hasComposerDraft(){
   return hasDraftContent(promptEl ? promptEl.value : "", composerAttachments);
 }
 function evacuateChatDraftsToRecovery(cid, reason, opts = {}){
-  // Codex R8/R9: Single authoritative ownership-transfer helper for ALL drafts owned by `cid`
+  // Codex R8/R9/R10: Single authoritative ownership-transfer helper for ALL drafts owned by `cid`
   // (active composer, `chatDrafts[cid]`, nested `savedPlain`, `deferredDraftChatId`).
-  // Also invalidates any still-attached pending submit for `cid` so stale async reads NEVER re-own
-  // attachments or emit duplicate recovery entries (Codex R9 P0-3)!
+  // Splits any still-attached pending edit submit BEFORE invalidating so original submitted text+imgs
+  // and follow-up text+imgs are preserved as two cleanly separated recovery entries (Codex R10 P0-1)!
   if (!cid) return;
-  invalidatePendingSubmitsForChat(cid, "evacuated", true);
   const includeActive = Boolean(opts.includeActiveComposer);
   const keepPlainDeferred = Boolean(opts.keepPlainInDeferred);
 
+  const attachedEditSub = pendingSubmits.find(s =>
+    s.chatId === cid && s.attachedToDraft && !s.invalidated && s.isEdit
+  ) || null;
+  const detachedReadingSubs = opts.evacuateDetachedReading
+    ? pendingSubmits.filter(s => s.chatId === cid && !s.attachedToDraft && !s.invalidated && s.stage === "reading")
+    : [];
+
   const stored = chatDrafts[cid] || null;
   let editDraft = null;
+  let followUpDraft = null;
   let plainDraft = null;
 
   if (includeActive && editingState && editingState.chatId === cid){
@@ -635,6 +635,30 @@ function evacuateChatDraftsToRecovery(cid, reason, opts = {}){
     }
   }
 
+  if (attachedEditSub){
+    if (editDraft && editDraft.edit && editDraft.edit.msgId === attachedEditSub.msgId){
+      const parts = splitPendingSubmitDraft(attachedEditSub, editDraft.text, editDraft.attachments);
+      editDraft = parts.original;
+      if (parts.hasFollowUp) followUpDraft = parts.followUp;
+    } else if (!editDraft){
+      editDraft = {
+        text: attachedEditSub.snapshotText,
+        attachments: liveAttachmentsOf(attachedEditSub.snapshotAttachments),
+        edit: attachedEditSub.editSnap
+      };
+    }
+    invalidateSubmit(attachedEditSub, "evacuated");
+  }
+  for (const ds of detachedReadingSubs){
+    if (hasDraftContent(ds.snapshotText, ds.snapshotAttachments)){
+      const dsAtts = liveAttachmentsOf(ds.snapshotAttachments);
+      reownAttachments(dsAtts, "recovery");
+      pushRecoveredDraft(ds.snapshotText, dsAtts, cid, reason, ds.editSnap);
+    }
+    invalidateSubmit(ds, "evacuated");
+  }
+  invalidatePendingSubmitsForChat(cid, "evacuated", true);
+
   delete chatDrafts[cid];
   if (deferredDraftChatId === cid) deferredDraftChatId = null;
   if (editingState && editingState.chatId === cid) detachEditBannerOnly();
@@ -642,6 +666,13 @@ function evacuateChatDraftsToRecovery(cid, reason, opts = {}){
   if (editDraft && hasDraftContent(editDraft.text, editDraft.attachments)){
     reownAttachments(editDraft.attachments, "recovery");
     pushRecoveredDraft(editDraft.text, editDraft.attachments, cid, reason, editDraft.edit);
+  }
+  if (followUpDraft && hasDraftContent(followUpDraft.text, followUpDraft.attachments)){
+    const fuReason = lang === "ko"
+      ? "제출 중 입력한 후속 초안을 별도로 복구 목록에 보존했습니다."
+      : "Follow-up draft typed during submission preserved separately in recovery.";
+    reownAttachments(followUpDraft.attachments, "recovery");
+    pushRecoveredDraft(followUpDraft.text, followUpDraft.attachments, cid, fuReason, null);
   }
   if (plainDraft && hasDraftContent(plainDraft.text, plainDraft.attachments)){
     const plainAtts = liveAttachmentsOf(plainDraft.attachments);
@@ -774,6 +805,7 @@ function restoreRecoveredDraft(itemId){
     }
   }
   saveActiveComposerToDrafts();
+  bumpDraftVersion(activeChatId);
   renderImageStrip();
   renderRecoveredBanner();
   clearErrorBanner();
@@ -878,14 +910,15 @@ function markDraftTouched(){
       // so empty composer NEVER wipes chatDrafts[fromId] on subsequent chat switches!
       evacuateChatDraftsToRecovery(fromId, deleted ? delReason : editReason, {
         includeActiveComposer: true,
-        keepPlainInDeferred: !deleted
+        keepPlainInDeferred: !deleted,
+        evacuateDetachedReading: deleted
       });
       clearActiveWithoutAutoLoad = true;
     }
   } else if (autoSwitchedByDelete){
     // Codex R8 P0-2: NEVER pre-delete chatDrafts[prevActiveChatId]! Evacuate via unified helper so
     // consecutive remote deletions (C then D) ALWAYS recover D's deferred draft + nested savedPlain!
-    evacuateChatDraftsToRecovery(prevActiveChatId, delReason, { includeActiveComposer: true });
+    evacuateChatDraftsToRecovery(prevActiveChatId, delReason, { includeActiveComposer: true, evacuateDetachedReading: true });
     clearActiveWithoutAutoLoad = true;
   }
 
@@ -895,12 +928,27 @@ function markDraftTouched(){
     if (!d){ delete chatDrafts[cid]; continue; }
     const liveC = chats.find(c => c.id === cid);
     if (isChatDeleted(cid) || !liveC){
-      evacuateChatDraftsToRecovery(cid, delReason, { includeActiveComposer: false });
+      evacuateChatDraftsToRecovery(cid, delReason, { includeActiveComposer: false, evacuateDetachedReading: true });
       if (cid === prevActiveChatId || cid === activeChatId) clearActiveWithoutAutoLoad = true;
     } else if (d.edit){
       const broken = (liveC.rev !== d.edit.baseRev || !liveC.messages.some(m => m.id === d.edit.msgId && m.role === "user"));
       if (broken){
         evacuateChatDraftsToRecovery(cid, editReason, { includeActiveComposer: false, keepPlainInDeferred: true });
+      }
+    }
+  }
+
+  // 2b. Sweep any detached reading submits whose target chat was deleted (releasing sendingTurn immediately!)
+  for (const s of pendingSubmits.slice()){
+    if (!s.invalidated && !s.attachedToDraft && s.stage === "reading"){
+      const liveC = chats.find(c => c.id === s.chatId);
+      if (isChatDeleted(s.chatId) || !liveC){
+        if (hasDraftContent(s.snapshotText, s.snapshotAttachments)){
+          const dsAtts = liveAttachmentsOf(s.snapshotAttachments);
+          reownAttachments(dsAtts, "recovery");
+          pushRecoveredDraft(s.snapshotText, dsAtts, s.chatId, delReason, s.editSnap);
+        }
+        invalidateSubmit(s, "evacuated");
       }
     }
   }
@@ -934,6 +982,11 @@ function renderSidebar(){
       e.stopPropagation();
       const targetId = c.id;
       const wasActive = (targetId === activeChatId);
+      for (const s of pendingSubmits){
+        if (s.chatId === targetId && !s.invalidated && s.stage === "reading"){
+          cancelAttachmentsOwnedBy(s.snapshotAttachments, "submit");
+        }
+      }
       invalidatePendingSubmitsForChat(targetId, "delete", false);
       // Codex R8 P0-4: ONLY cancel attachments still actively owned by targetId (NEVER recovered/restored ones!)
       if (editingState && editingState.chatId === targetId){
@@ -970,7 +1023,7 @@ function renderSidebar(){
       });
     };
     item.onclick = () => {
-      if (c.id === activeChatId && !editingState && deferredDraftChatId !== c.id){
+      if (c.id === activeChatId && deferredDraftChatId !== c.id && (!editingState || editingState.chatId === c.id)){
         $("sidebar").classList.remove("open");
         return;
       }
@@ -1047,6 +1100,7 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
       composerAttachments = (msg.images || []).map(u => makeReadyAttachment(u, "", ac.id));
       renderImageStrip();
       showEditMode(ac.id, msg.id, ac.rev, idx, nextSavedPlain);
+      bumpDraftVersion(ac.id);
       saveActiveComposerToDrafts();
       renderRecoveredBanner();
       promptEl.focus();
@@ -1142,7 +1196,41 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
 
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(function renderChat(){
+    static constexpr std::string_view kPart5 = R"HTML(function invalidateSubmit(s, reason = ""){
+  // Codex R10 P1-3: Wake any awaiting Promise.race immediately and release sendingTurn if this submit owns it!
+  if (!s || s.invalidated) return;
+  s.invalidated = true;
+  s.invalidateReason = reason;
+  s.attachedToDraft = false;
+  if (typeof s.resolveInvalidated === "function") s.resolveInvalidated(reason);
+  if (activeSubmitId === s.id){
+    activeSubmitId = null;
+    sendingTurn = false;
+  }
+}
+function invalidatePendingSubmitsForChat(cid, reason = "", onlyAttached = true){
+  for (const s of pendingSubmits){
+    if (cid && s.chatId !== cid) continue;
+    if (onlyAttached && !s.attachedToDraft) continue;
+    invalidateSubmit(s, reason);
+  }
+}
+function splitPendingSubmitDraft(submit, liveText, liveAtts){
+  // Codex R10 P0-1 / P1-2: Unified split separating the original submitted edit (A + [imgA])
+  // from follow-up user input (B + [imgB]) without ever duplicating sent text or mixing attachments!
+  const curText = typeof liveText === "string" ? liveText : "";
+  const curAtts = liveAttachmentsOf(liveAtts);
+  const origAtts = liveAttachmentsOf(submit.snapshotAttachments);
+  const extraAtts = curAtts.filter(a => !submit.snapshotAttIds.has(a.id));
+  const extraText = (curText !== submit.snapshotText) ? curText : "";
+  const hasFollowUp = hasDraftContent(extraText, extraAtts);
+  return {
+    original: { text: submit.snapshotText, attachments: origAtts, edit: submit.editSnap },
+    followUp: { text: extraText, attachments: extraAtts },
+    hasFollowUp
+  };
+}
+function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
   const showLiveTurn = Boolean(activeTurn && activeTurn.chatId === c.id && !activeTurn.dropped);
@@ -1197,7 +1285,7 @@ function renderImageStrip(){
     rm.onclick = () => {
       att.cancelled = true;
       for (const s of pendingSubmits){
-        if (s.attachedToDraft && s.snapshotAttIds.has(att.id)) s.invalidated = true;
+        if (s.attachedToDraft && s.snapshotAttIds.has(att.id)) invalidateSubmit(s, "att_removed");
       }
       composerAttachments.splice(i, 1);
       markDraftTouched();
@@ -1581,6 +1669,126 @@ async function ensureModelLoaded(modelId, signal){
     promptEl.focus();
   }
 }
+
+function detachEditComposerAfterRead(submit, editSnap, targetChatId, claimedAttachments){
+  const savedPlain = editSnap ? editSnap.savedPlain : null;
+  const isViewingThisEdit = Boolean(editingState && editingState.chatId === targetChatId && editingState.msgId === editSnap.msgId);
+  const stored = chatDrafts[targetChatId];
+  const hasStoredThisEdit = Boolean(stored && stored.edit && stored.edit.msgId === editSnap.msgId);
+  let curText = submit.snapshotText;
+  let curAtts = claimedAttachments;
+  if (isViewingThisEdit){
+    curText = promptEl.value;
+    curAtts = liveAttachmentsOf(composerAttachments);
+  } else if (hasStoredThisEdit){
+    curText = stored.text;
+    curAtts = liveAttachmentsOf(stored.attachments);
+  }
+  const parts = splitPendingSubmitDraft(submit, curText, curAtts);
+
+  if (!parts.hasFollowUp){
+    if (isViewingThisEdit){
+      detachEditBannerOnly();
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+      composerAttachments = [];
+      renderImageStrip();
+    }
+    if (savedPlain && hasDraftContent(savedPlain.text, savedPlain.attachments)){
+      const plainAtts = liveAttachmentsOf(savedPlain.attachments);
+      reownAttachments(plainAtts, targetChatId);
+      chatDrafts[targetChatId] = { text: savedPlain.text, attachments: plainAtts, edit: null, savedPlain: null };
+      if (activeChatId === targetChatId) deferredDraftChatId = targetChatId;
+    } else {
+      delete chatDrafts[targetChatId];
+      if (deferredDraftChatId === targetChatId) deferredDraftChatId = null;
+    }
+    renderRecoveredBanner();
+    return;
+  }
+
+  // Codex R10 P0-1 / P1-2: Preserve ONLY the follow-up delta (extraText + extraAtts; never duplicating
+  // already-sent text when only attachments were added!) and move any underlying savedPlain safely to recovery.
+  const extraText = parts.followUp.text;
+  const extraAtts = parts.followUp.attachments;
+  if (isViewingThisEdit){
+    detachEditBannerOnly();
+    promptEl.value = extraText;
+    promptEl.style.height = "auto";
+    if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    composerAttachments = extraAtts;
+    reownAttachments(composerAttachments, targetChatId);
+    saveActiveComposerToDrafts();
+    renderImageStrip();
+  } else if (hasStoredThisEdit){
+    reownAttachments(extraAtts, targetChatId);
+    if (hasDraftContent(extraText, extraAtts)){
+      chatDrafts[targetChatId] = { text: extraText, attachments: extraAtts, edit: null, savedPlain: null };
+    } else {
+      delete chatDrafts[targetChatId];
+    }
+  }
+  if (savedPlain && hasDraftContent(savedPlain.text, savedPlain.attachments)){
+    const spReason = lang === "ko"
+      ? "편집 전송 중 추가 입력이 있어 기존 일반 초안을 복구 목록에 보존했습니다."
+      : "Original plain draft preserved in recovery because new text/attachments were entered during edit submission.";
+    pushRecoveredDraft(savedPlain.text, savedPlain.attachments, targetChatId, spReason, null);
+  }
+  renderRecoveredBanner();
+}
+
+function preserveEditReadFailure(submit, editSnap, targetChatId, rawPrompt, preservedAttsOnErr, readErrMsg){
+  const fuReason = lang === "ko"
+    ? "편집 첨부 읽기 실패로 제출 중 입력한 후속 초안을 복구 목록에 분리 보존했습니다."
+    : "Edit attachment read failed — follow-up draft typed during submission preserved separately in recovery.";
+  if (editSnap && editingState && editingState.chatId === targetChatId && editingState.msgId === editSnap.msgId){
+    const curText = promptEl.value;
+    const parts = splitPendingSubmitDraft(submit, curText, composerAttachments);
+    if (parts.hasFollowUp || curText !== submit.snapshotText){
+      promptEl.value = parts.original.text;
+      promptEl.style.height = "auto";
+      if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+      composerAttachments = parts.original.attachments;
+      reownAttachments(composerAttachments, targetChatId);
+      if (parts.hasFollowUp){
+        reownAttachments(parts.followUp.attachments, "recovery");
+        pushRecoveredDraft(parts.followUp.text, parts.followUp.attachments, targetChatId, fuReason, null);
+      }
+    }
+    saveActiveComposerToDrafts();
+    renderImageStrip();
+    renderRecoveredBanner();
+  } else if (editSnap && chatDrafts[targetChatId] && chatDrafts[targetChatId].edit && chatDrafts[targetChatId].edit.msgId === editSnap.msgId){
+    // Codex R9 P1-4 + R10 P0-1: Keep original submitted edit (A + [imgA(error)] + editSnap + savedPlain) in
+    // chatDrafts[targetChatId] AND separate any follow-up (B + [imgB]) cleanly into recoveredDrafts!
+    const storedEdit = chatDrafts[targetChatId];
+    const parts = splitPendingSubmitDraft(submit, storedEdit.text, storedEdit.attachments);
+    if (parts.hasFollowUp || storedEdit.text !== submit.snapshotText){
+      reownAttachments(parts.original.attachments, targetChatId);
+      chatDrafts[targetChatId] = {
+        text: parts.original.text,
+        attachments: parts.original.attachments,
+        edit: storedEdit.edit,
+        savedPlain: storedEdit.savedPlain || null
+      };
+      if (parts.hasFollowUp){
+        reownAttachments(parts.followUp.attachments, "recovery");
+        pushRecoveredDraft(parts.followUp.text, parts.followUp.attachments, targetChatId, fuReason, null);
+      }
+    }
+    renderRecoveredBanner();
+  } else if (!editSnap && activeChatId === targetChatId && !editingState && !hasComposerDraft() && !isChatDeleted(targetChatId)){
+    promptEl.value = rawPrompt;
+    promptEl.style.height = "auto";
+    if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    composerAttachments = preservedAttsOnErr;
+    reownAttachments(composerAttachments, targetChatId);
+    saveActiveComposerToDrafts();
+    renderImageStrip();
+  } else {
+    pushRecoveredDraft(rawPrompt, preservedAttsOnErr, targetChatId, readErrMsg, editSnap);
+  }
+}
 )HTML";
 
     static constexpr std::string_view kPart7 = R"HTML(async function sendOrStop(){
@@ -1611,93 +1819,32 @@ async function ensureModelLoaded(modelId, signal){
     return;
   }
 
-  sendingTurn = true;
   clearErrorBanner();
 
   const hasReading = claimedAttachments.some(a => a.status === "reading");
-  // Codex R9: Track every in-flight submit with explicit invalidation + draft mutation version!
+  // Codex R9/R10: Unified submit record owning sendingTurn (via activeSubmitId) + immediate invalidation wakeup!
+  let resolveInvalidated = null;
+  const invalidatedPromise = new Promise(resolve => { resolveInvalidated = resolve; });
   const submit = {
     id: ++submitSeq,
     chatId: targetChatId,
     isEdit: Boolean(editSnap),
     msgId: editSnap ? editSnap.msgId : null,
+    editSnap: editSnap ? { chatId: editSnap.chatId, msgId: editSnap.msgId, baseRev: editSnap.baseRev, displayIdx: editSnap.displayIdx } : null,
     draftVersion: chatDraftVersions[targetChatId] || 0,
     snapshotText: rawPrompt,
+    snapshotAttachments: claimedAttachments.slice(),
     snapshotAttIds: new Set(claimedAttachments.map(a => a.id)),
     attachedToDraft: Boolean(editSnap && hasReading),
-    invalidated: false
+    stage: hasReading ? "reading" : "locking",
+    invalidated: false,
+    invalidateReason: "",
+    invalidatedPromise,
+    resolveInvalidated
   };
   pendingSubmits.push(submit);
-
-  const finishEditComposerDetach = () => {
-    const savedPlain = editSnap ? editSnap.savedPlain : null;
-    const isViewingThisEdit = Boolean(editingState && editingState.chatId === targetChatId && editingState.msgId === editSnap.msgId);
-    const stored = chatDrafts[targetChatId];
-    const hasStoredThisEdit = Boolean(stored && stored.edit && stored.edit.msgId === editSnap.msgId);
-    let curText = submit.snapshotText;
-    let curAtts = claimedAttachments;
-    if (isViewingThisEdit){
-      curText = promptEl.value;
-      curAtts = liveAttachmentsOf(composerAttachments);
-    } else if (hasStoredThisEdit){
-      curText = stored.text;
-      curAtts = liveAttachmentsOf(stored.attachments);
-    }
-    const changed = ((chatDraftVersions[targetChatId] || 0) !== submit.draftVersion) ||
-                    (curText !== submit.snapshotText) ||
-                    (curAtts.length !== submit.snapshotAttIds.size) ||
-                    curAtts.some(a => !submit.snapshotAttIds.has(a.id));
-
-    if (!changed){
-      if (isViewingThisEdit){
-        detachEditBannerOnly();
-        promptEl.value = "";
-        promptEl.style.height = "auto";
-        composerAttachments = [];
-        renderImageStrip();
-      }
-      if (savedPlain && hasDraftContent(savedPlain.text, savedPlain.attachments)){
-        const plainAtts = liveAttachmentsOf(savedPlain.attachments);
-        reownAttachments(plainAtts, targetChatId);
-        chatDrafts[targetChatId] = { text: savedPlain.text, attachments: plainAtts, edit: null, savedPlain: null };
-        if (activeChatId === targetChatId) deferredDraftChatId = targetChatId;
-      } else {
-        delete chatDrafts[targetChatId];
-        if (deferredDraftChatId === targetChatId) deferredDraftChatId = null;
-      }
-      renderRecoveredBanner();
-      return;
-    }
-
-    // Codex R9 P0-2: User modified text or added new attachments while awaiting image read!
-    // Preserve their extra text & new attachments intact (excluding only already-submitted snapshot attachments)
-    // and move any underlying savedPlain safely to recovery!
-    const extraAtts = curAtts.filter(a => !submit.snapshotAttIds.has(a.id));
-    if (isViewingThisEdit){
-      detachEditBannerOnly();
-      promptEl.value = curText;
-      promptEl.style.height = "auto";
-      if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
-      composerAttachments = extraAtts;
-      reownAttachments(composerAttachments, targetChatId);
-      saveActiveComposerToDrafts();
-      renderImageStrip();
-    } else if (hasStoredThisEdit){
-      reownAttachments(extraAtts, targetChatId);
-      if (hasDraftContent(curText, extraAtts)){
-        chatDrafts[targetChatId] = { text: curText, attachments: extraAtts, edit: null, savedPlain: null };
-      } else {
-        delete chatDrafts[targetChatId];
-      }
-    }
-    if (savedPlain && hasDraftContent(savedPlain.text, savedPlain.attachments)){
-      const spReason = lang === "ko"
-        ? "편집 전송 중 추가 입력이 있어 기존 일반 초안을 복구 목록에 보존했습니다."
-        : "Original plain draft preserved in recovery because new text/attachments were entered during edit submission.";
-      pushRecoveredDraft(savedPlain.text, savedPlain.attachments, targetChatId, spReason, null);
-    }
-    renderRecoveredBanner();
-  };
+  activeSubmitId = submit.id;
+  sendingTurn = true;
 
   if (!editSnap){
     reownAttachments(claimedAttachments, "submit");
@@ -1708,7 +1855,7 @@ async function ensureModelLoaded(modelId, signal){
     renderImageStrip();
   } else if (!hasReading){
     reownAttachments(claimedAttachments, "submit");
-    finishEditComposerDetach();
+    detachEditComposerAfterRead(submit, editSnap, targetChatId, claimedAttachments);
   }
 
   let submitted = null;
@@ -1718,10 +1865,12 @@ async function ensureModelLoaded(modelId, signal){
   let preservedAttsOnErr = [];
   try {
     if (hasReading){
-      await Promise.all(claimedAttachments.map(a => a.promise));
+      // Codex R10 P1-3: Wake immediately on invalidation instead of stalling until slow FileReader settles!
+      await Promise.race([Promise.all(claimedAttachments.map(a => a.promise)), submit.invalidatedPromise]);
     }
     // Codex R9 P0-1 / P0-3: Abort immediately if cancelled, deleted, or evacuated during attachment read!
     if (submit.invalidated) return;
+    submit.stage = "locking";
     const nonCancelledAtts = liveAttachmentsOf(claimedAttachments);
     const failedCount = nonCancelledAtts.filter(a => a.status === "error").length;
     const readyAtts = nonCancelledAtts.filter(a => a.status === "ready" && a.dataUrl);
@@ -1734,7 +1883,7 @@ async function ensureModelLoaded(modelId, signal){
       if (editSnap && hasReading){
         submit.attachedToDraft = false;
         reownAttachments(readyAtts, "submit");
-        finishEditComposerDetach();
+        detachEditComposerAfterRead(submit, editSnap, targetChatId, claimedAttachments);
       }
       const orderedUrls = readyAtts.map(a => a.dataUrl);
       const text = rawPrompt.trim();
@@ -1781,31 +1930,18 @@ async function ensureModelLoaded(modelId, signal){
       });
     }
   } finally {
+    submit.stage = "done";
     const si = pendingSubmits.indexOf(submit);
     if (si >= 0) pendingSubmits.splice(si, 1);
-    sendingTurn = false;
+    // Codex R10 P1-3: Only release sendingTurn if THIS submit still owns activeSubmitId!
+    if (activeSubmitId === submit.id){
+      activeSubmitId = null;
+      sendingTurn = false;
+    }
   }
   if (submit.invalidated) return;
   if (readErrMsg){
-    if (editSnap && editingState && editingState.chatId === targetChatId && editingState.msgId === editSnap.msgId){
-      // Still cleanly in edit mode on the original target + rev; failed attachment is visible in #imgStrip!
-      saveActiveComposerToDrafts();
-      renderImageStrip();
-    } else if (editSnap && chatDrafts[targetChatId] && chatDrafts[targetChatId].edit && chatDrafts[targetChatId].edit.msgId === editSnap.msgId){
-      // Codex R9 P1-4 + P0-2: Keep the inactive chat's edit draft (including extra text/attachments, failed slot,
-      // editSnap, and nested savedPlain) intact in chatDrafts[targetChatId] so returning to C stays in Q1 edit mode!
-      renderRecoveredBanner();
-    } else if (!editSnap && activeChatId === targetChatId && !editingState && !hasComposerDraft() && !isChatDeleted(targetChatId)){
-      promptEl.value = rawPrompt;
-      promptEl.style.height = "auto";
-      if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
-      composerAttachments = preservedAttsOnErr;
-      reownAttachments(composerAttachments, targetChatId);
-      saveActiveComposerToDrafts();
-      renderImageStrip();
-    } else {
-      pushRecoveredDraft(rawPrompt, preservedAttsOnErr, targetChatId, readErrMsg, editSnap);
-    }
+    preserveEditReadFailure(submit, editSnap, targetChatId, rawPrompt, preservedAttsOnErr, readErrMsg);
     showErrorBanner(readErrMsg);
     renderSidebar(); renderChat();
     return;

@@ -1837,69 +1837,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   auto extract_args_tok_dir = [](const Args& src) -> fs::path {
     return src.has("tok-dir") ? utf8_path(src.get("tok-dir")) : fs::path{};
   };
-  auto same_model_identity = [&](const fs::path& lhs_phys, const fs::path& lhs_tok,
-                                 const fs::path& rhs_phys, const fs::path& rhs_tok) -> bool {
-    if (!lhs_phys.empty() || !rhs_phys.empty()) {
-      return same_physical_model_path(lhs_phys, rhs_phys);
-    }
-    if (!lhs_tok.empty() || !rhs_tok.empty()) {
-      return same_physical_model_path(lhs_tok, rhs_tok);
-    }
-    return true;  // both are built-in mock with no physical file or tok-dir
-  };
-  auto strip_ollama_latest_tag = [](std::string_view sv) -> std::string {
-    if (sv.size() > 7 && sv.compare(sv.size() - 7, 7, ":latest") == 0) {
-      return std::string(sv.substr(0, sv.size() - 7));
-    }
-    return std::string(sv);
-  };
   auto check_model_id_catalog_collision = [&](const std::string& resolved_id,
                                               const fs::path& phys_path,
                                               const fs::path& tok_dir,
                                               std::string& collision_err_out) -> bool {
-    if (resolved_id.empty()) return false;
-    const std::string norm_id = strip_ollama_latest_tag(resolved_id);
-    if (auto cit = catalog_map.find(resolved_id); cit != catalog_map.end()) {
-      if (!same_physical_model_path(phys_path, cit->second.model_path)) {
-        collision_err_out = std::format(
-            "model ID '{}' ({}) collides with --models-dir catalog entry ({}); pass a distinct --alias <id> or model_id",
-            resolved_id,
-            phys_path.empty() ? std::string("<mock>") : path_to_utf8(phys_path),
-            path_to_utf8(cit->second.model_path));
-        return true;
-      }
-    }
-    if (auto ait = alias_registry.find(resolved_id); ait != alias_registry.end()) {
-      if (!same_model_identity(phys_path, tok_dir, ait->second.phys_path, ait->second.tok_dir)) {
-        collision_err_out = std::format(
-            "model ID '{}' ({}) collides with reserved model alias '{}' ({}); pass a distinct --alias <id> or model_id",
-            resolved_id,
-            phys_path.empty() ? std::string("<mock>") : path_to_utf8(phys_path),
-            resolved_id,
-            ait->second.phys_path.empty() ? std::string("<mock>") : path_to_utf8(ait->second.phys_path));
-        return true;
-      }
-    }
-    // Codex R5 P1-2: Reject aliases that collide under Ollama `:latest` normalization (`primary` vs `primary:latest`)!
-    for (const auto& [cid, cb] : catalog_map) {
-      (void)cb;
-      if (cid != resolved_id && strip_ollama_latest_tag(cid) == norm_id) {
-        collision_err_out = std::format(
-            "model ID '{}' conflicts with existing catalog entry '{}' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id",
-            resolved_id, cid);
-        return true;
-      }
-    }
+    std::map<std::string, fs::path> cat_paths;
+    for (const auto& [cid, cb] : catalog_map) cat_paths.emplace(cid, cb.model_path);
+    std::map<std::string, ServeModelIdentity> alias_ids;
     for (const auto& [aid, ab] : alias_registry) {
-      (void)ab;
-      if (aid != resolved_id && strip_ollama_latest_tag(aid) == norm_id) {
-        collision_err_out = std::format(
-            "model ID '{}' conflicts with existing model alias '{}' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id",
-            resolved_id, aid);
-        return true;
-      }
+      alias_ids.emplace(aid, ServeModelIdentity{ab.phys_path, ab.tok_dir});
     }
-    return false;
+    return check_serve_model_id_collision(
+        resolved_id, ServeModelIdentity{phys_path, tok_dir}, cat_paths, alias_ids, collision_err_out);
   };
 
   if (has_initial_model) {

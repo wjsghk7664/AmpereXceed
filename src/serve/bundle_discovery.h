@@ -101,4 +101,19 @@ std::string format_serve_bytes(uint64_t bytes);
 // contains a duplicate `shard_idx` (e.g. `m-00002-of-00002.gguf` + `.GGUF`) or out-of-range shard index.
 bool has_inconsistent_split_shards(const std::vector<std::string>& filenames);
 
+struct ServeModelIdentity {
+  std::filesystem::path phys_path;
+  std::filesystem::path tok_dir;
+};
+
+// Shared model-ID collision checker used by `cmd_serve()` (startup & hot-swap) and unit tests (Codex R6 P1-3).
+// Distinguishes loading an EXISTING exact catalog model by its own registered catalog ID from creating
+// a NEW dynamic alias that collides under Ollama `:latest` tag normalization (`primary` vs `primary:latest`).
+bool check_serve_model_id_collision(
+    const std::string& resolved_id,
+    const ServeModelIdentity& candidate,
+    const std::map<std::string, std::filesystem::path>& catalog_paths,
+    const std::map<std::string, ServeModelIdentity>& alias_identities,
+    std::string& collision_err_out);
+
 }  // namespace vx::serve

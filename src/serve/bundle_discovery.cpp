@@ -704,10 +704,10 @@ struct ResolvedServeModelEntry {
   int64_t modified_unix = 0;
 };
 
-// Codex R5 P0-1: Single unified external-model protected ID collector shared identically by BOTH
+// Codex R5/R6 P0-1: Single unified external-model protected ID collector shared identically by BOTH
 // `build_resolved_serve_model_registry()` (final ID reservation) and `remove_cached_serve_model()`
-// (deletion refusal), including `<root_label>/<raw_filename>`, `<root_label>/<stem>`,
-// `<root_label>/<model_id>`, and `<root_label>/<display_name>`.
+// (deletion refusal), including subdirectory-qualified `erel/stem`, `erel/display_name`,
+// `erel/raw_filename`, and their `<root_label>/...` variants!
 void collect_external_protected_ids(const ResolvedServeModelEntry& entry,
                                     std::set<std::string>& out_exact,
                                     std::set<std::string>& out_ci) {
@@ -717,36 +717,30 @@ void collect_external_protected_ids(const ResolvedServeModelEntry& entry,
     out_exact.insert(s);
     out_ci.insert(to_lower_ascii(s));
   };
+  const std::string erel =
+      relative_dir_label(vx::platform::utf8_path(entry.bundle.source_dir), entry.root_dir);
+  auto add_scoped = [&](const std::string& base) {
+    if (base.empty()) return;
+    add(base);
+    if (!entry.root_label.empty()) add(entry.root_label + "/" + base);
+    if (!erel.empty()) {
+      add(erel + "/" + base);
+      if (!entry.root_label.empty()) add(entry.root_label + "/" + erel + "/" + base);
+    }
+  };
   add(entry.final_id);
   add(entry.bundle.model_id);
   if (!entry.root_label.empty() && !entry.bundle.model_id.empty()) {
     add(entry.root_label + "/" + entry.bundle.model_id);
   }
-  if (!entry.bundle.display_name.empty()) {
-    add(entry.bundle.display_name);
-    if (!entry.root_label.empty()) add(entry.root_label + "/" + entry.bundle.display_name);
-  }
-  const std::string estem = vx::platform::path_to_utf8(entry.bundle.model_path.stem());
-  if (!estem.empty()) {
-    add(estem);
-    if (!entry.root_label.empty()) add(entry.root_label + "/" + estem);
-  }
-  const std::string efn = vx::platform::path_to_utf8(entry.bundle.model_path.filename());
-  if (!efn.empty()) {
-    add(efn);
-    if (!entry.root_label.empty()) add(entry.root_label + "/" + efn);
-    const std::string erel =
-        relative_dir_label(vx::platform::utf8_path(entry.bundle.source_dir), entry.root_dir);
-    if (!erel.empty()) {
-      add(erel + "/" + efn);
-      if (!entry.root_label.empty()) add(entry.root_label + "/" + erel + "/" + efn);
-    }
-  }
+  add_scoped(entry.bundle.display_name);
+  add_scoped(vx::platform::path_to_utf8(entry.bundle.model_path.stem()));
+  add_scoped(vx::platform::path_to_utf8(entry.bundle.model_path.filename()));
 }
 
 // Shared resolved model registry used identically by `list_cached_serve_models()`,
 // `remove_cached_serve_model()`, and `resolve_serve_model_catalog()` (Router Mode) so post-disambiguation
-// IDs (`<root>/<id>`) and external-vs-cache ownership NEVER diverge (Codex R2/R4/R5 P0-1 & P1-1).
+// IDs (`<root>/<id>`) and external-vs-cache ownership NEVER diverge (Codex R2/R4/R5/R6 P0-1 & P1-1).
 std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
     const std::vector<std::filesystem::path>& extra_dirs,
     const std::filesystem::path& cache_dir_override,
@@ -768,7 +762,16 @@ std::vector<ResolvedServeModelEntry> build_resolved_serve_model_registry(
         break;
       }
     }
-    if (!dup_root) roots.emplace_back(er, is_this_cache);
+    if (!dup_root) {
+      // Codex R6 P1-1: Whenever `cache_root` is among the effective roots, ALWAYS process it FIRST
+      // (before nested child roots like `cache/sub`) regardless of `include_cache` or `--models-dir` order,
+      // so `seen_canon` deduplication produces identical relative IDs across `vx list` and Router Mode!
+      if (is_this_cache) {
+        roots.insert(roots.begin(), std::make_pair(er, true));
+      } else {
+        roots.emplace_back(er, false);
+      }
+    }
   }
 
   std::vector<ResolvedServeModelEntry> out;
@@ -1630,6 +1633,92 @@ bool has_inconsistent_split_shards(const std::vector<std::string>& filenames) {
     if (!sp.is_split) continue;
     if (sp.shard_idx < 1 || sp.shard_idx > sp.shard_total || sp.shard_total < 1) return true;
     if (!seen[{sp.base_stem, sp.shard_total}].insert(sp.shard_idx).second) return true;
+  }
+  return false;
+}
+
+bool check_serve_model_id_collision(
+    const std::string& resolved_id,
+    const ServeModelIdentity& candidate,
+    const std::map<std::string, std::filesystem::path>& catalog_paths,
+    const std::map<std::string, ServeModelIdentity>& alias_identities,
+    std::string& collision_err_out) {
+  if (resolved_id.empty()) return false;
+  auto same_phys = [](const fs::path& a, const fs::path& b) -> bool {
+    if (a.empty() || b.empty()) return false;
+    std::error_code e1, e2;
+    const fs::path ca = fs::weakly_canonical(a, e1);
+    const fs::path cb = fs::weakly_canonical(b, e2);
+    const std::string sa = vx::platform::path_to_utf8(e1 ? a : ca);
+    const std::string sb = vx::platform::path_to_utf8(e2 ? b : cb);
+#ifdef _WIN32
+    return to_lower_ascii(sa) == to_lower_ascii(sb);
+#else
+    return sa == sb;
+#endif
+  };
+  auto same_ident = [&](const ServeModelIdentity& lhs, const ServeModelIdentity& rhs) -> bool {
+    if (!lhs.phys_path.empty() || !rhs.phys_path.empty()) {
+      return same_phys(lhs.phys_path, rhs.phys_path);
+    }
+    if (!lhs.tok_dir.empty() || !rhs.tok_dir.empty()) {
+      return same_phys(lhs.tok_dir, rhs.tok_dir);
+    }
+    return true;
+  };
+  auto strip_latest = [](std::string_view sv) -> std::string {
+    if (sv.size() > 7 && sv.compare(sv.size() - 7, 7, ":latest") == 0) {
+      return std::string(sv.substr(0, sv.size() - 7));
+    }
+    return std::string(sv);
+  };
+
+  bool is_exact_existing_catalog = false;
+  if (auto cit = catalog_paths.find(resolved_id); cit != catalog_paths.end()) {
+    if (!same_phys(candidate.phys_path, cit->second)) {
+      collision_err_out = "model ID '" + resolved_id + "' (" +
+                          (candidate.phys_path.empty() ? std::string("<mock>")
+                                                       : vx::platform::path_to_utf8(candidate.phys_path)) +
+                          ") collides with --models-dir catalog entry (" +
+                          vx::platform::path_to_utf8(cit->second) +
+                          "); pass a distinct --alias <id> or model_id";
+      return true;
+    }
+    is_exact_existing_catalog = true;
+  }
+  if (auto ait = alias_identities.find(resolved_id); ait != alias_identities.end()) {
+    if (!same_ident(candidate, ait->second)) {
+      collision_err_out = "model ID '" + resolved_id + "' (" +
+                          (candidate.phys_path.empty() ? std::string("<mock>")
+                                                       : vx::platform::path_to_utf8(candidate.phys_path)) +
+                          ") collides with reserved model alias '" + resolved_id + "' (" +
+                          (ait->second.phys_path.empty() ? std::string("<mock>")
+                                                         : vx::platform::path_to_utf8(ait->second.phys_path)) +
+                          "); pass a distinct --alias <id> or model_id";
+      return true;
+    }
+  }
+  // Codex R6 P1-3: Loading an EXISTING exact catalog model by its own registered catalog ID is always
+  // permitted (even when both `primary` and `primary:latest` exist as distinct catalog files), whereas
+  // creating a NEW dynamic alias that collides under Ollama `:latest` normalization is rejected!
+  if (!is_exact_existing_catalog) {
+    const std::string norm_id = strip_latest(resolved_id);
+    for (const auto& [cid, cp] : catalog_paths) {
+      (void)cp;
+      if (cid != resolved_id && strip_latest(cid) == norm_id) {
+        collision_err_out = "model ID '" + resolved_id + "' conflicts with existing catalog entry '" + cid +
+                            "' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id";
+        return true;
+      }
+    }
+    for (const auto& [aid, ai] : alias_identities) {
+      (void)ai;
+      if (aid != resolved_id && strip_latest(aid) == norm_id) {
+        collision_err_out = "model ID '" + resolved_id + "' conflicts with existing model alias '" + aid +
+                            "' under Ollama ':latest' tag normalization; pass a distinct --alias <id> or model_id";
+        return true;
+      }
+    }
   }
   return false;
 }

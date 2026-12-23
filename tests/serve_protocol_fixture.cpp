@@ -6726,13 +6726,13 @@ void test_v040_usability_suite() {
                 r_ui->body.find("validFinish && regenContentOk") != std::string::npos &&
                 r_ui->body.find("content_filter") != std::string::npos &&
                 r_ui->body.find("regenContentOk = hasFinalTextOrTool") != std::string::npos &&
-                r_ui->body.find("draftChatId") != std::string::npos &&
-                r_ui->body.find("draftOrphaned") != std::string::npos &&
-                r_ui->body.find("draftEpoch") != std::string::npos &&
-                r_ui->body.find("draftDiscardGen") != std::string::npos &&
+                r_ui->body.find("chatDrafts") != std::string::npos &&
+                r_ui->body.find("recoveredDrafts") != std::string::npos &&
+                r_ui->body.find("recoveredDraftBanner") != std::string::npos &&
+                r_ui->body.find("draftClearGen") != std::string::npos &&
                 r_ui->body.find("inFlightImageReads") != std::string::npos &&
-                r_ui->body.find("attachChatId") != std::string::npos &&
-                r_ui->body.find("showOrphanBanner") != std::string::npos &&
+                r_ui->body.find("claimedBySubmit") != std::string::npos &&
+                r_ui->body.find("handlePostSyncDrafts") != std::string::npos &&
                 r_ui->body.find("editSnap.baseRev") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
                 r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
@@ -8267,6 +8267,82 @@ void test_v040_usability_suite() {
                   !fs::exists(r4cache / "org" / "m.gguf", r2_ec) &&
                   fs::exists(r4org / "m.gguf", r2_ec),
               "R4-P0-1: exact disambiguated ID cache/org/m removes ONLY cache/org/m.gguf");
+
+        // R6-P0-1: External subdir duplicate-extension protection (`lib/org/m.gguf` + `lib/org/m.fitq`)
+        // MUST keep protecting `org/m` so `vx rm org/m` NEVER deletes `cache/org/m-00001..00002.gguf`!
+        const fs::path r6p0_cache = r2base / "r6p0_cache";
+        const fs::path r6p0_lib = r2base / "r6p0_lib";
+        fs::create_directories(r6p0_cache / "org", r2_ec);
+        fs::create_directories(r6p0_lib / "org", r2_ec);
+        {
+          std::ofstream(r6p0_cache / "org" / "m-00001-of-00002.gguf", std::ios::binary) << "S1";
+          std::ofstream(r6p0_cache / "org" / "m-00002-of-00002.gguf", std::ios::binary) << "S2";
+          std::ofstream(r6p0_lib / "org" / "m.gguf", std::ios::binary) << "EXT_GGUF";
+        }
+        check(!vx::serve::remove_cached_serve_model("org/m", r2_rm_id, r2_rm_err, r6p0_cache, {r6p0_lib}) &&
+                  fs::exists(r6p0_cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                  fs::exists(r6p0_cache / "org" / "m-00002-of-00002.gguf", r2_ec),
+              "R6-P0-1: rm org/m refuses deletion before adding lib/org/m.fitq");
+        {
+          std::ofstream(r6p0_lib / "org" / "m.fitq", std::ios::binary) << "EXT_FITQ";
+        }
+        check(!vx::serve::remove_cached_serve_model("org/m", r2_rm_id, r2_rm_err, r6p0_cache, {r6p0_lib}) &&
+                  fs::exists(r6p0_cache / "org" / "m-00001-of-00002.gguf", r2_ec) &&
+                  fs::exists(r6p0_cache / "org" / "m-00002-of-00002.gguf", r2_ec),
+              "R6-P0-1: rm org/m STILL refuses deletion after adding lib/org/m.fitq and preserves BOTH cache shards");
+
+        // R6-P1-1: Nested roots passed in reverse order (`--cache-dir cache --models-dir cache/sub --models-dir cache`)
+        // MUST assign identical ID `sub/m` across `list_cached_serve_models` and Router `resolve_serve_model_catalog`!
+        const fs::path r6p1_cache = r2base / "r6p1_cache";
+        const fs::path r6p1_sub = r6p1_cache / "sub";
+        fs::create_directories(r6p1_sub, r2_ec);
+        {
+          std::ofstream(r6p1_sub / "m.gguf", std::ios::binary) << "SUBM";
+        }
+        const auto r6_list_rev = vx::serve::list_cached_serve_models({r6p1_sub, r6p1_cache}, r6p1_cache);
+        const auto r6_router_rev = vx::serve::resolve_serve_model_catalog(
+            {r6p1_sub, r6p1_cache}, r6p1_cache, /*include_cache=*/false, false, false);
+        check(r6_list_rev.size() == 1 && r6_list_rev[0].id == "sub/m" &&
+                  r6_router_rev.size() == 1 && r6_router_rev[0].id == "sub/m",
+              "R6-P1-1: nested reverse-order roots (`cache/sub`, `cache`) produce identical `sub/m` in list & Router");
+
+        // R6-P1-3: Production `check_serve_model_id_collision()` allows loading existing exact catalog IDs
+        // (`primary` and `primary:latest`) while still rejecting NEW conflicting dynamic aliases!
+        {
+          const fs::path p_prim = r2base / "cat_p13" / "primary.gguf";
+          const fs::path p_latest = r2base / "cat_p13" / "primary_latest_backing.gguf";
+          std::map<std::string, fs::path> cat_both = {
+              {"primary", p_prim},
+              {"primary:latest", p_latest},
+          };
+          std::map<std::string, vx::serve::ServeModelIdentity> aliases_empty;
+          std::string cerr;
+          check(!vx::serve::check_serve_model_id_collision(
+                    "primary", {p_prim, {}}, cat_both, aliases_empty, cerr),
+                "R6-P1-3: loading exact catalog entry `primary` succeeds when `primary:latest` also exists");
+          check(!vx::serve::check_serve_model_id_collision(
+                    "primary:latest", {p_latest, {}}, cat_both, aliases_empty, cerr),
+                "R6-P1-3: loading exact catalog entry `primary:latest` succeeds when `primary` also exists");
+          std::map<std::string, vx::serve::ServeModelIdentity> aliases_with_latest = {
+              {"primary:latest", {p_latest, {}}},
+          };
+          check(!vx::serve::check_serve_model_id_collision(
+                    "primary", {p_prim, {}}, cat_both, aliases_with_latest, cerr),
+                "R6-P1-3: reloading exact catalog `primary` succeeds even after `primary:latest` is in alias_registry");
+          check(vx::serve::check_serve_model_id_collision(
+                    "primary:latest", {p_prim, {}}, cat_both, aliases_empty, cerr),
+                "R6-P1-3: aliasing `primary.gguf` onto `primary:latest` (different physical file) is rejected");
+          std::map<std::string, fs::path> cat_single = {{"primary", p_prim}};
+          check(vx::serve::check_serve_model_id_collision(
+                    "primary:latest", {p_prim, {}}, cat_single, aliases_empty, cerr),
+                "R6-P1-3: creating NEW dynamic alias `primary:latest` when only `primary` exists is rejected");
+          std::map<std::string, vx::serve::ServeModelIdentity> aliases_custom = {
+              {"custom", {p_prim, {}}},
+          };
+          check(vx::serve::check_serve_model_id_collision(
+                    "custom:latest", {p_prim, {}}, cat_both, aliases_custom, cerr),
+                "R6-P1-3: creating NEW dynamic alias `custom:latest` colliding with alias `custom` is rejected");
+        }
       }
 
       // 8b. R2-P1-1: ModelFiles::open() supports 4-6 digit case-insensitive split GGUF files

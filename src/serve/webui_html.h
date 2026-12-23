@@ -388,6 +388,7 @@ let composerAttachments = []; // Ordered live attachment slots: { id, name, owne
 let editingState = null;      // { chatId, msgId, baseRev, displayIdx, savedPlain }
 let chatDrafts = {};          // Single source of truth for per-chat drafts: { [chatId]: { text, attachments, edit, savedPlain } }
 let chatDraftVersions = {};   // Per-chat draft mutation counter bumped on input, attach, remove, or edit change
+let chatTextInputVersions = {}; // Per-chat counter bumped ONLY on explicit user text input in #promptBox
 let submitSeq = 0;
 let activeSubmitId = null;
 let pendingSubmits = [];      // Active in-flight submit records: { id, chatId, isEdit, msgId, editSnap, draftVersion, snapshotText, snapshotAttachments, snapshotAttIds, attachedToDraft, stage, invalidated, invalidateReason, invalidatedPromise, resolveInvalidated }
@@ -411,6 +412,10 @@ function saveChats(){
 function bumpDraftVersion(cid){
   if (!cid) return;
   chatDraftVersions[cid] = (chatDraftVersions[cid] || 0) + 1;
+}
+function bumpTextInputVersion(cid){
+  if (!cid) return;
+  chatTextInputVersions[cid] = (chatTextInputVersions[cid] || 0) + 1;
 }
 function makeReadyAttachment(dataUrl, name = "", owner = null){
   return {
@@ -578,7 +583,19 @@ function wireCopyButtons(container, blocks){
   cb.onclick = () => {
     const cid = editingState ? editingState.chatId : activeChatId;
     const restored = editingState ? editingState.savedPlain : null;
-    // Codex R9 P0-1: Explicitly invalidate any pending edit submission awaiting image reads!
+    // Codex R9 P0-1 / R11: Preserve any follow-up draft typed while awaiting edit read before cancelling edit!
+    const attachedSub = pendingSubmits.find(s => s.chatId === cid && s.attachedToDraft && !s.invalidated && s.isEdit) || null;
+    if (attachedSub){
+      const parts = splitPendingSubmitDraft(attachedSub, promptEl.value, composerAttachments);
+      if (parts.hasFollowUp){
+        const fuReason = lang === "ko"
+          ? "편집 취소 전 입력한 후속 초안을 복구 목록에 보존했습니다."
+          : "Follow-up draft typed during edit preserved in recovery before cancel.";
+        reownAttachments(parts.followUp.attachments, "recovery");
+        pushRecoveredDraft(parts.followUp.text, parts.followUp.attachments, cid, fuReason, null);
+      }
+      invalidateSubmit(attachedSub, "cancel");
+    }
     invalidatePendingSubmitsForChat(cid, "cancel", true);
     cancelAttachmentsOwnedBy(composerAttachments, cid);
     detachEditBannerOnly();
@@ -608,8 +625,8 @@ function evacuateChatDraftsToRecovery(cid, reason, opts = {}){
   const attachedEditSub = pendingSubmits.find(s =>
     s.chatId === cid && s.attachedToDraft && !s.invalidated && s.isEdit
   ) || null;
-  const detachedReadingSubs = opts.evacuateDetachedReading
-    ? pendingSubmits.filter(s => s.chatId === cid && !s.attachedToDraft && !s.invalidated && s.stage === "reading")
+  const detachedPreCommitSubs = opts.evacuateDetachedPreCommit
+    ? pendingSubmits.filter(s => s.chatId === cid && !s.attachedToDraft && !s.invalidated && (s.stage === "reading" || s.stage === "locking"))
     : [];
 
   const stored = chatDrafts[cid] || null;
@@ -649,13 +666,13 @@ function evacuateChatDraftsToRecovery(cid, reason, opts = {}){
     }
     invalidateSubmit(attachedEditSub, "evacuated");
   }
-  for (const ds of detachedReadingSubs){
+  for (const ds of detachedPreCommitSubs){
     if (hasDraftContent(ds.snapshotText, ds.snapshotAttachments)){
       const dsAtts = liveAttachmentsOf(ds.snapshotAttachments);
       reownAttachments(dsAtts, "recovery");
       pushRecoveredDraft(ds.snapshotText, dsAtts, cid, reason, ds.editSnap);
     }
-    invalidateSubmit(ds, "evacuated");
+    invalidateSubmit(ds, "remote_deleted");
   }
   invalidatePendingSubmitsForChat(cid, "evacuated", true);
 
@@ -818,70 +835,41 @@ function discardRecoveredDraft(itemId){
   renderRecoveredBanner();
   if (!recoveredDrafts.length) clearErrorBanner();
 }
-function renderRecoveredBanner(){
-  let rb = $("recoveredDraftBanner");
-  const defD = (deferredDraftChatId && deferredDraftChatId === activeChatId) ? chatDrafts[activeChatId] : null;
-  const hasDeferred = Boolean(defD && (hasDraftContent(defD.text, defD.attachments) || (defD.savedPlain && hasDraftContent(defD.savedPlain.text, defD.savedPlain.attachments))));
-  if (!recoveredDrafts.length && !hasDeferred){
-    if (rb) rb.remove();
-    return;
+function invalidateSubmit(s, reason = ""){
+  // Codex R10 P1-3: Wake any awaiting Promise.race immediately and release sendingTurn if this submit owns it!
+  if (!s || s.invalidated) return;
+  s.invalidated = true;
+  s.invalidateReason = reason;
+  s.attachedToDraft = false;
+  if (typeof s.resolveInvalidated === "function") s.resolveInvalidated(reason);
+  if (activeSubmitId === s.id){
+    activeSubmitId = null;
+    sendingTurn = false;
   }
-  if (!rb){
-    rb = document.createElement("div");
-    rb.id = "recoveredDraftBanner";
-    rb.style.cssText = "display:flex;flex-direction:column;gap:6px;padding:6px 10px;margin-bottom:6px;border-radius:8px;background:rgba(245,158,11,.16);border:1px solid var(--warn);font-size:12px;";
-    promptEl.parentNode.insertBefore(rb, promptEl);
+}
+function invalidatePendingSubmitsForChat(cid, reason = "", onlyAttached = true){
+  for (const s of pendingSubmits){
+    if (cid && s.chatId !== cid) continue;
+    if (onlyAttached && !s.attachedToDraft) continue;
+    invalidateSubmit(s, reason);
   }
-  rb.innerHTML = "";
-  if (hasDeferred){
-    const row = document.createElement("div");
-    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-    const info = document.createElement("span");
-    info.textContent = lang === "ko"
-      ? "이 대화에 저장된 미전송 초안이 있습니다 (자동 전송 방지를 위해 대기 중)."
-      : "This chat has an unsent saved draft (held back to prevent accidental send).";
-    const loadBtn = document.createElement("button");
-    loadBtn.id = "loadSavedDraftBtn";
-    loadBtn.className = "msg-act";
-    loadBtn.textContent = lang === "ko" ? "저장된 초안 불러오기" : "Load Saved Draft";
-    loadBtn.onclick = () => { loadComposerForChat(activeChatId); promptEl.focus(); };
-    row.appendChild(info);
-    row.appendChild(loadBtn);
-    rb.appendChild(row);
-  }
-  recoveredDrafts.forEach((item, i) => {
-    const row = document.createElement("div");
-    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-    const readyCnt = item.attachments.filter(a => !a.cancelled && a.status === "ready").length;
-    const readCnt = item.attachments.filter(a => !a.cancelled && a.status === "reading").length;
-    const errCnt = item.attachments.filter(a => !a.cancelled && a.status === "error").length;
-    const parts = [];
-    if (readyCnt + readCnt > 0) parts.push(`+${readyCnt + readCnt} img${readCnt ? " loading" : ""}`);
-    if (errCnt > 0) parts.push(`${errCnt} failed`);
-    const imgTag = parts.length ? ` [${parts.join(", ")}]` : "";
-    const preview = (item.text || "").trim().slice(0, 60) + imgTag;
-    const info = document.createElement("span");
-    info.textContent = `${item.reason}${preview ? " — " + preview : ""}`;
-    const btnWrap = document.createElement("div");
-    btnWrap.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
-    const mvBtn = document.createElement("button");
-    if (i === 0) mvBtn.id = "moveDraftBtn";
-    mvBtn.className = "msg-act recover-restore-btn";
-    mvBtn.dataset.recoverId = item.id;
-    mvBtn.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
-    mvBtn.onclick = () => restoreRecoveredDraft(item.id);
-    const dsBtn = document.createElement("button");
-    if (i === 0) dsBtn.id = "discardDraftBtn";
-    dsBtn.className = "msg-act recover-discard-btn";
-    dsBtn.dataset.recoverId = item.id;
-    dsBtn.textContent = lang === "ko" ? "초안 폐기" : "Discard";
-    dsBtn.onclick = () => discardRecoveredDraft(item.id);
-    btnWrap.appendChild(mvBtn);
-    btnWrap.appendChild(dsBtn);
-    row.appendChild(info);
-    row.appendChild(btnWrap);
-    rb.appendChild(row);
-  });
+}
+function splitPendingSubmitDraft(submit, liveText, liveAtts){
+  // Codex R10/R11: Unified split separating the original submitted edit (A + [imgA])
+  // from follow-up user input (B + [imgB]). Uses chatTextInputVersions to preserve explicitly
+  // re-typed identical instructions while still stripping untouched text on attachment-only adds!
+  const curText = typeof liveText === "string" ? liveText : "";
+  const curAtts = liveAttachmentsOf(liveAtts);
+  const origAtts = liveAttachmentsOf(submit.snapshotAttachments);
+  const extraAtts = curAtts.filter(a => !submit.snapshotAttIds.has(a.id));
+  const textExplicitlyEdited = ((chatTextInputVersions[submit.chatId] || 0) !== submit.snapshotTextInputVersion);
+  const extraText = (curText !== submit.snapshotText || (textExplicitlyEdited && curText.trim().length > 0)) ? curText : "";
+  const hasFollowUp = hasDraftContent(extraText, extraAtts);
+  return {
+    original: { text: submit.snapshotText, attachments: origAtts, edit: submit.editSnap },
+    followUp: { text: extraText, attachments: extraAtts },
+    hasFollowUp
+  };
 }
 function markDraftTouched(){
   bumpDraftVersion(editingState ? editingState.chatId : activeChatId);
@@ -911,14 +899,14 @@ function markDraftTouched(){
       evacuateChatDraftsToRecovery(fromId, deleted ? delReason : editReason, {
         includeActiveComposer: true,
         keepPlainInDeferred: !deleted,
-        evacuateDetachedReading: deleted
+        evacuateDetachedPreCommit: deleted
       });
       clearActiveWithoutAutoLoad = true;
     }
   } else if (autoSwitchedByDelete){
     // Codex R8 P0-2: NEVER pre-delete chatDrafts[prevActiveChatId]! Evacuate via unified helper so
     // consecutive remote deletions (C then D) ALWAYS recover D's deferred draft + nested savedPlain!
-    evacuateChatDraftsToRecovery(prevActiveChatId, delReason, { includeActiveComposer: true, evacuateDetachedReading: true });
+    evacuateChatDraftsToRecovery(prevActiveChatId, delReason, { includeActiveComposer: true, evacuateDetachedPreCommit: true });
     clearActiveWithoutAutoLoad = true;
   }
 
@@ -928,7 +916,7 @@ function markDraftTouched(){
     if (!d){ delete chatDrafts[cid]; continue; }
     const liveC = chats.find(c => c.id === cid);
     if (isChatDeleted(cid) || !liveC){
-      evacuateChatDraftsToRecovery(cid, delReason, { includeActiveComposer: false, evacuateDetachedReading: true });
+      evacuateChatDraftsToRecovery(cid, delReason, { includeActiveComposer: false, evacuateDetachedPreCommit: true });
       if (cid === prevActiveChatId || cid === activeChatId) clearActiveWithoutAutoLoad = true;
     } else if (d.edit){
       const broken = (liveC.rev !== d.edit.baseRev || !liveC.messages.some(m => m.id === d.edit.msgId && m.role === "user"));
@@ -938,17 +926,20 @@ function markDraftTouched(){
     }
   }
 
-  // 2b. Sweep any detached reading submits whose target chat was deleted (releasing sendingTurn immediately!)
+  // 2b. Codex R11 P1-3: Sweep ALL detached pre-commit submits (reading OR locking!) whose target chat was deleted or edit rev broke!
   for (const s of pendingSubmits.slice()){
-    if (!s.invalidated && !s.attachedToDraft && s.stage === "reading"){
+    if (!s.invalidated && !s.attachedToDraft && (s.stage === "reading" || s.stage === "locking")){
       const liveC = chats.find(c => c.id === s.chatId);
-      if (isChatDeleted(s.chatId) || !liveC){
+      const deleted = isChatDeleted(s.chatId) || !liveC;
+      const editBroken = !deleted && s.isEdit && s.editSnap &&
+        (liveC.rev !== s.editSnap.baseRev || !liveC.messages.some(m => m.id === s.editSnap.msgId && m.role === "user"));
+      if (deleted || editBroken){
         if (hasDraftContent(s.snapshotText, s.snapshotAttachments)){
           const dsAtts = liveAttachmentsOf(s.snapshotAttachments);
           reownAttachments(dsAtts, "recovery");
-          pushRecoveredDraft(s.snapshotText, dsAtts, s.chatId, delReason, s.editSnap);
+          pushRecoveredDraft(s.snapshotText, dsAtts, s.chatId, deleted ? delReason : editReason, s.editSnap);
         }
-        invalidateSubmit(s, "evacuated");
+        invalidateSubmit(s, deleted ? "remote_deleted" : "remote_conflict");
       }
     }
   }
@@ -983,7 +974,7 @@ function renderSidebar(){
       const targetId = c.id;
       const wasActive = (targetId === activeChatId);
       for (const s of pendingSubmits){
-        if (s.chatId === targetId && !s.invalidated && s.stage === "reading"){
+        if (s.chatId === targetId && !s.invalidated && (s.stage === "reading" || s.stage === "locking")){
           cancelAttachmentsOwnedBy(s.snapshotAttachments, "submit");
         }
       }
@@ -1196,39 +1187,70 @@ function buildMsgNode(msg, idx, isLiveDraft = false){
 
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(function invalidateSubmit(s, reason = ""){
-  // Codex R10 P1-3: Wake any awaiting Promise.race immediately and release sendingTurn if this submit owns it!
-  if (!s || s.invalidated) return;
-  s.invalidated = true;
-  s.invalidateReason = reason;
-  s.attachedToDraft = false;
-  if (typeof s.resolveInvalidated === "function") s.resolveInvalidated(reason);
-  if (activeSubmitId === s.id){
-    activeSubmitId = null;
-    sendingTurn = false;
+    static constexpr std::string_view kPart5 = R"HTML(function renderRecoveredBanner(){
+  let rb = $("recoveredDraftBanner");
+  const defD = (deferredDraftChatId && deferredDraftChatId === activeChatId) ? chatDrafts[activeChatId] : null;
+  const hasDeferred = Boolean(defD && (hasDraftContent(defD.text, defD.attachments) || (defD.savedPlain && hasDraftContent(defD.savedPlain.text, defD.savedPlain.attachments))));
+  if (!recoveredDrafts.length && !hasDeferred){
+    if (rb) rb.remove();
+    return;
   }
-}
-function invalidatePendingSubmitsForChat(cid, reason = "", onlyAttached = true){
-  for (const s of pendingSubmits){
-    if (cid && s.chatId !== cid) continue;
-    if (onlyAttached && !s.attachedToDraft) continue;
-    invalidateSubmit(s, reason);
+  if (!rb){
+    rb = document.createElement("div");
+    rb.id = "recoveredDraftBanner";
+    rb.style.cssText = "display:flex;flex-direction:column;gap:6px;padding:6px 10px;margin-bottom:6px;border-radius:8px;background:rgba(245,158,11,.16);border:1px solid var(--warn);font-size:12px;";
+    promptEl.parentNode.insertBefore(rb, promptEl);
   }
-}
-function splitPendingSubmitDraft(submit, liveText, liveAtts){
-  // Codex R10 P0-1 / P1-2: Unified split separating the original submitted edit (A + [imgA])
-  // from follow-up user input (B + [imgB]) without ever duplicating sent text or mixing attachments!
-  const curText = typeof liveText === "string" ? liveText : "";
-  const curAtts = liveAttachmentsOf(liveAtts);
-  const origAtts = liveAttachmentsOf(submit.snapshotAttachments);
-  const extraAtts = curAtts.filter(a => !submit.snapshotAttIds.has(a.id));
-  const extraText = (curText !== submit.snapshotText) ? curText : "";
-  const hasFollowUp = hasDraftContent(extraText, extraAtts);
-  return {
-    original: { text: submit.snapshotText, attachments: origAtts, edit: submit.editSnap },
-    followUp: { text: extraText, attachments: extraAtts },
-    hasFollowUp
-  };
+  rb.innerHTML = "";
+  if (hasDeferred){
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const info = document.createElement("span");
+    info.textContent = lang === "ko"
+      ? "이 대화에 저장된 미전송 초안이 있습니다 (자동 전송 방지를 위해 대기 중)."
+      : "This chat has an unsent saved draft (held back to prevent accidental send).";
+    const loadBtn = document.createElement("button");
+    loadBtn.id = "loadSavedDraftBtn";
+    loadBtn.className = "msg-act";
+    loadBtn.textContent = lang === "ko" ? "저장된 초안 불러오기" : "Load Saved Draft";
+    loadBtn.onclick = () => { loadComposerForChat(activeChatId); promptEl.focus(); };
+    row.appendChild(info);
+    row.appendChild(loadBtn);
+    rb.appendChild(row);
+  }
+  recoveredDrafts.forEach((item, i) => {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const readyCnt = item.attachments.filter(a => !a.cancelled && a.status === "ready").length;
+    const readCnt = item.attachments.filter(a => !a.cancelled && a.status === "reading").length;
+    const errCnt = item.attachments.filter(a => !a.cancelled && a.status === "error").length;
+    const parts = [];
+    if (readyCnt + readCnt > 0) parts.push(`+${readyCnt + readCnt} img${readCnt ? " loading" : ""}`);
+    if (errCnt > 0) parts.push(`${errCnt} failed`);
+    const imgTag = parts.length ? ` [${parts.join(", ")}]` : "";
+    const preview = (item.text || "").trim().slice(0, 60) + imgTag;
+    const info = document.createElement("span");
+    info.textContent = `${item.reason}${preview ? " — " + preview : ""}`;
+    const btnWrap = document.createElement("div");
+    btnWrap.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
+    const mvBtn = document.createElement("button");
+    if (i === 0) mvBtn.id = "moveDraftBtn";
+    mvBtn.className = "msg-act recover-restore-btn";
+    mvBtn.dataset.recoverId = item.id;
+    mvBtn.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
+    mvBtn.onclick = () => restoreRecoveredDraft(item.id);
+    const dsBtn = document.createElement("button");
+    if (i === 0) dsBtn.id = "discardDraftBtn";
+    dsBtn.className = "msg-act recover-discard-btn";
+    dsBtn.dataset.recoverId = item.id;
+    dsBtn.textContent = lang === "ko" ? "초안 폐기" : "Discard";
+    dsBtn.onclick = () => discardRecoveredDraft(item.id);
+    btnWrap.appendChild(mvBtn);
+    btnWrap.appendChild(dsBtn);
+    row.appendChild(info);
+    row.appendChild(btnWrap);
+    rb.appendChild(row);
+  });
 }
 function renderChat(){
   chatEl.innerHTML = "";
@@ -1284,8 +1306,37 @@ function renderImageStrip(){
     rm.innerHTML = "&times;";
     rm.onclick = () => {
       att.cancelled = true;
-      for (const s of pendingSubmits){
-        if (s.attachedToDraft && s.snapshotAttIds.has(att.id)) invalidateSubmit(s, "att_removed");
+      const claimedSub = pendingSubmits.find(s => s.attachedToDraft && !s.invalidated && s.snapshotAttIds.has(att.id)) || null;
+      if (claimedSub){
+        // Codex R11 P0-1: Split original edit vs follow-up BEFORE invalidating so removing a claimed
+        // attachment restores original text & remaining snapshot attachments onto Q1 and saves follow-up separately!
+        const curText = promptEl.value;
+        const parts = splitPendingSubmitDraft(claimedSub, curText, composerAttachments);
+        if (parts.hasFollowUp || curText !== claimedSub.snapshotText){
+          promptEl.value = parts.original.text;
+          promptEl.style.height = "auto";
+          if (promptEl.value) promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+          composerAttachments = parts.original.attachments;
+          reownAttachments(composerAttachments, claimedSub.chatId);
+          if (parts.hasFollowUp){
+            const fuReason = lang === "ko"
+              ? "첨부 제거로 제출이 취소되어 입력 중이던 후속 초안을 복구 목록에 분리 보존했습니다."
+              : "Submission cancelled by attachment removal — follow-up draft preserved separately in recovery.";
+            reownAttachments(parts.followUp.attachments, "recovery");
+            pushRecoveredDraft(parts.followUp.text, parts.followUp.attachments, claimedSub.chatId, fuReason, null);
+          }
+        } else {
+          composerAttachments.splice(i, 1);
+        }
+        invalidateSubmit(claimedSub, "att_removed");
+        for (const s of pendingSubmits){
+          if (s.attachedToDraft && s.snapshotAttIds.has(att.id)) invalidateSubmit(s, "att_removed");
+        }
+        saveActiveComposerToDrafts();
+        bumpDraftVersion(claimedSub.chatId);
+        renderImageStrip();
+        renderRecoveredBanner();
+        return;
       }
       composerAttachments.splice(i, 1);
       markDraftTouched();
@@ -1832,6 +1883,7 @@ function preserveEditReadFailure(submit, editSnap, targetChatId, rawPrompt, pres
     msgId: editSnap ? editSnap.msgId : null,
     editSnap: editSnap ? { chatId: editSnap.chatId, msgId: editSnap.msgId, baseRev: editSnap.baseRev, displayIdx: editSnap.displayIdx } : null,
     draftVersion: chatDraftVersions[targetChatId] || 0,
+    snapshotTextInputVersion: chatTextInputVersions[targetChatId] || 0,
     snapshotText: rawPrompt,
     snapshotAttachments: claimedAttachments.slice(),
     snapshotAttIds: new Set(claimedAttachments.map(a => a.id)),
@@ -1892,6 +1944,7 @@ function preserveEditReadFailure(submit, editSnap, targetChatId, rawPrompt, pres
 
       await withChatStoreLock(() => {
         if (submit.invalidated) return;
+        submit.stage = "committing";
         const prevActive = activeChatId;
         refreshChatsFromStorage();
         if (isChatDeleted(targetChatId)){
@@ -1966,6 +2019,7 @@ promptEl.addEventListener("keydown", e => {
   }
 });
 promptEl.addEventListener("input", () => {
+  bumpTextInputVersion(editingState ? editingState.chatId : activeChatId);
   markDraftTouched();
   promptEl.style.height = "auto";
   promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";

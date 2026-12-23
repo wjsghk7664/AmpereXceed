@@ -6737,6 +6737,8 @@ void test_v040_usability_suite() {
                 r_ui->body.find("splitPendingSubmitDraft") != std::string::npos &&
                 r_ui->body.find("activeSubmitId") != std::string::npos &&
                 r_ui->body.find("invalidatedPromise") != std::string::npos &&
+                r_ui->body.find("chatTextInputVersions") != std::string::npos &&
+                r_ui->body.find("bumpTextInputVersion") != std::string::npos &&
                 r_ui->body.find("chatDraftVersions") != std::string::npos &&
                 r_ui->body.find("captureTurnParams") != std::string::npos &&
                 r_ui->body.find("deferredDraftChatId") != std::string::npos &&

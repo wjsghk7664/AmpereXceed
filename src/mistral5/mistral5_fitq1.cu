@@ -210,6 +210,21 @@ __device__ __forceinline__ void load_tile_warp(const uint32_t* src, uint32_t* sm
 }
 
 template <int W>
+__device__ __forceinline__ void load_tile_warp_cpasync(const uint32_t* src, uint32_t* sm_tile, int lane) {
+  static_assert((W & 3) == 0, "FITQ 1.0 tile word count must be a multiple of 4 (16B)");
+  constexpr int W4 = W >> 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if (lane < W4) {
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tile + (lane << 2)));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(saddr), "l"(src + (lane << 2)));
+  }
+#else
+  load_tile_warp<W>(src, sm_tile, lane);
+#endif
+}
+
+template <int W>
 __device__ __forceinline__ void load_tile_pair_warp(const uint32_t* src, uint32_t* sm_t0, uint32_t* sm_t1, int lane) {
   constexpr int W4 = W >> 2;  // 2 * W4 is 8..24 <= 32 -> load both adjacent tiles in ONE coalesced uint4 pass!
   if (lane < (W4 << 1)) {
@@ -220,6 +235,21 @@ __device__ __forceinline__ void load_tile_pair_warp(const uint32_t* src, uint32_
     dst[2] = v.z;
     dst[3] = v.w;
   }
+}
+
+template <int W>
+__device__ __forceinline__ void load_tile_pair_warp_cpasync(const uint32_t* src, uint32_t* sm_pair, int lane) {
+  static_assert((W & 3) == 0, "FITQ 1.0 tile word count must be a multiple of 4 (16B)");
+  constexpr int W4 = W >> 2;  // 2 * W4 in [8..24] <= 32: single coalesced 16B async copy into contiguous sm_pair[2*W]
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if (lane < (W4 << 1)) {
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(sm_pair + (lane << 2)));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(saddr), "l"(src + (lane << 2)));
+  }
+#else
+  load_tile_pair_warp<W>(src, sm_pair, sm_pair + W, lane);
+#endif
 }
 
 __device__ __forceinline__ float fitq1_epilogue_scale(int32_t acc, int32_t sum_a, int32_t c256,
@@ -1575,7 +1605,8 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_ks_kernel(
     float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
   using T = CodeTraits<CODE>;
   constexpr int kTrPerCta = 8 / KS;
-  __shared__ uint32_t sm_tile[8][T::W];
+  constexpr int kStages = 3;
+  __shared__ alignas(16) uint32_t sm_tile[kStages][8][T::W];
   __shared__ int32_t sm_red[kTrPerCta][KS][R_BLK][16];
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -1601,11 +1632,50 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_ks_kernel(
     for (int i = 0; i < R_BLK; ++i) acc[i] = 0;
 
     if (active_tr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      int tc_ld = ks_id;
+      int st_ld = 0;
+#pragma unroll
+      for (int s = 0; s < kStages - 1; ++s) {
+        if (tc_ld < tc_n) {
+          load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc_ld) * T::W, sm_tile[st_ld][warp], lane);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        tc_ld += KS;
+        st_ld = (st_ld + 1 == kStages) ? 0 : (st_ld + 1);
+      }
+      int st_cur = 0;
       for (int tc = ks_id; tc < tc_n; tc += KS) {
-        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile[warp], lane);
+        asm volatile("cp.async.wait_group 1;\n");
         __syncwarp();
-        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[warp], lr * 4 + half * 2 + 0);
-        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[warp], lr * 4 + half * 2 + 1);
+        if (tc_ld < tc_n) {
+          load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc_ld) * T::W, sm_tile[st_ld][warp], lane);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        tc_ld += KS;
+        st_ld = (st_ld + 1 == kStages) ? 0 : (st_ld + 1);
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 1);
+        const int col = tc * 16 + half * 8;
+#pragma unroll
+        for (int i = 0; i < R_BLK; ++i) {
+          if (R_BLK == 1 || i < nr) {
+            const int2 xv = *reinterpret_cast<const int2*>(x_i8 + static_cast<int64_t>(r0 + i) * K + col);
+            acc[i] = dp4a_u8s8(q0, xv.x, acc[i]);
+            acc[i] = dp4a_u8s8(q1, xv.y, acc[i]);
+          }
+        }
+        __syncwarp();
+        st_cur = (st_cur + 1 == kStages) ? 0 : (st_cur + 1);
+      }
+      asm volatile("cp.async.wait_group 0;\n");
+      __syncwarp();
+#else
+      for (int tc = ks_id; tc < tc_n; tc += KS) {
+        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile[0][warp], lane);
+        __syncwarp();
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 1);
         const int col = tc * 16 + half * 8;
 #pragma unroll
         for (int i = 0; i < R_BLK; ++i) {
@@ -1617,6 +1687,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_ks_kernel(
         }
         __syncwarp();
       }
+#endif
 #pragma unroll
       for (int i = 0; i < R_BLK; ++i) {
         if (R_BLK == 1 || i < nr) {
@@ -1658,8 +1729,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
     float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using T = CodeTraits<CODE>;
-  constexpr int kTStride = T::W | 1;
-  __shared__ uint32_t sm_tile[4][2][kTStride];
+  __shared__ alignas(16) uint32_t sm_tile[2][4][2 * T::W];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1689,43 +1759,55 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
   const int tc_n = K >> 4;
   const uint32_t* row_tiles = streams + static_cast<int64_t>(tr) * tc_n * T::W;
 
+  if (tc_n > 0) {
+    load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
+    asm volatile("cp.async.commit_group;\n");
 #pragma unroll 1
-  for (int tc = 0; tc < tc_n; tc += 2) {
-    load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile[warp][0], lane);
-    load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc + 1) * T::W, sm_tile[warp][1], lane);
-    __syncwarp();
+    for (int tc = 0; tc < tc_n; tc += 2) {
+      const int st = (tc >> 1) & 1;
+      const bool has_next = (tc + 2 < tc_n);
+      if (has_next) {
+        load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[st ^ 1][warp], lane);
+        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.wait_group 1;\n");
+      } else {
+        asm volatile("cp.async.wait_group 0;\n");
+      }
+      __syncwarp();
+      const uint32_t* sm_t0 = sm_tile[st][warp];
+      const uint32_t* sm_t1 = sm_t0 + T::W;
+      const uint32_t a0 = decode_tile_step_smem<CODE>(sm_t0, lane);
+      const uint32_t a1 = decode_tile_step_smem<CODE>(sm_t0, lane + 32);
+      const uint32_t a2 = decode_tile_step_smem<CODE>(sm_t1, lane);
+      const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
+      __syncwarp();
 
-    const uint32_t a0 = decode_tile_step_smem<CODE>(sm_tile[warp][0], lane);
-    const uint32_t a1 = decode_tile_step_smem<CODE>(sm_tile[warp][0], lane + 32);
-    const uint32_t a2 = decode_tile_step_smem<CODE>(sm_tile[warp][1], lane);
-    const uint32_t a3 = decode_tile_step_smem<CODE>(sm_tile[warp][1], lane + 32);
-
-    const int k_off = tc * 16 + t_id * 4;
-    {
-      const int8_t* xp = x_i8 + static_cast<int64_t>(r_g0) * K + k_off;
-      const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
-      const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
-      vx::gpu::mma_m16n8k32_s32_u8_s8(id0[0], id0[1], id0[2], id0[3], a0, a1, a2, a3, b0, b1);
+      const int k_off = tc * 16 + t_id * 4;
+      {
+        const int8_t* xp = x_i8 + static_cast<int64_t>(r_g0) * K + k_off;
+        const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
+        const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
+        vx::gpu::mma_m16n8k32_s32_u8_s8(id0[0], id0[1], id0[2], id0[3], a0, a1, a2, a3, b0, b1);
+      }
+      if (has_t1) {
+        const int8_t* xp = x_i8 + static_cast<int64_t>(r_g1) * K + k_off;
+        const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
+        const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
+        vx::gpu::mma_m16n8k32_s32_u8_s8(id1[0], id1[1], id1[2], id1[3], a0, a1, a2, a3, b0, b1);
+      }
+      if (has_t2) {
+        const int8_t* xp = x_i8 + static_cast<int64_t>(r_g2) * K + k_off;
+        const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
+        const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
+        vx::gpu::mma_m16n8k32_s32_u8_s8(id2[0], id2[1], id2[2], id2[3], a0, a1, a2, a3, b0, b1);
+      }
+      if (has_t3) {
+        const int8_t* xp = x_i8 + static_cast<int64_t>(r_g3) * K + k_off;
+        const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
+        const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
+        vx::gpu::mma_m16n8k32_s32_u8_s8(id3[0], id3[1], id3[2], id3[3], a0, a1, a2, a3, b0, b1);
+      }
     }
-    if (has_t1) {
-      const int8_t* xp = x_i8 + static_cast<int64_t>(r_g1) * K + k_off;
-      const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
-      const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
-      vx::gpu::mma_m16n8k32_s32_u8_s8(id1[0], id1[1], id1[2], id1[3], a0, a1, a2, a3, b0, b1);
-    }
-    if (has_t2) {
-      const int8_t* xp = x_i8 + static_cast<int64_t>(r_g2) * K + k_off;
-      const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
-      const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
-      vx::gpu::mma_m16n8k32_s32_u8_s8(id2[0], id2[1], id2[2], id2[3], a0, a1, a2, a3, b0, b1);
-    }
-    if (has_t3) {
-      const int8_t* xp = x_i8 + static_cast<int64_t>(r_g3) * K + k_off;
-      const int32_t b0 = *reinterpret_cast<const int32_t*>(xp);
-      const int32_t b1 = *reinterpret_cast<const int32_t*>(xp + 16);
-      vx::gpu::mma_m16n8k32_s32_u8_s8(id3[0], id3[1], id3[2], id3[3], a0, a1, a2, a3, b0, b1);
-    }
-    __syncwarp();
   }
 
   const int out_lo = row0 + g_id;
@@ -2921,39 +3003,71 @@ __global__ void __launch_bounds__(256) m5_fitq1_q4_draft_lm_logits_kernel(
 
 template <int CODE, bool IsDown>
 __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
-    const Fitq1ExpertDesc& desc, const int32_t* cell_row,
+    const Fitq1ExpertDesc* __restrict__ descs, int g, const int32_t* cell_row,
     const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
-    int tr, bool active_tr, int sub_tr, int ks_id, int K, int M, int c0, int c1, int lane,
-    uint32_t* sm_tile_w, int32_t (&sm_red)[2][4][4][16], float* y_tilde_out) {
+    int tr, bool active_tr, int sub_tr, int ks_id, int K, int M, int c0, int c1, int warp, int lane,
+    uint32_t (&sm_tile)[3][8][48], int32_t (&sm_red)[2][4][4][16], float* y_tilde_out) {
   using T = CodeTraits<CODE>;
   const int lr = lane >> 1;
   const int half = lane & 1;
   const int row = tr * 16 + lr;
   const int tc_n = K >> 4;
-  const float sr_u = active_tr ? (fitq1_f16(__ldg(desc.s_row + row)) * desc.unit) : 0.0f;
-  const uint32_t* row_tiles = active_tr ? (desc.streams + static_cast<int64_t>(tr) * tc_n * T::W) : nullptr;
+  const uint32_t* row_tiles = active_tr ? (descs[g].streams + static_cast<int64_t>(tr) * tc_n * T::W) : nullptr;
 
   if (c1 - c0 == 1) {
-    // Fast single-cell path (>99% of active experts on R=1 decode): zero inner cell loop!
+    // Fast single-cell path (>99% of active experts on R=1 decode): 3-stage cp.async.cg weight ring!
     int32_t acc = 0;
     const int ar = IsDown ? c0 : cell_row[c0];
     if (active_tr) {
       const int8_t* xrow = x_i8 + static_cast<int64_t>(ar) * K;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if (ks_id < tc_n) {
+        load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(ks_id) * T::W, sm_tile[0][warp], lane);
+      }
+      asm volatile("cp.async.commit_group;\n");
+      if (ks_id + 4 < tc_n) {
+        load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(ks_id + 4) * T::W, sm_tile[1][warp], lane);
+      }
+      asm volatile("cp.async.commit_group;\n");
+      int st_cur = 0;
+#pragma unroll 1
       for (int tc = ks_id; tc < tc_n; tc += 4) {
-        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile_w, lane);
+        asm volatile("cp.async.wait_group 1;\n");
         __syncwarp();
-        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile_w, lr * 4 + half * 2 + 0);
-        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile_w, lr * 4 + half * 2 + 1);
+        const int tc_ld = tc + 8;
+        const int st_ld = (st_cur == 0) ? 2 : (st_cur - 1);
+        if (tc_ld < tc_n) {
+          load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc_ld) * T::W, sm_tile[st_ld][warp], lane);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 1);
+        const int2 xv = *reinterpret_cast<const int2*>(xrow + tc * 16 + half * 8);
+        acc = dp4a_u8s8(q0, xv.x, acc);
+        acc = dp4a_u8s8(q1, xv.y, acc);
+        __syncwarp();
+        st_cur = (st_cur == 2) ? 0 : (st_cur + 1);
+      }
+      asm volatile("cp.async.wait_group 0;\n");
+      __syncwarp();
+#else
+      for (int tc = ks_id; tc < tc_n; tc += 4) {
+        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile[0][warp], lane);
+        __syncwarp();
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 1);
         const int2 xv = *reinterpret_cast<const int2*>(xrow + tc * 16 + half * 8);
         acc = dp4a_u8s8(q0, xv.x, acc);
         acc = dp4a_u8s8(q1, xv.y, acc);
         __syncwarp();
       }
+#endif
       const int32_t sum = acc + __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
       if (half == 0) sm_red[sub_tr][ks_id][0][lr] = sum;
     }
     __syncthreads();
     if (active_tr && ks_id == 0 && half == 0) {
+      const float sr_u = fitq1_f16(__ldg(descs[g].s_row + row)) * descs[g].unit;
       const int32_t tot = sm_red[sub_tr][0][0][lr] + sm_red[sub_tr][1][0][lr] +
                           sm_red[sub_tr][2][0][lr] + sm_red[sub_tr][3][0][lr];
       y_tilde_out[static_cast<int64_t>(c0) * M + row] =
@@ -2966,11 +3080,49 @@ __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
     const int nc = min(4, c1 - ec);
     int32_t acc[4] = {0, 0, 0, 0};
     if (active_tr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if (ks_id < tc_n) {
+        load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(ks_id) * T::W, sm_tile[0][warp], lane);
+      }
+      asm volatile("cp.async.commit_group;\n");
+      if (ks_id + 4 < tc_n) {
+        load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(ks_id + 4) * T::W, sm_tile[1][warp], lane);
+      }
+      asm volatile("cp.async.commit_group;\n");
+      int st_cur = 0;
+#pragma unroll 1
       for (int tc = ks_id; tc < tc_n; tc += 4) {
-        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile_w, lane);
+        asm volatile("cp.async.wait_group 1;\n");
         __syncwarp();
-        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile_w, lr * 4 + half * 2 + 0);
-        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile_w, lr * 4 + half * 2 + 1);
+        const int tc_ld = tc + 8;
+        const int st_ld = (st_cur == 0) ? 2 : (st_cur - 1);
+        if (tc_ld < tc_n) {
+          load_tile_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc_ld) * T::W, sm_tile[st_ld][warp], lane);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[st_cur][warp], lr * 4 + half * 2 + 1);
+        const int col = tc * 16 + half * 8;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          if (i < nc) {
+            const int ar = IsDown ? (ec + i) : cell_row[ec + i];
+            const int2 xv = *reinterpret_cast<const int2*>(x_i8 + static_cast<int64_t>(ar) * K + col);
+            acc[i] = dp4a_u8s8(q0, xv.x, acc[i]);
+            acc[i] = dp4a_u8s8(q1, xv.y, acc[i]);
+          }
+        }
+        __syncwarp();
+        st_cur = (st_cur == 2) ? 0 : (st_cur + 1);
+      }
+      asm volatile("cp.async.wait_group 0;\n");
+      __syncwarp();
+#else
+      for (int tc = ks_id; tc < tc_n; tc += 4) {
+        load_tile_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_tile[0][warp], lane);
+        __syncwarp();
+        const uint32_t q0 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 0);
+        const uint32_t q1 = decode_tile_step_smem<CODE>(sm_tile[0][warp], lr * 4 + half * 2 + 1);
         const int col = tc * 16 + half * 8;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -2983,6 +3135,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
         }
         __syncwarp();
       }
+#endif
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         if (i < nc) {
@@ -2993,6 +3146,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
     }
     __syncthreads();
     if (active_tr && ks_id == 0 && half == 0) {
+      const float sr_u = fitq1_f16(__ldg(descs[g].s_row + row)) * descs[g].unit;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         if (i < nc) {
@@ -3214,7 +3368,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_moe_dp4a_ks4_kernel(
     const int32_t* __restrict__ x_sum,
     int ng_max, int K, int M, float* __restrict__ y_tilde_out,
     const int32_t* __restrict__ d_counts) {
-  __shared__ uint32_t sm_tile[8][49];
+  __shared__ alignas(16) uint32_t sm_tile[3][8][48];
   __shared__ int32_t sm_red[2][4][4][16];
 
   const int ng = d_counts ? d_counts[0] : ng_max;
@@ -3233,32 +3387,31 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_moe_dp4a_ks4_kernel(
   const int tr = static_cast<int>(blockIdx.x) * 2 + sub_tr;
   const bool active_tr = (tr * 16 < M);
 
-  const Fitq1ExpertDesc desc = descs[g];
-  switch (desc.code) {
-    case kCodeT2:   moe_tile_dp4a_ks4_code<kCodeT2, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT2P5: moe_tile_dp4a_ks4_code<kCodeT2P5, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT3:   moe_tile_dp4a_ks4_code<kCodeT3, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT3P5: moe_tile_dp4a_ks4_code<kCodeT3P5, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT4:   moe_tile_dp4a_ks4_code<kCodeT4, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT5:   moe_tile_dp4a_ks4_code<kCodeT5, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
-    case kCodeT6:   moe_tile_dp4a_ks4_code<kCodeT6, IsDown>(desc, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, lane, sm_tile[warp], sm_red, y_tilde_out); break;
+  const int code = static_cast<int>(descs[g].code);
+  switch (code) {
+    case kCodeT2:   moe_tile_dp4a_ks4_code<kCodeT2, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT2P5: moe_tile_dp4a_ks4_code<kCodeT2P5, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT3:   moe_tile_dp4a_ks4_code<kCodeT3, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT3P5: moe_tile_dp4a_ks4_code<kCodeT3P5, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT4:   moe_tile_dp4a_ks4_code<kCodeT4, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT5:   moe_tile_dp4a_ks4_code<kCodeT5, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
+    case kCodeT6:   moe_tile_dp4a_ks4_code<kCodeT6, IsDown>(descs, g, cell_row, x_i8, x_scale, x_sum, tr, active_tr, sub_tr, ks_id, K, M, c0, c1, warp, lane, sm_tile, sm_red, y_tilde_out); break;
     default: break;
   }
 }
 
 template <int CODE, bool IsDown>
 __device__ __forceinline__ void moe_128x64_kloop_code(
-    const Fitq1ExpertDesc& desc, const int32_t* sm_ar,
+    const uint32_t* __restrict__ streams, const int32_t* sm_ar,
     const int8_t* x_i8, int tr, int K, int ec, int nc, int tid, int warp, int lane,
-    uint32_t (&sm_tile)[8][2][49], int8_t (&sm_b)[3][64][32], int32_t (&id)[8][4]) {
+    uint32_t (&sm_tile)[2][8][96], int8_t (&sm_b)[3][64][32], int32_t (&id)[8][4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using T = CodeTraits<CODE>;
   const int tc_n = K >> 4;
-  const uint32_t* row_tiles = desc.streams + static_cast<int64_t>(tr) * tc_n * T::W;
-  const int b_ld_r_off = lane & 7;
-  const int b_ld_k16 = (lane >> 3) & 1;
+  if (tc_n <= 0) return;
+  const uint32_t* row_tiles = streams + static_cast<int64_t>(tr) * tc_n * T::W;
 
-  auto load_b = [&](int st, int k_base) {
+  auto issue_b = [&](int st, int k_base) {
     if (tid < 128) {
       const int r = tid >> 1;
       const int k16 = tid & 1;
@@ -3268,40 +3421,40 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
       const int8_t* src = valid ? (x_i8 + static_cast<int64_t>(arow) * K + k_base + (k16 << 4)) : x_i8;
       fitq1_cp_async_cg_16(&sm_b[st][r][k16_swz << 4], src, valid ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
   };
 
-  load_b(0, 0);
+  issue_b(0, 0);
+  load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
+  asm volatile("cp.async.commit_group;\n");
   int st = 0;
-  int next_st = 1;
 #pragma unroll 1
   for (int tc = 0; tc < tc_n; tc += 2) {
+    const int cur_t = (tc >> 1) & 1;
+    const int next_st = (st == 2) ? 0 : (st + 1);
     const bool has_next = (tc + 2 < tc_n);
     if (has_next) {
-      load_b(next_st, (tc + 2) * 16);
-    }
-    // Single coalesced 128-bit warp load for BOTH adjacent FITQ tiles while cp.async fetches sm_b!
-    uint32_t* sm_t0 = sm_tile[warp][0];
-    uint32_t* sm_t1 = sm_tile[warp][1];
-    load_tile_pair_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_t0, sm_t1, lane);
-    __syncwarp();
-    const uint32_t a0 = decode_tile_step_smem<CODE>(sm_t0, lane);
-    const uint32_t a1 = decode_tile_step_smem<CODE>(sm_t0, lane + 32);
-    const uint32_t a2 = decode_tile_step_smem<CODE>(sm_t1, lane);
-    const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
-
-    if (has_next) {
+      issue_b(next_st, (tc + 2) * 16);
+      load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[cur_t ^ 1][warp], lane);
+      asm volatile("cp.async.commit_group;\n");
       asm volatile("cp.async.wait_group 1;\n");
     } else {
       asm volatile("cp.async.wait_group 0;\n");
     }
-    __syncthreads();  // 3-stage sm_b[3]: ONLY 1 barrier per K=32 (no race with tc+2 writing next_st)!
+    __syncthreads();  // 3-stage sm_b[3] + 2-stage warp-private sm_tile[2]: ONLY 1 barrier per K=32!
+
+    const uint32_t* sm_t0 = sm_tile[cur_t][warp];
+    const uint32_t* sm_t1 = sm_t0 + T::W;
+    const uint32_t a0 = decode_tile_step_smem<CODE>(sm_t0, lane);
+    const uint32_t a1 = decode_tile_step_smem<CODE>(sm_t0, lane + 32);
+    const uint32_t a2 = decode_tile_step_smem<CODE>(sm_t1, lane);
+    const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
+    __syncwarp();  // All 32 lanes done reading sm_tile[cur_t][warp] before tc+2 overwrites it!
 
 #pragma unroll
     for (int t = 0; t < 8; ++t) {
       if (t == 0 || (t * 8 < nc)) {
-        const int r = t * 8 + b_ld_r_off;
-        const int k16_swz = b_ld_k16 ^ ((r >> 2) & 1);
+        const int r = t * 8 + (lane & 7);
+        const int k16_swz = ((lane >> 3) & 1) ^ ((r >> 2) & 1);
         uint32_t b0, b1;
         fitq1_ldmatrix_x2(b0, b1, &sm_b[st][r][k16_swz << 4]);
         vx::gpu::mma_m16n8k32_s32_u8_s8(id[t][0], id[t][1], id[t][2], id[t][3], a0, a1, a2, a3,
@@ -3309,18 +3462,17 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
       }
     }
     st = next_st;
-    next_st = (next_st == 2) ? 0 : (next_st + 1);
   }
   __syncthreads();  // Ensure all warps finish reading sm_b before epilogue aliases sm.ep!
 #else
-  (void)desc; (void)sm_ar; (void)x_i8; (void)tr; (void)K; (void)ec; (void)nc;
+  (void)streams; (void)sm_ar; (void)x_i8; (void)tr; (void)K; (void)ec; (void)nc;
   (void)tid; (void)warp; (void)lane; (void)sm_tile; (void)sm_b; (void)id;
 #endif
 }
 
 // High-throughput Ampere 128x64x32 Grouped MoE IMMA Kernel with:
-// - 8-warp 3-stage cp.async.cg.16B sm_b[3] (1 __syncthreads() per K=32, 2 CTAs/SM, STACK:0!)
-// - Single-pass coalesced 128-bit load_tile_pair_warp + 32/32 bank-conflict-free ldmatrix.m8n8.x2
+// - 8-warp 3-stage cp.async.cg.16B sm_b[3] + 2-stage cp.async.cg.16B sm_tile[2] (1 __syncthreads()/K32, 3 CTAs/SM!)
+// - Zero blocking weight loads inside K-loop + 32/32 bank-conflict-free ldmatrix.m8n8.x2
 // - Coalesced float4 SMEM epilogue with FUSED inv_rot_out (FWHT-128 + out_signs) + Down cell_w/atomicAdd
 template <bool IsDown, bool AtomicOut>
 __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
@@ -3333,10 +3485,10 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   union SmemUnion {
     struct {
-      uint32_t tile[8][2][49];           // 3,136 B
-      alignas(16) int8_t b[3][64][32];   // 6,144 B (3-stage pipeline -> 1 barrier/K32, 10.3 KB total -> 2 CTAs/SM!)
+      alignas(16) uint32_t tile[2][8][96];  // 6,144 B (2-stage async weight tile-pair ring)
+      alignas(16) int8_t b[3][64][32];      // 6,144 B (3-stage pipeline -> 1 barrier/K32, 12.3 KB total -> 3 CTAs/SM!)
     } kloop;
-    float ep[16][132];                   // 8,448 B (float4-aligned, bank-conflict-free)
+    float ep[16][132];                      // 8,448 B (float4-aligned, bank-conflict-free)
   };
   __shared__ SmemUnion sm;
   __shared__ int32_t sm_ar[64];
@@ -3358,21 +3510,8 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;   // 0..7 (each warp owns 16 M-rows)
   const int lane = tid & 31;
-  const int g_id = lane >> 2;  // 0..7
-  const int t_id = lane & 3;   // 0..3
-  const int tr = (bm0 >> 4) + warp;
 
-  const Fitq1ExpertDesc desc = descs[g];
-  const float sr_lo = fitq1_f16(__ldg(desc.s_row + bm0 + warp * 16 + g_id)) * desc.unit;
-  const float sr_hi = fitq1_f16(__ldg(desc.s_row + bm0 + warp * 16 + g_id + 8)) * desc.unit;
-  const int32_t c256 = desc.c256;
-  const int rot_out = static_cast<int>(desc.rot_out);
-  const uint32_t* out_signs = desc.out_signs;
-
-  const int ec_start = c0 + static_cast<int>(blockIdx.z) * 64;
-  const int ec_step = static_cast<int>(gridDim.z) * 64;
-
-  for (int ec = ec_start; ec < c1; ec += ec_step) {
+  for (int ec = c0 + static_cast<int>(blockIdx.z) * 64; ec < c1; ec += static_cast<int>(gridDim.z) * 64) {
     const int nc = min(64, c1 - ec);
     if (tid < 64) {
       if (tid < nc) {
@@ -3398,18 +3537,31 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
       id[t][0] = 0; id[t][1] = 0; id[t][2] = 0; id[t][3] = 0;
     }
 
-    switch (desc.code) {
-      case kCodeT2:   moe_128x64_kloop_code<kCodeT2, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT2P5: moe_128x64_kloop_code<kCodeT2P5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT3:   moe_128x64_kloop_code<kCodeT3, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT3P5: moe_128x64_kloop_code<kCodeT3P5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT4:   moe_128x64_kloop_code<kCodeT4, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT5:   moe_128x64_kloop_code<kCodeT5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT6:   moe_128x64_kloop_code<kCodeT6, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      default: break;
+    {
+      const uint32_t* const streams = descs[g].streams;
+      const int tr = (bm0 >> 4) + warp;
+      switch (descs[g].code) {
+        case kCodeT2:   moe_128x64_kloop_code<kCodeT2, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT2P5: moe_128x64_kloop_code<kCodeT2P5, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT3:   moe_128x64_kloop_code<kCodeT3, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT3P5: moe_128x64_kloop_code<kCodeT3P5, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT4:   moe_128x64_kloop_code<kCodeT4, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT5:   moe_128x64_kloop_code<kCodeT5, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        case kCodeT6:   moe_128x64_kloop_code<kCodeT6, IsDown>(streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+        default: break;
+      }
     }
 
     // Coalesced epilogue in waves of 16 tokens x 128 contiguous M-columns + fused inv_rot_out!
+    const int g_id = lane >> 2;  // 0..7
+    const int t_id = lane & 3;   // 0..3
+    const Fitq1ExpertDesc ep_desc = descs[g];
+    const float sr_lo = fitq1_f16(__ldg(ep_desc.s_row + bm0 + warp * 16 + g_id)) * ep_desc.unit;
+    const float sr_hi = fitq1_f16(__ldg(ep_desc.s_row + bm0 + warp * 16 + g_id + 8)) * ep_desc.unit;
+    const int32_t c256 = ep_desc.c256;
+    const int rot_out = static_cast<int>(ep_desc.rot_out);
+    const uint32_t* out_signs = ep_desc.out_signs;
+
     const int ep_col_lo = warp * 16 + g_id;
     const int ep_col_hi = ep_col_lo + 8;
     const int col0 = lane * 4;
@@ -3424,25 +3576,52 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
       if (tok_base >= nc) break;
       const int n_toks = min(16, nc - tok_base);
 
+      // Compile-time constant extraction keeps all 32 id[8][4] accumulators in registers (STACK:0!)
+      int32_t d00 = 0, d01 = 0, d02 = 0, d03 = 0;
+      int32_t d10 = 0, d11 = 0, d12 = 0, d13 = 0;
+      switch (p) {
+        case 0: d00 = id[0][0]; d01 = id[0][1]; d02 = id[0][2]; d03 = id[0][3]; d10 = id[1][0]; d11 = id[1][1]; d12 = id[1][2]; d13 = id[1][3]; break;
+        case 1: d00 = id[2][0]; d01 = id[2][1]; d02 = id[2][2]; d03 = id[2][3]; d10 = id[3][0]; d11 = id[3][1]; d12 = id[3][2]; d13 = id[3][3]; break;
+        case 2: d00 = id[4][0]; d01 = id[4][1]; d02 = id[4][2]; d03 = id[4][3]; d10 = id[5][0]; d11 = id[5][1]; d12 = id[5][2]; d13 = id[5][3]; break;
+        case 3: d00 = id[6][0]; d01 = id[6][1]; d02 = id[6][2]; d03 = id[6][3]; d10 = id[7][0]; d11 = id[7][1]; d12 = id[7][2]; d13 = id[7][3]; break;
+        default: break;
+      }
+
       // Write 2 n8 tiles (16 tokens) from registers into sm.ep[0..15][0..127]
-#pragma unroll
-      for (int dt = 0; dt < 2; ++dt) {
-        const int t = p * 2 + dt;
-        const int k0 = dt * 8 + 2 * t_id;
+      {
+        const int k0 = 2 * t_id;
         const int k1 = k0 + 1;
         if (k0 < n_toks) {
           const int ti = tok_base + k0;
           const float xs = sm_scale[ti];
           const int32_t xa = sm_sum[ti];
-          sm.ep[k0][ep_col_lo] = fitq1_epilogue_scale(id[t][0], xa, c256, xs, sr_lo);
-          sm.ep[k0][ep_col_hi] = fitq1_epilogue_scale(id[t][2], xa, c256, xs, sr_hi);
+          sm.ep[k0][ep_col_lo] = fitq1_epilogue_scale(d00, xa, c256, xs, sr_lo);
+          sm.ep[k0][ep_col_hi] = fitq1_epilogue_scale(d02, xa, c256, xs, sr_hi);
         }
         if (k1 < n_toks) {
           const int ti = tok_base + k1;
           const float xs = sm_scale[ti];
           const int32_t xa = sm_sum[ti];
-          sm.ep[k1][ep_col_lo] = fitq1_epilogue_scale(id[t][1], xa, c256, xs, sr_lo);
-          sm.ep[k1][ep_col_hi] = fitq1_epilogue_scale(id[t][3], xa, c256, xs, sr_hi);
+          sm.ep[k1][ep_col_lo] = fitq1_epilogue_scale(d01, xa, c256, xs, sr_lo);
+          sm.ep[k1][ep_col_hi] = fitq1_epilogue_scale(d03, xa, c256, xs, sr_hi);
+        }
+      }
+      {
+        const int k0 = 8 + 2 * t_id;
+        const int k1 = k0 + 1;
+        if (k0 < n_toks) {
+          const int ti = tok_base + k0;
+          const float xs = sm_scale[ti];
+          const int32_t xa = sm_sum[ti];
+          sm.ep[k0][ep_col_lo] = fitq1_epilogue_scale(d10, xa, c256, xs, sr_lo);
+          sm.ep[k0][ep_col_hi] = fitq1_epilogue_scale(d12, xa, c256, xs, sr_hi);
+        }
+        if (k1 < n_toks) {
+          const int ti = tok_base + k1;
+          const float xs = sm_scale[ti];
+          const int32_t xa = sm_sum[ti];
+          sm.ep[k1][ep_col_lo] = fitq1_epilogue_scale(d11, xa, c256, xs, sr_lo);
+          sm.ep[k1][ep_col_hi] = fitq1_epilogue_scale(d13, xa, c256, xs, sr_hi);
         }
       }
       __syncthreads();
@@ -3506,7 +3685,7 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
       }
       if (p + 1 < 4 && (p + 1) * 16 < nc) __syncthreads();
     }
-    if (ec + ec_step < c1) __syncthreads();
+    if (ec + static_cast<int>(gridDim.z) * 64 < c1) __syncthreads();
   }
 #else
   (void)descs; (void)starts; (void)cell_row; (void)cell_w;
@@ -3516,18 +3695,19 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
 
 template <int CODE, bool IsDown>
 __device__ __forceinline__ void moe_128x128_kloop_code(
-    const Fitq1ExpertDesc& desc, const int32_t* sm_ar,
+    const uint32_t* __restrict__ streams, const int32_t* sm_ar,
     const int8_t* x_i8, int tr, int K, int ec, int nc, int tid, int warp, int lane,
-    uint32_t (&sm_tile)[8][2][49], int8_t (&sm_b)[3][128][32], int32_t (&id)[16][4]) {
+    uint32_t (&sm_tile)[2][8][96], int8_t (&sm_b)[3][128][32], int32_t (&id)[16][4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using T = CodeTraits<CODE>;
   const int tc_n = K >> 4;
-  const uint32_t* row_tiles = desc.streams + static_cast<int64_t>(tr) * tc_n * T::W;
+  if (tc_n <= 0) return;
+  const uint32_t* row_tiles = streams + static_cast<int64_t>(tr) * tc_n * T::W;
   const int b_ld_r_off = lane & 7;
   const int b_ld_k16 = (lane >> 3) & 1;
 
   // All 256 threads actively load 128x32 B (256 x 16B cp.async.cg, zero idle threads!).
-  auto load_b = [&](int st, int k_base) {
+  auto issue_b = [&](int st, int k_base) {
     const int r = tid >> 1;
     const int k16 = tid & 1;
     const int k16_swz = k16 ^ ((r >> 2) & 1);
@@ -3535,33 +3715,34 @@ __device__ __forceinline__ void moe_128x128_kloop_code(
     const int arow = IsDown ? (ec + r) : sm_ar[r];
     const int8_t* src = valid ? (x_i8 + static_cast<int64_t>(arow) * K + k_base + (k16 << 4)) : x_i8;
     fitq1_cp_async_cg_16(&sm_b[st][r][k16_swz << 4], src, valid ? 16 : 0);
-    asm volatile("cp.async.commit_group;\n");
   };
 
-  load_b(0, 0);
+  issue_b(0, 0);
+  load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
+  asm volatile("cp.async.commit_group;\n");
   int st = 0;
   int next_st = 1;
 #pragma unroll 1
   for (int tc = 0; tc < tc_n; tc += 2) {
+    const int cur_t = (tc >> 1) & 1;
     const bool has_next = (tc + 2 < tc_n);
     if (has_next) {
-      load_b(next_st, (tc + 2) * 16);
-    }
-    uint32_t* sm_t0 = sm_tile[warp][0];
-    uint32_t* sm_t1 = sm_tile[warp][1];
-    load_tile_pair_warp<T::W>(row_tiles + static_cast<int64_t>(tc) * T::W, sm_t0, sm_t1, lane);
-    __syncwarp();
-    const uint32_t a0 = decode_tile_step_smem<CODE>(sm_t0, lane);
-    const uint32_t a1 = decode_tile_step_smem<CODE>(sm_t0, lane + 32);
-    const uint32_t a2 = decode_tile_step_smem<CODE>(sm_t1, lane);
-    const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
-
-    if (has_next) {
+      issue_b(next_st, (tc + 2) * 16);
+      load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[cur_t ^ 1][warp], lane);
+      asm volatile("cp.async.commit_group;\n");
       asm volatile("cp.async.wait_group 1;\n");
     } else {
       asm volatile("cp.async.wait_group 0;\n");
     }
     __syncthreads();
+
+    const uint32_t* sm_t0 = sm_tile[cur_t][warp];
+    const uint32_t* sm_t1 = sm_t0 + T::W;
+    const uint32_t a0 = decode_tile_step_smem<CODE>(sm_t0, lane);
+    const uint32_t a1 = decode_tile_step_smem<CODE>(sm_t0, lane + 32);
+    const uint32_t a2 = decode_tile_step_smem<CODE>(sm_t1, lane);
+    const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
+    __syncwarp();
 
 #pragma unroll
     for (int t = 0; t < 16; ++t) {
@@ -3579,14 +3760,14 @@ __device__ __forceinline__ void moe_128x128_kloop_code(
   }
   __syncthreads();
 #else
-  (void)desc; (void)sm_ar; (void)x_i8; (void)tr; (void)K; (void)ec; (void)nc;
+  (void)streams; (void)sm_ar; (void)x_i8; (void)tr; (void)K; (void)ec; (void)nc;
   (void)tid; (void)warp; (void)lane; (void)sm_tile; (void)sm_b; (void)id;
 #endif
 }
 
 // High-reuse Ampere 128x128x32 Grouped MoE IMMA Kernel for prefill (nc >= 72):
 // - 2.0x fewer FITQ weight HBM reads & tile decodes vs 128x64 (16 MMAs per decoded tile pair!)
-// - All 256 threads load 3-stage sm_b[3][128][32] via cp.async.cg.16B (15.4 KB SMEM -> 2 CTAs/SM, 16 warps/SM)
+// - 3-stage sm_b[3] + 2-stage sm_tile[2] unified cp.async.cg.16B pipeline (18.4 KB SMEM -> 2 CTAs/SM, 16 warps/SM)
 // - Coalesced float4 SMEM epilogue with FUSED inv_rot_out (FWHT-128 + out_signs) + Down cell_w/atomicAdd
 template <bool IsDown, bool AtomicOut>
 __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
@@ -3599,10 +3780,10 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   union SmemUnion {
     struct {
-      uint32_t tile[8][2][49];            // 3,136 B
-      alignas(16) int8_t b[3][128][32];   // 12,288 B (3-stage -> 1 barrier/K32, 15.4 KB total -> 2 CTAs/SM!)
+      alignas(16) uint32_t tile[2][8][96];  // 6,144 B (2-stage async weight tile-pair ring)
+      alignas(16) int8_t b[3][128][32];     // 12,288 B (3-stage -> 1 barrier/K32, 18.4 KB total -> 2 CTAs/SM!)
     } kloop;
-    float ep[16][132];                    // 8,448 B
+    float ep[16][132];                      // 8,448 B
   };
   __shared__ SmemUnion sm;
   __shared__ int32_t sm_ar[128];
@@ -3665,13 +3846,13 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
     }
 
     switch (desc.code) {
-      case kCodeT2:   moe_128x128_kloop_code<kCodeT2, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT2P5: moe_128x128_kloop_code<kCodeT2P5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT3:   moe_128x128_kloop_code<kCodeT3, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT3P5: moe_128x128_kloop_code<kCodeT3P5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT4:   moe_128x128_kloop_code<kCodeT4, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT5:   moe_128x128_kloop_code<kCodeT5, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
-      case kCodeT6:   moe_128x128_kloop_code<kCodeT6, IsDown>(desc, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT2:   moe_128x128_kloop_code<kCodeT2, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT2P5: moe_128x128_kloop_code<kCodeT2P5, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT3:   moe_128x128_kloop_code<kCodeT3, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT3P5: moe_128x128_kloop_code<kCodeT3P5, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT4:   moe_128x128_kloop_code<kCodeT4, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT5:   moe_128x128_kloop_code<kCodeT5, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
+      case kCodeT6:   moe_128x128_kloop_code<kCodeT6, IsDown>(desc.streams, sm_ar, x_i8, tr, K, ec, nc, tid, warp, lane, sm.kloop.tile, sm.kloop.b, id); break;
       default: break;
     }
 
@@ -3796,7 +3977,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
       }
       if (p + 1 < 8 && (p + 1) * 16 < nc) __syncthreads();
     }
-    if (ec + ec_step < c1) __syncthreads();
+    if (ec + static_cast<int>(gridDim.z) * 64 < c1) __syncthreads();
   }
 #else
   (void)descs; (void)starts; (void)cell_row; (void)cell_w;

@@ -6726,12 +6726,13 @@ void test_v040_usability_suite() {
                 r_ui->body.find("validFinish && regenContentOk") != std::string::npos &&
                 r_ui->body.find("content_filter") != std::string::npos &&
                 r_ui->body.find("regenContentOk = hasFinalTextOrTool") != std::string::npos &&
+                r_ui->body.find("composerAttachments") != std::string::npos &&
+                r_ui->body.find("startAttachmentRead") != std::string::npos &&
+                r_ui->body.find("captureTurnParams") != std::string::npos &&
+                r_ui->body.find("deferredDraftChatId") != std::string::npos &&
                 r_ui->body.find("chatDrafts") != std::string::npos &&
                 r_ui->body.find("recoveredDrafts") != std::string::npos &&
                 r_ui->body.find("recoveredDraftBanner") != std::string::npos &&
-                r_ui->body.find("draftClearGen") != std::string::npos &&
-                r_ui->body.find("inFlightImageReads") != std::string::npos &&
-                r_ui->body.find("claimedBySubmit") != std::string::npos &&
                 r_ui->body.find("handlePostSyncDrafts") != std::string::npos &&
                 r_ui->body.find("editSnap.baseRev") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
@@ -8342,6 +8343,34 @@ void test_v040_usability_suite() {
           check(vx::serve::check_serve_model_id_collision(
                     "custom:latest", {p_prim, {}}, cat_both, aliases_custom, cerr),
                 "R6-P1-3: creating NEW dynamic alias `custom:latest` colliding with alias `custom` is rejected");
+
+          // R7-P1-4: Real hardlink equivalence (`fs::create_hard_link`) MUST pass `same_physical_model_path()`
+          // AND `check_serve_model_id_collision()` on startup & swap!
+          const fs::path hl_dir = r2base / "r7_hardlink";
+          fs::create_directories(hl_dir / "models", r2_ec);
+          const fs::path hl_primary = hl_dir / "models" / "primary.gguf";
+          const fs::path hl_other = hl_dir / "models" / "other.gguf";
+          const fs::path hl_selected = hl_dir / "selected.gguf";
+          {
+            std::ofstream(hl_primary, std::ios::binary) << "PRIMARY_HARDLINK_BYTES";
+            std::ofstream(hl_other, std::ios::binary) << "OTHER_DISTINCT_BYTES";
+          }
+          std::error_code hl_ec;
+          fs::create_hard_link(hl_primary, hl_selected, hl_ec);
+          if (!hl_ec) {
+            check(vx::serve::same_physical_model_path(hl_selected, hl_primary),
+                  "R7-P1-4: same_physical_model_path recognizes hardlink selected.gguf == models/primary.gguf");
+            check(!vx::serve::same_physical_model_path(hl_selected, hl_other),
+                  "R7-P1-4: same_physical_model_path rejects distinct file other.gguf");
+            std::map<std::string, fs::path> hl_cat = {{"primary", hl_primary}};
+            std::map<std::string, vx::serve::ServeModelIdentity> hl_aliases = {{"primary", {hl_primary, {}}}};
+            check(!vx::serve::check_serve_model_id_collision("primary", {hl_selected, {}}, hl_cat, {}, cerr),
+                  "R7-P1-4: hardlinked initial selected.gguf passes startup collision check against catalog primary");
+            check(!vx::serve::check_serve_model_id_collision("primary", {hl_selected, {}}, hl_cat, hl_aliases, cerr),
+                  "R7-P1-4: hardlinked selected.gguf passes swap collision check against alias_registry primary");
+            check(vx::serve::check_serve_model_id_collision("primary", {hl_other, {}}, hl_cat, hl_aliases, cerr),
+                  "R7-P1-4: non-hardlinked distinct other.gguf still rejected as collision against primary");
+          }
         }
       }
 

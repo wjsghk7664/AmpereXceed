@@ -1637,6 +1637,22 @@ bool has_inconsistent_split_shards(const std::vector<std::string>& filenames) {
   return false;
 }
 
+bool same_physical_model_path(const std::filesystem::path& a, const std::filesystem::path& b) {
+  if (a.empty() || b.empty()) return false;
+  std::error_code eq_ec;
+  if (fs::equivalent(a, b, eq_ec) && !eq_ec) return true;
+  std::error_code e1, e2;
+  const fs::path ca = fs::weakly_canonical(a, e1);
+  const fs::path cb = fs::weakly_canonical(b, e2);
+  const std::string sa = vx::platform::path_to_utf8(e1 ? a : ca);
+  const std::string sb = vx::platform::path_to_utf8(e2 ? b : cb);
+#ifdef _WIN32
+  return to_lower_ascii(sa) == to_lower_ascii(sb);
+#else
+  return sa == sb;
+#endif
+}
+
 bool check_serve_model_id_collision(
     const std::string& resolved_id,
     const ServeModelIdentity& candidate,
@@ -1644,25 +1660,12 @@ bool check_serve_model_id_collision(
     const std::map<std::string, ServeModelIdentity>& alias_identities,
     std::string& collision_err_out) {
   if (resolved_id.empty()) return false;
-  auto same_phys = [](const fs::path& a, const fs::path& b) -> bool {
-    if (a.empty() || b.empty()) return false;
-    std::error_code e1, e2;
-    const fs::path ca = fs::weakly_canonical(a, e1);
-    const fs::path cb = fs::weakly_canonical(b, e2);
-    const std::string sa = vx::platform::path_to_utf8(e1 ? a : ca);
-    const std::string sb = vx::platform::path_to_utf8(e2 ? b : cb);
-#ifdef _WIN32
-    return to_lower_ascii(sa) == to_lower_ascii(sb);
-#else
-    return sa == sb;
-#endif
-  };
-  auto same_ident = [&](const ServeModelIdentity& lhs, const ServeModelIdentity& rhs) -> bool {
+  auto same_ident = [](const ServeModelIdentity& lhs, const ServeModelIdentity& rhs) -> bool {
     if (!lhs.phys_path.empty() || !rhs.phys_path.empty()) {
-      return same_phys(lhs.phys_path, rhs.phys_path);
+      return same_physical_model_path(lhs.phys_path, rhs.phys_path);
     }
     if (!lhs.tok_dir.empty() || !rhs.tok_dir.empty()) {
-      return same_phys(lhs.tok_dir, rhs.tok_dir);
+      return same_physical_model_path(lhs.tok_dir, rhs.tok_dir);
     }
     return true;
   };
@@ -1675,7 +1678,7 @@ bool check_serve_model_id_collision(
 
   bool is_exact_existing_catalog = false;
   if (auto cit = catalog_paths.find(resolved_id); cit != catalog_paths.end()) {
-    if (!same_phys(candidate.phys_path, cit->second)) {
+    if (!same_physical_model_path(candidate.phys_path, cit->second)) {
       collision_err_out = "model ID '" + resolved_id + "' (" +
                           (candidate.phys_path.empty() ? std::string("<mock>")
                                                        : vx::platform::path_to_utf8(candidate.phys_path)) +

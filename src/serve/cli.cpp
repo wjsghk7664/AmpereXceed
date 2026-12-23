@@ -1803,22 +1803,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   fs::path init_phys_path;
   ApiConfig serve_ac;
 
-  auto same_physical_model_path = [](const fs::path& lhs, const fs::path& rhs) -> bool {
-    if (lhs.empty() || rhs.empty()) return false;
-    std::error_code ec;
-    if (fs::equivalent(lhs, rhs, ec) && !ec) return true;
-    std::error_code ec1, ec2;
-    const fs::path c1 = fs::weakly_canonical(lhs, ec1);
-    const fs::path c2 = fs::weakly_canonical(rhs, ec2);
-    const std::string s1 = path_to_utf8(ec1 ? lhs : c1);
-    const std::string s2 = path_to_utf8(ec2 ? rhs : c2);
-#if defined(_WIN32)
-    return to_lower_copy(s1) == to_lower_copy(s2);
-#else
-    return s1 == s2;
-#endif
-  };
-
   struct ReservedModelBinding {
     fs::path phys_path;
     fs::path tok_dir;
@@ -2378,7 +2362,11 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                   ni.mtp_path = a_serve.get("drafter", backend->info().drafter_path);
                   ni.mode = backend->info().mode;
                   if (cur_rt.m.mb) {
-                    const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a_serve, ni.mode);
+                    const std::string_view kv_mode_preset =
+                        (ni.mode == "mock") ? std::string_view("default") : std::string_view(ni.mode);
+                    const KvMode km = backend->info().kv_mode.has_value()
+                                          ? *backend->info().kv_mode
+                                          : resolve_cli_kv_mode(a_serve, kv_mode_preset);
                     const plan::StateBytes sb = notice_state_bytes(
                         *cur_rt.m.mb, km, ni.plan_in.ctx, backend->info().drafter, ni.plan_in.tp_ep, ni.plan_in.cards.size());
                     uint64_t vram = 0;

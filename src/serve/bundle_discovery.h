@@ -106,6 +106,10 @@ struct ServeModelIdentity {
   std::filesystem::path tok_dir;
 };
 
+// Unified physical-model path identity check (`fs::equivalent()` first, then `weakly_canonical` fallback),
+// shared identically across `cmd_serve()` and `check_serve_model_id_collision()` (Codex R7 P1-4).
+bool same_physical_model_path(const std::filesystem::path& a, const std::filesystem::path& b);
+
 // Shared model-ID collision checker used by `cmd_serve()` (startup & hot-swap) and unit tests (Codex R6 P1-3).
 // Distinguishes loading an EXISTING exact catalog model by its own registered catalog ID from creating
 // a NEW dynamic alias that collides under Ollama `:latest` tag normalization (`primary` vs `primary:latest`).
